@@ -1,8 +1,10 @@
 name: release
 
 # Tag-driven release. On a v* tag, the shared reusable workflow cross-compiles
-# linux amd64/arm64 and macOS x86_64/arm64 (macos-15), tarballs + sha256 each,
-# and publishes the GitHub Release.
+# linux amd64/arm64, tarballs + sha256 each, and publishes the GitHub Release.
+# Linux only: the daemon needs prctl, SO_PEERCRED and renameat2, so a macOS build
+# cannot compile, and the shared workflow blocks the release on a failed build.
+# Both binaries ship: the systemd unit runs lokr-daemon, the user runs lokr.
 
 on:
   push:
@@ -18,3 +20,5 @@ jobs:
     uses: tatari-tv/github-actions-public/.github/workflows/rust-cli-release.yml@v2.4.2
     with:
       rust-version: "1.99.1"
+      targets: "linux-amd64 linux-arm64"
+      bin-names: "lokr lokr-daemon"

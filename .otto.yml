@@ -314,7 +314,7 @@ tasks:
 
   # Install locally
   install:
-    help: "Install binary locally via cargo"
+    help: "Install lokr and lokr-daemon locally via cargo"
     bash: |
-      cargo install --path .
-      echo "✅ Binary installed to ~/.cargo/bin"
+      cargo install --path crates/lokr
+      echo "✅ lokr and lokr-daemon installed to ~/.cargo/bin"

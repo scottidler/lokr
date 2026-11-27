@@ -14,7 +14,7 @@ This is per-file custody while the machine is unlocked. Both disks are expected 
 
 Run these in order:
 
-1. `cargo install --path crates/lokr` (installs `lokr` and `lokr-daemon` into `~/.cargo/bin`).
+1. `cargo install --path crates/lokr` (installs `lokr` and `lokr-daemon` into `~/.cargo/bin`). `otto install` runs the same command. A tagged release ships both binaries in Linux amd64 and arm64 tarballs.
 2. Write `~/.config/lokr/lokr.yml`. Start from `lokr.example.yml`.
 3. `cp systemd/lokr-daemon.service ~/.config/systemd/user/`
 4. `systemctl --user enable --now lokr-daemon`
