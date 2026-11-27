@@ -1,0 +1,337 @@
+#![allow(clippy::unwrap_used)]
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::symlink;
+use std::time::Instant;
+
+use lokr_core::digest::Sha256Digest;
+use lokr_core::engine::{self, ArchiveKey};
+use lokr_core::names::{delete_staging_path, lock_path, temp_path};
+use notify::event::{AccessKind, AccessMode, CreateKind, Flag, ModifyKind, RenameMode};
+use notify::{Event, EventKind};
+
+use super::*;
+
+const PW: &str = "watch-test-password";
+const DEBOUNCE: Duration = Duration::from_millis(50);
+
+struct Fixture {
+    tmp: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let fx = Self {
+            tmp: tempfile::tempdir().unwrap(),
+        };
+        fs::create_dir_all(fx.dir()).unwrap();
+        fs::create_dir_all(fx.runtime_dir()).unwrap();
+        fx
+    }
+
+    fn root(&self) -> PathBuf {
+        self.tmp.path().canonicalize().unwrap()
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.root().join("inbox")
+    }
+
+    fn runtime_dir(&self) -> PathBuf {
+        self.root().join("run").join("lokr")
+    }
+
+    fn config(&self, patterns: &[&str]) -> WatchConfig {
+        WatchConfig {
+            path: self.dir(),
+            patterns: patterns.iter().map(|p| p.to_string()).collect(),
+            archive: "box.7z".to_string(),
+            debounce: DEBOUNCE,
+        }
+    }
+
+    fn spec(&self, patterns: &[&str]) -> WatchSpec {
+        WatchSpec::resolve(&self.config(patterns), &self.runtime_dir()).unwrap()
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.dir().join(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn worker(&self, patterns: &[&str], keys: &Arc<Mutex<KeyStore>>) -> Worker {
+        Worker::new(
+            self.spec(patterns),
+            Arc::clone(keys),
+            Arc::new(AddSeams::none()),
+            WatchSeams::none(),
+        )
+    }
+
+    fn archived(&self) -> BTreeMap<String, Sha256Digest> {
+        let mut open = engine::open(&self.dir().join("box.7z"), &ArchiveKey::new(PW).unwrap()).unwrap();
+        let names = open.entries().into_iter().map(|e| e.name).collect();
+        open.hash_entries(&names).unwrap().digests
+    }
+}
+
+fn unlocked_keys(archive: &Path) -> Arc<Mutex<KeyStore>> {
+    let mut keys = KeyStore::default();
+    keys.insert(archive.to_path_buf(), PW).unwrap();
+    Arc::new(Mutex::new(keys))
+}
+
+fn closed(path: &Path) -> notify::Result<Event> {
+    Ok(Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write))).add_path(path.to_path_buf()))
+}
+
+fn later() -> Instant {
+    Instant::now() + DEBOUNCE * 4
+}
+
+#[test]
+fn resolve_refuses_what_cannot_be_watched() {
+    let fx = Fixture::new();
+    let runtime = fx.runtime_dir();
+    let resolve = |config: WatchConfig| WatchSpec::resolve(&config, &runtime).unwrap_err().to_string();
+    let missing = WatchConfig {
+        path: fx.root().join("nope"),
+        ..fx.config(&["*"])
+    };
+    assert!(resolve(missing).contains("does not exist"));
+    let file = fx.write("plain.txt", b"x");
+    assert!(
+        resolve(WatchConfig {
+            path: file,
+            ..fx.config(&["*"])
+        })
+        .contains("not a directory")
+    );
+    assert!(
+        resolve(WatchConfig {
+            path: "relative/dir".into(),
+            ..fx.config(&["*"])
+        })
+        .contains("not absolute")
+    );
+    let inside = fx.runtime_dir().join("checkouts");
+    fs::create_dir_all(&inside).unwrap();
+    assert!(
+        resolve(WatchConfig {
+            path: inside,
+            ..fx.config(&["*"])
+        })
+        .contains("under lokr's runtime dir")
+    );
+    assert!(resolve(fx.config(&[])).contains("no patterns"));
+    assert!(resolve(fx.config(&["a{"])).contains("bad watch pattern"));
+    assert!(
+        resolve(WatchConfig {
+            debounce: Duration::ZERO,
+            ..fx.config(&["*"])
+        })
+        .contains("zero debounce")
+    );
+}
+
+#[test]
+fn resolve_puts_the_archive_in_the_watch_dir() {
+    let fx = Fixture::new();
+    let spec = fx.spec(&["*.pdf"]);
+    assert_eq!(spec.dir, fx.dir());
+    assert_eq!(spec.archive, fx.dir().join("box.7z"));
+    assert_eq!(spec.tick(), MIN_TICK.max(DEBOUNCE / 4));
+}
+
+#[test]
+fn only_matching_regular_files_in_the_dir_are_candidates() {
+    let fx = Fixture::new();
+    let spec = fx.spec(&["*.pdf", "*.7z"]);
+    let pdf = fx.write("a.pdf", b"pdf");
+    let txt = fx.write("a.txt", b"txt");
+    fs::create_dir_all(fx.dir().join("sub.pdf")).unwrap();
+    fs::write(fx.dir().join("sub.pdf").join("deep.pdf"), b"deep").unwrap();
+    symlink(&pdf, fx.dir().join("link.pdf")).unwrap();
+    let archive = fx.write("box.7z", b"not really");
+    assert!(spec.snapshot(&pdf).is_some());
+    assert!(spec.snapshot(&txt).is_none(), "pattern");
+    assert!(spec.snapshot(&fx.dir().join("sub.pdf")).is_none(), "directory");
+    assert!(
+        spec.snapshot(&fx.dir().join("sub.pdf/deep.pdf")).is_none(),
+        "subdirectory"
+    );
+    assert!(spec.snapshot(&fx.dir().join("link.pdf")).is_none(), "symlink");
+    assert!(spec.snapshot(&fx.dir().join("gone.pdf")).is_none(), "missing");
+    assert!(spec.snapshot(&archive).is_none(), "the archive itself");
+    let found: Vec<PathBuf> = spec.scan().unwrap().into_iter().map(|(p, _)| p).collect();
+    assert_eq!(found, vec![pdf]);
+}
+
+#[test]
+fn lokr_internal_names_are_excluded() {
+    let fx = Fixture::new();
+    let spec = fx.spec(&["*"]);
+    let archive = fx.dir().join("box.7z");
+    for internal in [
+        temp_path(&archive),
+        lock_path(&archive),
+        delete_staging_path(&fx.dir().join("a.pdf")),
+    ] {
+        fs::write(&internal, b"x").unwrap();
+        assert!(spec.is_excluded(&internal), "{}", internal.display());
+        assert!(spec.snapshot(&internal).is_none(), "{}", internal.display());
+    }
+    assert!(spec.is_excluded(&fx.runtime_dir().join("checkouts/abcd1234/a.pdf")));
+    assert!(!spec.is_excluded(&fx.dir().join("a.pdf")));
+}
+
+#[test]
+fn a_ready_batch_is_one_add_and_the_sources_go() {
+    let fx = Fixture::new();
+    let keys = unlocked_keys(&fx.dir().join("box.7z"));
+    let mut worker = fx.worker(&["*.pdf"], &keys);
+    let a = fx.write("a.pdf", b"alpha");
+    let b = fx.write("b.pdf", b"bravo");
+    let other = fx.write("c.txt", b"charlie");
+    for path in [&a, &b, &other] {
+        worker.on_event(closed(path));
+    }
+    worker.tick(Instant::now());
+    assert!(a.exists() && b.exists(), "archived before the quiet period");
+    worker.tick(later());
+    assert!(!a.exists() && !b.exists());
+    assert!(other.exists());
+    assert_eq!(
+        fx.archived(),
+        BTreeMap::from([
+            ("a.pdf".to_string(), Sha256Digest::of(b"alpha")),
+            ("b.pdf".to_string(), Sha256Digest::of(b"bravo")),
+        ])
+    );
+    assert!(worker.pending.is_empty());
+}
+
+#[test]
+fn create_alone_is_not_a_candidate_but_moved_in_is() {
+    let fx = Fixture::new();
+    let keys = unlocked_keys(&fx.dir().join("box.7z"));
+    let mut worker = fx.worker(&["*.pdf"], &keys);
+    let open = fx.write("open.pdf", b"still writing");
+    worker.on_event(Ok(
+        Event::new(EventKind::Create(CreateKind::File)).add_path(open.clone())
+    ));
+    assert!(worker.pending.is_empty());
+    let moved = fx.write("moved.pdf", b"moved in");
+    worker.on_event(Ok(
+        Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To))).add_path(moved.clone())
+    ));
+    let partial = fx.write("dl.part", b"download");
+    let done = fx.dir().join("dl.pdf");
+    fs::rename(&partial, &done).unwrap();
+    worker.on_event(Ok(Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+        .add_path(partial)
+        .add_path(done.clone())));
+    assert_eq!(worker.pending.len(), 2);
+    worker.tick(later());
+    assert!(open.exists() && !moved.exists() && !done.exists());
+    assert_eq!(
+        fx.archived().keys().cloned().collect::<Vec<_>>(),
+        vec!["dl.pdf", "moved.pdf"]
+    );
+}
+
+#[test]
+fn removed_or_moved_out_files_are_forgotten() {
+    let fx = Fixture::new();
+    let keys = unlocked_keys(&fx.dir().join("box.7z"));
+    let mut worker = fx.worker(&["*.pdf"], &keys);
+    let a = fx.write("a.pdf", b"alpha");
+    let b = fx.write("b.pdf", b"bravo");
+    worker.on_event(closed(&a));
+    worker.on_event(closed(&b));
+    worker.on_event(Ok(
+        Event::new(EventKind::Remove(notify::event::RemoveKind::File)).add_path(a)
+    ));
+    worker.on_event(Ok(
+        Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From))).add_path(b)
+    ));
+    assert!(worker.pending.is_empty());
+}
+
+#[test]
+fn rescan_offers_files_that_had_no_event() {
+    let fx = Fixture::new();
+    let keys = unlocked_keys(&fx.dir().join("box.7z"));
+    let mut worker = fx.worker(&["*.pdf"], &keys);
+    let missed = fx.write("missed.pdf", b"no event");
+    worker.on_event(Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
+    assert_eq!(worker.pending.len(), 1);
+    worker.tick(later());
+    assert!(!missed.exists());
+    assert_eq!(fx.archived().len(), 1);
+}
+
+#[test]
+fn no_key_holds_the_batch_until_a_flush() {
+    let fx = Fixture::new();
+    let keys = Arc::new(Mutex::new(KeyStore::default()));
+    let mut worker = fx.worker(&["*.pdf"], &keys);
+    let a = fx.write("a.pdf", b"alpha");
+    worker.on_event(closed(&a));
+    worker.tick(later());
+    assert!(a.exists() && !fx.dir().join("box.7z").exists());
+    assert_eq!(worker.held, BTreeSet::from([a.clone()]));
+    assert_eq!(worker.pending.len(), 1, "the held batch stays pending");
+    keys.lock().unwrap().insert(fx.dir().join("box.7z"), PW).unwrap();
+    // Still held: nothing retries a held batch but a flush or a new file.
+    worker.tick(later() + DEBOUNCE);
+    assert!(a.exists());
+    worker.flush();
+    worker.tick(later() + DEBOUNCE * 2);
+    assert!(!a.exists());
+    assert_eq!(fx.archived().len(), 1);
+}
+
+#[test]
+fn a_rejected_batch_is_logged_and_dropped() {
+    let fx = Fixture::new();
+    let keys = unlocked_keys(&fx.dir().join("box.7z"));
+    let mut worker = fx.worker(&["*.pdf"], &keys);
+    let a = fx.write("a.pdf", b"alpha");
+    worker.on_event(closed(&a));
+    assert_eq!(worker.pending.len(), 1);
+    // A file that turns into something the plan refuses between readiness and the add.
+    fs::remove_file(&a).unwrap();
+    symlink(fx.root(), &a).unwrap();
+    let batch = BTreeSet::from([a.clone()]);
+    worker.archive_batch(batch);
+    assert!(worker.pending.is_empty());
+    assert!(fs::symlink_metadata(&a).unwrap().file_type().is_symlink());
+    assert!(!fx.dir().join("box.7z").exists());
+}
+
+#[test]
+fn start_keeps_the_others_when_one_path_is_missing() {
+    let fx = Fixture::new();
+    let missing = WatchConfig {
+        path: fx.root().join("nope"),
+        ..fx.config(&["*.pdf"])
+    };
+    let context = WatchContext {
+        keys: Arc::new(Mutex::new(KeyStore::default())),
+        runtime_dir: fx.runtime_dir(),
+        add_seams: Arc::new(AddSeams::none()),
+        seams: WatchSeams::none(),
+    };
+    let watchers = Watchers::start(&[missing, fx.config(&["*.pdf"])], &context);
+    let status = watchers.status();
+    assert_eq!(status.len(), 2);
+    assert!(!status[0].active && status[0].path.ends_with("nope"), "{status:?}");
+    assert!(
+        status[1].active && status[1].archive.ends_with("inbox/box.7z"),
+        "{status:?}"
+    );
+    watchers.flush(&fx.dir().join("box.7z")).unwrap();
+    watchers.shutdown();
+    watchers.shutdown();
+}

@@ -284,3 +284,46 @@ None.
 
 ### Open questions
 - Should `merge` create a missing DST (re-encrypting SRC into a new lokr archive) instead of refusing it?
+
+## Phase 7: Watch
+### Design decisions
+- Module layout (`lokr-daemon/src/watch.rs` + `watch/{ready,worker,tests}.rs`): `WatchSpec` (one config entry resolved and checked), `Watchers` (start, `status`, `flush`, `shutdown`), `Worker` (one thread per active entry), `Pending` (the readiness rule, pure over the `Instant`s and file snapshots it is given).
+- One watcher per config entry: its own `notify::RecommendedWatcher` (its own inotify instance, so a `Rescan` concerns one entry), created with `Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE)` and watched `NonRecursive`. The mask is passed to `RecommendedWatcher::new`; notify 9 fixes it at creation (`config.rs:170`, "This can't be changed during runtime"). APIs confirmed in `notify-9.0.0/src/config.rs:155-190`, `notify-types-2.3.1/src/event.rs:308-348,403` (`AccessKind::Close(AccessMode::Write)` is `ACCESS_CLOSE`), and `notify-9.0.0/src/inotify.rs:591` (queue overflow emits `EventKind::Other` with `Flag::Rescan`; `Event::need_rescan`).
+- Candidates (`watch/worker.rs:on_event`): `Access(Close(Write))` and `Modify(Name(To))` offer each path; `Modify(Name(Both))` forgets the old name and offers the new one (a download renamed from `x.part` to `x.pdf` in place); `Modify(Name(From))` and `Remove` forget. A create or a data write alone never offers a file.
+- Readiness (`watch/ready.rs:Pending`): each candidate carries a `Snapshot` (dev, inode, size, mtime). Every tick re-stats the candidates; a changed snapshot restarts that file's quiet period, a gone or no longer eligible file is dropped. A batch is taken only when the entry has had no new candidate for the debounce, and holds every candidate unchanged for the debounce; files still changing stay for a later batch. An event on a pending file restarts its quiet period; a scan finding a pending file does not.
+- Tick: a quarter of the debounce, clamped to 10ms..250ms (`watch.rs:WatchSpec::tick`).
+- Eligibility (`watch.rs:WatchSpec::snapshot`): directly in the watch dir, file name matched by the `globset` patterns, a regular file by `lstat` (a symlink never is), and not excluded. Excluded (`WatchSpec::is_excluded`): the archive identity, `names::is_lokr_internal` (temp, lock, delete staging), and anything under lokr's canonical runtime dir (checkouts and merge staging). A watch path under lokr's runtime dir is refused at start.
+- One `add` per batch (`worker.rs:Worker::add`): the batch becomes `AddPath { given: <file name>, path: <absolute> }` with the watch dir as cwd, then `add::plan` and `add::run`, the same functions `lokr add` reaches. Same rejections, dedupe and replace, verified delete under the archive lock. Entries are named by file name.
+- No key (`worker.rs:archive_batch`): `custody::resolve_key` (cached key, else probe, as for `lokr add`). `NeedPassword` logs `watch <dir>: no key for <archive>; leaving N files in place until `lokr unlock <archive>``, and the batch is held. A held batch is neither retried nor warned about again until a new file joins it (a new batch: one more warning) or `Unlock` of that archive sends `Flush` (`server.rs` `Unlock` handler -> `Watchers::flush`).
+- Startup: `Watchers::start` registers each notify watch, then runs the startup scan, then spawns the thread. `run` now starts the watchers before binding the socket, so once a client can connect, every watch is registered and scanned. A failed entry (missing path, not a directory, relative path, no or bad pattern, zero debounce, bad archive name) is logged as `watch <path>: <why>; this watcher is inactive` and reported `active: false` by `lokr status`; the others run.
+- Shutdown: after `serve` returns, `Watchers::shutdown` sends `Stop` to each worker and joins it, so a batch in progress finishes before the checkout save and the socket removal.
+- `~` and `~/...` in a watch `path` expand to the home dir (`lokr-core/src/config.rs:expand_home`), since the example config uses `~/Downloads/statements`.
+- Rescan seam (`seams.rs:WatchSeams`, behind `test-seams`): `LOKR_TEST_WATCH_SEAM=<dir>`. While `<dir>/mute` exists the notify handler drops every event (a lost queue). When `<dir>/rescan` appears, a worker removes it and feeds `Event::new(EventKind::Other).set_flag(Flag::Rescan)` through the same `on_event` that notify's events take. `cargo tree -e normal -p lokr` shows `lokr-daemon` with no features; `grep -a -c LOKR_TEST_WATCH_SEAM target/release/lokr-daemon` printed `0` (debug test build: `1`).
+- Tests:
+  - `cargo test -p lokr --test watch`: 8, the six named plus `startup_scan_archives_files_already_there` and `missing_watch_path_is_inactive_and_the_others_run`. Debounce 400ms (1s for the growing-file test), every wait polls under a 20s deadline, every daemon is a `Daemon` guard reaped on drop. The suite passed 5 runs in a row (about 29s each).
+  - `lokr-daemon` unit tests: `watch/ready.rs` (6), `watch/tests.rs` (11: spec resolution and refusals, eligibility and exclusions, one add per batch, create vs moved-in, rescan, no-key hold and flush, a rejected batch, a missing path among others). `lokr-core`: `expand_home_expands_only_a_leading_tilde`.
+- Break-on-purpose, each named test failed under one mutant and passed again after restore:
+  - `burst_is_one_rewrite`: `archive_batch` takes one file per batch. Five `batch of 1` lines, `left: 5`.
+  - `open_file_not_archived`: `Create` offers a file. `assertion failed: w.file("held.pdf").exists()`.
+  - `growing_file_waits_for_stable_size`: a changed snapshot does not restart the quiet period. `grow.pdf was archived while growing (after 20 chunks)`.
+  - `archive_write_does_not_retrigger`: the archive-identity exclusion removed (pattern `*`). `timed out waiting for the second batch to finish` (an extra, failed batch for `box.7z`).
+  - `locked_archive_queues_until_unlock`: the `Unlock` handler does not flush the watchers. Timed out waiting for `a.pdf`, `b.pdf`, `c.pdf` to be archived.
+  - `rescan_picks_up_missed_files`: the `Rescan` branch returns without scanning. Timed out waiting for `x.pdf`, `y.pdf`.
+- Orchestrator decision (resolves the Phase 6 open question, a missing merge DST): `merge` with a missing DST stays an error (`no archive at`). The doc says merge into a target; creating one is unrequested scope. No code change.
+
+### Deviations
+- `notify-debouncer-full` is not used. The readiness rule (snapshot unchanged across the quiet period) is the debounce, and it has to run on scan-found files, which have no events for an event-keyed debouncer to time. Putting debouncer-full in front would wait out the quiet period twice and still need the stat check. Same effect, correct seam.
+- Only the watch dir's own entries are watched (`RecursiveMode::NonRecursive`). The doc says "files found in `path`" and matches patterns against the file name; recursion would need subdirectory entry names and directory removal rules the doc does not give.
+- Refusals beyond the bullets, each logged and shown inactive: a relative path, a path that is not a directory, a path under lokr's runtime dir, an empty pattern list, a bad glob, a zero debounce.
+- `run` binds the socket after the checkouts are recovered and the watchers started (before, it bound first). The instance lock is still taken first, so only the lock holder touches the socket.
+- `lokr.example.yml`'s watch comment now says: direct entries only, unchanged for `debounce`, `~` expands, a missing path is skipped and shown inactive.
+
+### Tradeoffs
+- A thread per watcher with a `recv_timeout` tick vs tokio tasks: the batch is blocking archive work and notify delivers on its own thread; a plain thread keeps the readiness loop simple and off the tokio pool.
+- An entry is quiet only after its last new candidate, not after its last data write: a file being appended to without a close (a log matching the pattern) delays only itself, not the rest of the batch.
+- A batch that fails (`add::plan` refuses a file that turned into a symlink between readiness and the add, a write error) is logged and dropped from pending rather than retried every tick. Its files stay on disk and come back on their next event, a rescan, or a daemon restart.
+- `resolve_key` may probe cached keys (one KDF each) when a batch is ready and the archive has no cached key. The held batch is not re-probed on every tick, only on a new file or a flush.
+- Readiness by stat cannot see a writer that holds a file open and pauses longer than the debounce after its file was offered by a scan (scan-found files have no close event). The doc's rule accepts this; close-after-write covers files written while the daemon runs.
+
+### Open questions
+- Should a watch entry also cover subdirectories of `path` (entries named `<sub>/<file>`, empty subdirectories removed)? Not built.

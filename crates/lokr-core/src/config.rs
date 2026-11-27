@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use eyre::{Context, Result, eyre};
@@ -34,6 +34,24 @@ pub fn xdg_data_dir() -> Option<PathBuf> {
 /// `~/.config/lokr/lokr.yml`, or `None` when no home directory can be found.
 pub fn primary_config_path() -> Option<PathBuf> {
     xdg_config_dir().map(|dir| dir.join(APP_NAME).join(format!("{APP_NAME}.yml")))
+}
+
+/// `~` and `~/rest` expand to the home directory, as in the example config's watch `path`. Any
+/// other path comes back unchanged; `~user` is not expanded.
+pub fn expand_home(path: &Path) -> Result<PathBuf> {
+    let mut components = path.components();
+    match components.next() {
+        Some(Component::Normal(first)) if first == "~" => {
+            let home = dirs::home_dir().ok_or_else(|| eyre!("cannot expand {}: no home directory", path.display()))?;
+            let rest = components.as_path();
+            Ok(if rest.as_os_str().is_empty() {
+                home
+            } else {
+                home.join(rest)
+            })
+        }
+        _ => Ok(path.to_path_buf()),
+    }
 }
 
 // YAML keys use kebab-case. Unknown keys are errors: a typo must not silently become a default.

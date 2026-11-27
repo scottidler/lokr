@@ -121,3 +121,16 @@ fn unknown_key_and_bad_duration_error() {
     fs::write(&file, "checkout:\n  default-duration: soon\n").unwrap();
     assert!(Config::load(Some(&file)).is_err());
 }
+
+#[test]
+fn expand_home_expands_only_a_leading_tilde() {
+    let home = dirs::home_dir().unwrap();
+    assert_eq!(
+        expand_home(Path::new("~/Downloads/statements")).unwrap(),
+        home.join("Downloads/statements")
+    );
+    assert_eq!(expand_home(Path::new("~")).unwrap(), home);
+    assert_eq!(expand_home(Path::new("/srv/~/x")).unwrap(), PathBuf::from("/srv/~/x"));
+    assert_eq!(expand_home(Path::new("~user/x")).unwrap(), PathBuf::from("~user/x"));
+    assert_eq!(expand_home(Path::new("rel/x")).unwrap(), PathBuf::from("rel/x"));
+}

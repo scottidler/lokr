@@ -1,0 +1,289 @@
+//! One watcher's thread: turn notify events into candidates, check readiness on a short tick, and
+//! hand each ready batch to `add`.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eyre::{Result, eyre};
+use lokr_core::engine::ArchiveKey;
+use lokr_ipc::AddPath;
+use notify::event::{AccessKind, AccessMode, Flag, ModifyKind, RenameMode};
+use notify::{Event, EventKind};
+
+use super::{Pending, WatchSpec};
+use crate::add::{self, AddOutcome};
+use crate::custody::{self, KeyResolution};
+use crate::keystore::KeyStore;
+use crate::seams::{AddSeams, WatchSeams};
+
+pub(super) enum Msg {
+    Event(notify::Result<Event>),
+    /// The watch's archive was unlocked: retry the batch held for its key.
+    Flush,
+    Stop,
+}
+
+pub(super) struct Worker {
+    spec: WatchSpec,
+    pub(super) pending: Pending,
+    /// The batch last held for want of a key. It is not retried, nor warned about again, until a
+    /// new file joins it or the archive is unlocked.
+    pub(super) held: BTreeSet<PathBuf>,
+    keys: Arc<Mutex<KeyStore>>,
+    add_seams: Arc<AddSeams>,
+    seams: WatchSeams,
+    tick: Duration,
+    last_tick: Option<Instant>,
+}
+
+impl Worker {
+    pub(super) fn new(
+        spec: WatchSpec,
+        keys: Arc<Mutex<KeyStore>>,
+        add_seams: Arc<AddSeams>,
+        seams: WatchSeams,
+    ) -> Self {
+        Self {
+            pending: Pending::new(spec.debounce),
+            tick: spec.tick(),
+            spec,
+            held: BTreeSet::new(),
+            keys,
+            add_seams,
+            seams,
+            last_tick: None,
+        }
+    }
+
+    fn dir(&self) -> std::path::Display<'_> {
+        self.spec.dir.display()
+    }
+
+    /// Offer every candidate already in the directory.
+    pub(super) fn startup_scan(&mut self) -> Result<()> {
+        let found = self.rescan(Instant::now())?;
+        log::info!("watch {}: startup scan found {found} files", self.dir());
+        Ok(())
+    }
+
+    pub(super) fn run(mut self, rx: &Receiver<Msg>) {
+        log::debug!("watch {}: worker running, tick {:?}", self.dir(), self.tick);
+        loop {
+            match rx.recv_timeout(self.tick) {
+                Ok(Msg::Event(event)) => self.on_event(event),
+                Ok(Msg::Flush) => self.flush(),
+                Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            self.poll_rescan_seam();
+            self.tick(Instant::now());
+        }
+        log::debug!(
+            "watch {}: worker stopped with {} pending",
+            self.dir(),
+            self.pending.len()
+        );
+    }
+
+    /// The archive was unlocked: the held batch is retried on the next tick.
+    pub(super) fn flush(&mut self) {
+        log::info!(
+            "watch {}: {} unlocked; retrying",
+            self.dir(),
+            self.spec.archive.display()
+        );
+        self.held.clear();
+        self.last_tick = None;
+    }
+
+    pub(super) fn on_event(&mut self, event: notify::Result<Event>) {
+        let now = Instant::now();
+        let event = match event {
+            Ok(event) => event,
+            Err(e) => {
+                log::error!("watch {}: watcher error: {e}", self.dir());
+                return;
+            }
+        };
+        log::trace!("watch {}: event {:?} {:?}", self.dir(), event.kind, event.paths);
+        if event.need_rescan() {
+            log::warn!("watch {}: events were lost; rescanning", self.dir());
+            match self.rescan(now) {
+                Ok(found) => log::info!("watch {}: rescan found {found} new files", self.dir()),
+                Err(e) => log::error!("watch {}: rescan failed: {e:#}", self.dir()),
+            }
+            return;
+        }
+        match event.kind {
+            EventKind::Access(AccessKind::Close(AccessMode::Write))
+            | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
+                for path in event.paths {
+                    self.offer(path, now);
+                }
+            }
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
+                if let [from, to] = event.paths.as_slice() {
+                    self.pending.forget(from);
+                    self.offer(to.clone(), now);
+                }
+            }
+            EventKind::Modify(ModifyKind::Name(RenameMode::From)) | EventKind::Remove(_) => {
+                for path in &event.paths {
+                    self.pending.forget(path);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn offer(&mut self, path: PathBuf, now: Instant) {
+        match self.spec.snapshot(&path) {
+            Some(snapshot) => self.pending.offer(path, snapshot, now),
+            None => self.pending.forget(&path),
+        }
+    }
+
+    /// Offer every candidate in the directory that is not pending yet. Returns how many.
+    fn rescan(&mut self, now: Instant) -> Result<usize> {
+        let mut found = 0;
+        for (path, snapshot) in self.spec.scan()? {
+            if self.pending.offer_scanned(path, snapshot, now) {
+                found += 1;
+            }
+        }
+        Ok(found)
+    }
+
+    /// The test seam: a trigger file stands in for notify's `Rescan` flag.
+    fn poll_rescan_seam(&mut self) {
+        let Some(trigger) = &self.seams.rescan else {
+            return;
+        };
+        if std::fs::remove_file(trigger).is_ok() {
+            log::warn!("watch {}: seam: injecting a Rescan event", self.dir());
+            self.on_event(Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
+        }
+    }
+
+    pub(super) fn tick(&mut self, now: Instant) {
+        if self
+            .last_tick
+            .is_some_and(|last| now.saturating_duration_since(last) < self.tick)
+        {
+            return;
+        }
+        self.last_tick = Some(now);
+        let spec = &self.spec;
+        self.pending.refresh(now, |path| spec.snapshot(path));
+        let ready = self.pending.ready(now);
+        if ready.is_empty() || ready.is_subset(&self.held) {
+            return;
+        }
+        self.archive_batch(ready);
+    }
+
+    /// Archive one ready batch with one `add`, or hold it until the archive is unlocked.
+    pub(super) fn archive_batch(&mut self, batch: BTreeSet<PathBuf>) {
+        let archive = self.spec.archive.clone();
+        let key = match custody::resolve_key(&self.keys, &archive) {
+            Ok(KeyResolution::Ready(key)) => key,
+            Ok(KeyResolution::NeedPassword { .. }) => {
+                log::warn!(
+                    "watch {}: no key for {}; leaving {} files in place until `lokr unlock {}`",
+                    self.dir(),
+                    archive.display(),
+                    batch.len(),
+                    archive.display()
+                );
+                self.held = batch;
+                return;
+            }
+            Err(e) => {
+                log::error!(
+                    "watch {}: cannot get a key for {}: {e:#}; leaving {} files in place",
+                    self.dir(),
+                    archive.display(),
+                    batch.len()
+                );
+                self.held = batch;
+                return;
+            }
+        };
+        self.held.clear();
+        for path in &batch {
+            self.pending.forget(path);
+        }
+        let names: Vec<String> = batch.iter().map(|p| file_name(p)).collect();
+        log::info!(
+            "watch {}: batch of {} into {}: {}",
+            self.dir(),
+            batch.len(),
+            archive.display(),
+            names.join(", ")
+        );
+        match self.add(&batch, &key) {
+            Ok(outcome) => {
+                log::info!(
+                    "watch {}: batch into {} done: added {}, replaced {}, unchanged {}, kept {}",
+                    self.dir(),
+                    archive.display(),
+                    outcome.added,
+                    outcome.replaced,
+                    outcome.unchanged,
+                    outcome.kept.len()
+                );
+                for kept in outcome.kept {
+                    log::warn!(
+                        "watch {}: kept {} at {}: {}",
+                        self.dir(),
+                        kept.path.display(),
+                        kept.left_at.display(),
+                        kept.reason
+                    );
+                }
+            }
+            Err(e) => log::error!(
+                "watch {}: batch into {} failed: {e:#}; its files stay where they are",
+                self.dir(),
+                archive.display()
+            ),
+        }
+    }
+
+    /// The same plan and write as `lokr add <archive> <file>...` run from the watch dir: each
+    /// file is named by its file name.
+    fn add(&self, batch: &BTreeSet<PathBuf>, key: &ArchiveKey) -> Result<AddOutcome> {
+        let paths = batch
+            .iter()
+            .map(|path| {
+                let given = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or_else(|| eyre!("{} is not valid UTF-8", path.display()))?;
+                let absolute = path
+                    .to_str()
+                    .ok_or_else(|| eyre!("{} is not valid UTF-8", path.display()))?;
+                Ok(AddPath {
+                    given: given.to_string(),
+                    path: absolute.to_string(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let cwd = self
+            .spec
+            .dir
+            .to_str()
+            .ok_or_else(|| eyre!("{} is not valid UTF-8", self.dir()))?;
+        let plan = add::plan(&self.spec.archive, &paths, cwd, &self.spec.runtime_dir)?;
+        add::run(&self.spec.archive, key, plan, &self.add_seams)
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}

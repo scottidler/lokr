@@ -31,6 +31,7 @@ use crate::custody::{self, KeyResolution, SourceKey, lock_keys};
 use crate::keystore::KeyStore;
 use crate::peer::PeerCredentials;
 use crate::seams::AddSeams;
+use crate::watch::Watchers;
 use crate::{add, merge};
 
 /// Pause after a failed `accept` (for example EMFILE), so the loop does not spin.
@@ -51,6 +52,7 @@ pub struct Daemon {
     runtime_dir: PathBuf,
     add_seams: AddSeams,
     checkouts: Arc<Checkouts>,
+    watchers: Arc<Watchers>,
 }
 
 impl Daemon {
@@ -75,7 +77,17 @@ impl Daemon {
             runtime_dir,
             add_seams: AddSeams::none(),
             checkouts: Arc::new(checkouts),
+            watchers: Arc::new(Watchers::none()),
         }
+    }
+
+    pub fn with_watchers(mut self, watchers: Watchers) -> Self {
+        self.watchers = Arc::new(watchers);
+        self
+    }
+
+    pub fn watchers(&self) -> &Arc<Watchers> {
+        &self.watchers
     }
 
     pub fn with_checkouts(mut self, checkouts: Checkouts) -> Self {
@@ -200,6 +212,7 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Response {
                 let identity = custody::identity_of(&archive)?;
                 custody::unlock(&daemon.keys, &identity, &password)?;
                 daemon.checkouts.retry_waiting()?;
+                daemon.watchers.flush(&identity)?;
                 Ok(Response::Ok {
                     result: OpResult::Unlocked,
                 })
@@ -230,7 +243,7 @@ fn status(daemon: &Daemon) -> Result<Response> {
         result: OpResult::Status(StatusReport {
             unlocked,
             checkouts: daemon.checkouts.status()?,
-            watchers: Vec::new(),
+            watchers: daemon.watchers.status(),
         }),
     })
 }

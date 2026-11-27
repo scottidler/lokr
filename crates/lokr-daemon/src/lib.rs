@@ -1,5 +1,5 @@
 //! lokr-daemon: socket server, KeyStore, hardening (Phase 3), `add` (Phase 4), checkouts and
-//! their expiry (Phase 5), `merge` (Phase 6); watchers come in Phase 7.
+//! their expiry (Phase 5), `merge` (Phase 6), and the folder watchers (Phase 7).
 
 #![deny(clippy::unwrap_used)]
 
@@ -13,6 +13,7 @@ pub mod merge;
 pub mod peer;
 pub mod seams;
 pub mod server;
+pub mod watch;
 
 use std::sync::Arc;
 
@@ -26,12 +27,15 @@ use crate::checkout::expiry;
 use crate::instance::InstanceLock;
 use crate::keystore::KeyStore;
 use crate::peer::SoPeerCred;
-use crate::seams::AddSeams;
+use crate::seams::{AddSeams, WatchSeams};
 use crate::server::{CHECKOUTS_DIR, Daemon};
+use crate::watch::{WatchContext, Watchers};
 
 /// Run the daemon until SIGTERM or SIGINT. Order matters: harden before anything else, then the
-/// runtime dir, then the single-instance lock, and only then touch the socket and the checkouts.
-/// On SIGTERM or SIGINT the expiry scheduler stops, each checkout's edits are written back with
+/// runtime dir, then the single-instance lock, and only then touch the checkouts, the watchers and
+/// the socket. The watchers start before the socket is bound, so once a client can connect, every
+/// watch is registered and its startup scan done. On SIGTERM or SIGINT the expiry scheduler stops,
+/// the watchers stop (a batch in progress finishes), each checkout's edits are written back with
 /// the keys in hand (best effort; the checkouts stay), and the socket is removed.
 pub fn run(config: &Config) -> Result<()> {
     log::debug!("run: {} watch entries", config.watch.len());
@@ -40,10 +44,6 @@ pub fn run(config: &Config) -> Result<()> {
     let uid = nix::unistd::getuid().as_raw();
     instance::prepare_runtime_dir(&runtime_dir, uid)?;
     let instance = InstanceLock::acquire(&runtime_dir)?;
-    let listener = instance.bind_socket()?;
-    listener
-        .set_nonblocking(true)
-        .context("cannot make the socket non-blocking")?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -63,10 +63,30 @@ pub fn run(config: &Config) -> Result<()> {
     log::info!("run: {recovered} checkouts picked up from an earlier daemon");
     let cleared = merge::clear_stale_staging(&runtime_dir, uid)?;
     log::info!("run: {cleared} stale merge staging entries removed");
-    let daemon = Daemon::new(KeyStore::default(), uid, Box::new(SoPeerCred), IO_TIMEOUT, runtime_dir)
-        .with_add_seams(AddSeams::for_daemon())
-        .with_checkouts(checkouts);
-    let daemon = Arc::new(daemon);
+    let daemon = Daemon::new(
+        KeyStore::default(),
+        uid,
+        Box::new(SoPeerCred),
+        IO_TIMEOUT,
+        runtime_dir.clone(),
+    )
+    .with_add_seams(AddSeams::for_daemon())
+    .with_checkouts(checkouts);
+    // Every watch is registered and scanned before the socket answers.
+    let watchers = Watchers::start(
+        &config.watch,
+        &WatchContext {
+            keys: Arc::clone(daemon.keys()),
+            runtime_dir,
+            add_seams: Arc::new(AddSeams::for_daemon()),
+            seams: WatchSeams::for_daemon(),
+        },
+    );
+    let daemon = Arc::new(daemon.with_watchers(watchers));
+    let listener = instance.bind_socket()?;
+    listener
+        .set_nonblocking(true)
+        .context("cannot make the socket non-blocking")?;
     let served = runtime.block_on(async {
         let scheduler = tokio::spawn(expiry::run_scheduler(
             Arc::clone(daemon.keys()),
@@ -83,6 +103,10 @@ pub fn run(config: &Config) -> Result<()> {
         };
         let served = server::serve(Arc::clone(&daemon), listener, shutdown).await;
         scheduler.abort();
+        let watchers = Arc::clone(daemon.watchers());
+        if let Err(e) = tokio::task::spawn_blocking(move || watchers.shutdown()).await {
+            log::error!("run: stopping the watchers failed: {e}");
+        }
         let (keys, checkouts) = (Arc::clone(daemon.keys()), Arc::clone(daemon.checkouts()));
         if let Err(e) = tokio::task::spawn_blocking(move || expiry::save_on_shutdown(&keys, &checkouts)).await {
             log::error!("run: the shutdown save failed: {e}");

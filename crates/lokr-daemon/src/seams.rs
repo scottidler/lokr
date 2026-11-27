@@ -3,12 +3,13 @@
 //! Production passes [`AddSeams::none`], [`CheckoutSeams::none`] and the system clock. The
 //! `test-seams` cargo feature, enabled only by the `lokr` package's dev-dependency, compiles in
 //! the env readers: the end-to-end tests point `LOKR_TEST_SEAM_HOOK` at a script the daemon runs
-//! at each point, and `LOKR_TEST_CLOCK` at a file holding a clock offset in seconds. A release
-//! build has no code that reads either.
+//! at each point, `LOKR_TEST_CLOCK` at a file holding a clock offset in seconds, and
+//! `LOKR_TEST_WATCH_SEAM` at a directory whose `mute` and `rescan` files drop the watchers' events
+//! and inject a notify `Rescan`. A release build has no code that reads any of them.
 
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lokr_core::engine::{PathHook, WriteHooks};
@@ -85,6 +86,39 @@ pub fn clock_for_daemon() -> Arc<dyn Clock> {
     }
     Arc::new(SystemClock)
 }
+
+/// The watchers' stand-in for a lost inotify queue. Production has neither file.
+#[derive(Debug, Clone, Default)]
+pub struct WatchSeams {
+    /// While this file exists, every notify event is dropped, as an overflowed queue loses them.
+    pub mute: Option<PathBuf>,
+    /// When this file appears, a watcher removes it and handles a notify `Rescan` event.
+    pub rescan: Option<PathBuf>,
+}
+
+impl WatchSeams {
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// What the daemon's watchers run with: no seams, unless built with `test-seams` and
+    /// `LOKR_TEST_WATCH_SEAM` names a directory, which then holds the `mute` and `rescan` files.
+    pub fn for_daemon() -> Self {
+        #[cfg(feature = "test-seams")]
+        if let Some(dir) = std::env::var_os(WATCH_SEAM_ENV) {
+            let dir = PathBuf::from(dir);
+            log::warn!("seams: test watch seam {} is active", dir.display());
+            return Self {
+                mute: Some(dir.join("mute")),
+                rescan: Some(dir.join("rescan")),
+            };
+        }
+        Self::none()
+    }
+}
+
+#[cfg(feature = "test-seams")]
+pub const WATCH_SEAM_ENV: &str = "LOKR_TEST_WATCH_SEAM";
 
 #[cfg(feature = "test-seams")]
 pub const SEAM_HOOK_ENV: &str = "LOKR_TEST_SEAM_HOOK";
