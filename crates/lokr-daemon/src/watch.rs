@@ -12,7 +12,8 @@
 //!   offer files that had no event. They go through the same readiness rule.
 //! - Never a candidate: the watch's own archive, anything [`is_lokr_internal`] matches (the
 //!   archive's temp, lock and delete staging names), and anything under lokr's runtime dir (the
-//!   checkouts and merge staging). A watch path under lokr's runtime dir is refused outright.
+//!   checkouts and merge staging). A watch path or a watch archive under lokr's runtime dir is
+//!   refused outright.
 //! - No key for the archive: the batch stays where it is, a warning is logged once per batch, and
 //!   the next `Unlock` of that archive flushes it.
 //! - A watch path that cannot be watched (missing, not a directory, a bad pattern) is logged as
@@ -42,6 +43,7 @@ use notify::{EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 
 pub use ready::{Pending, Snapshot};
 
+use crate::destination::check_archive_destination;
 use crate::keystore::KeyStore;
 use crate::seams::{AddSeams, WatchSeams};
 use worker::{Msg, Worker};
@@ -103,6 +105,7 @@ impl WatchSpec {
         }
         let archive = archive_identity(&dir.join(&config.archive))
             .with_context(|| format!("bad watch archive {:?}", config.archive))?;
+        check_archive_destination(&archive, runtime_dir)?;
         Ok(Self {
             dir,
             archive,

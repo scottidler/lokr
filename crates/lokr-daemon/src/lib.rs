@@ -6,6 +6,7 @@
 pub mod add;
 pub mod checkout;
 pub mod custody;
+pub mod destination;
 pub mod harden;
 pub mod instance;
 pub mod keystore;

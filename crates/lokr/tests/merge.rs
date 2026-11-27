@@ -41,6 +41,27 @@ fn make(env: &Env, name: &str, password: &str, entries: Vec<NewEntry>) -> PathBu
     path
 }
 
+/// Audit round 3 finding 5: a merge DST under `$XDG_RUNTIME_DIR/lokr/` is refused before any
+/// password is asked for or any byte written.
+#[test]
+fn merge_refuses_a_dst_under_the_runtime_dir() {
+    let env = Env::new();
+    let src = make(&env, "src.7z", SRC_PW, vec![file("a.txt", b"alpha")]);
+    let daemon = env.start_daemon();
+    let dst = env.root().join("run/lokr/dst.7z");
+    engine::add(&dst, &key(DST_PW), vec![file("b.txt", b"bravo")], &WriteHooks::none()).expect("make dst");
+    let before = fs::read(&dst).expect("dst");
+
+    let src_arg = src.display().to_string();
+    let dst_arg = dst.display().to_string();
+    let out = env.lokr(&["--password-stdin", "merge", &src_arg, &dst_arg], "");
+    assert_eq!(out.status.code(), Some(1), "stdout: {}", text(&out.stdout));
+    let err = text(&out.stderr);
+    assert!(err.contains("is under lokr's runtime dir"), "{err}");
+    assert_eq!(fs::read(&dst).expect("dst"), before);
+    drop(daemon);
+}
+
 /// A 7z written by sevenz directly: `aes` is `(password, num_cycles_power)`.
 fn foreign(env: &Env, name: &str, aes: Option<(&str, u8)>, encrypt_header: bool, files: &[(&str, &[u8])]) -> PathBuf {
     let path = env.work().join(name);

@@ -289,6 +289,26 @@ fn add_keeps_sources_when_publish_uncertain() {
     drop(daemon);
 }
 
+/// Audit round 3 finding 5: an archive under `$XDG_RUNTIME_DIR/lokr/` (here the merge staging root,
+/// which the daemon clears at startup) is refused before anything is written; the source is kept.
+#[test]
+fn add_refuses_an_archive_under_the_runtime_dir() {
+    let env = Env::new();
+    let work = env.work();
+    write(&work.join("statement.pdf"), b"%PDF");
+    let daemon = env.start_daemon();
+    let archive = env.root().join("run/lokr/merge/saved.7z");
+    let archive_arg = archive.display().to_string();
+
+    let out = env.lokr(&["--password-stdin", "add", &archive_arg, "statement.pdf"], &stdin());
+    assert_eq!(out.status.code(), Some(1), "stdout: {}", text(&out.stdout));
+    let err = text(&out.stderr);
+    assert!(err.contains("is under lokr's runtime dir"), "{err}");
+    assert!(!archive.exists());
+    assert_eq!(fs::read(work.join("statement.pdf")).expect("kept"), b"%PDF");
+    drop(daemon);
+}
+
 /// Audit round 3 finding 2: after a `PublishedUncertain` add, the identical retry finds every item
 /// unchanged and writes nothing. While the archive's fsync keeps failing, the retry keeps every
 /// source and exits 1; once the fsync succeeds, the retry deletes them.

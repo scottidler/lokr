@@ -28,6 +28,7 @@ use crate::checkout::clock::SystemClock;
 use crate::checkout::manifest::{format_time, is_valid_id};
 use crate::checkout::{Checkouts, Lookup, SettleMode, Settled};
 use crate::custody::{self, KeyResolution, SourceKey, lock_keys};
+use crate::destination::check_archive_destination;
 use crate::keystore::KeyStore;
 use crate::peer::PeerCredentials;
 use crate::seams::AddSeams;
@@ -320,6 +321,7 @@ fn checkin(daemon: &Daemon, id: &str) -> Result<Response> {
 /// write and the source deletes.
 fn add(daemon: &Daemon, archive: &str, paths: &[AddPath], cwd: &str) -> Result<Response> {
     let identity = custody::identity_of(archive)?;
+    check_archive_destination(&identity, &daemon.runtime_dir)?;
     let plan = add::plan(&identity, paths, cwd, &daemon.runtime_dir)?;
     let key = match custody::resolve_key(&daemon.keys, &identity)? {
         KeyResolution::Ready(key) => key,
@@ -360,6 +362,7 @@ fn merge(daemon: &Daemon, src: &str, dst: &str) -> Result<Response> {
     if src == dst {
         bail!("cannot merge {} into itself", dst.display());
     }
+    check_archive_destination(&dst, &daemon.runtime_dir)?;
     for archive in [&src, &dst] {
         if !archive.is_file() {
             bail!("no archive at {}", archive.display());

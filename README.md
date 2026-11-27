@@ -40,7 +40,7 @@ global: --password-stdin, --config <FILE>
 
 - A quoted argument that is not an existing path and contains `*`, `?` or `[` is expanded by lokr against its cwd. Zero matches is an error and nothing is written.
 - Entry names are the path as you typed it, tar-style: the leading `/` is stripped, so `/home/x/a.pdf` is stored as `home/x/a.pdf`. A relative `a.pdf` is stored as `a.pdf`. A directory argument recurses, and its files keep the relative path under the name you gave.
-- Refused before anything is written: a `..` segment, a symlink, a FIFO, socket or device, the archive itself, lokr temp and lock files, anything under `$XDG_RUNTIME_DIR/lokr/`.
+- Refused before anything is written: a `..` segment, a symlink, a FIFO, socket or device, the archive itself, lokr temp and lock files, anything under `$XDG_RUNTIME_DIR/lokr/`. The archive itself may not live under `$XDG_RUNTIME_DIR/lokr/` either (the daemon clears its staging there); the same holds for a merge DST and a watch archive.
 - Same name and same content adds no entry. Same name and new content replaces the entry; the file on disk wins regardless of mtime.
 - Before any source is deleted, lokr re-opens the new archive and checks that its inventory equals what it meant to write. Each source is renamed to a private name, hashed, and unlinked only if it matches what the archive holds. A source that changed meanwhile is kept, named, and `lokr add` exits 1.
 - If the archive was written but the directory fsync failed, every source is kept and `lokr add` exits 1 with `archive written, durability not confirmed`.

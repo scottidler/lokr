@@ -134,6 +134,25 @@ fn resolve_refuses_what_cannot_be_watched() {
     );
 }
 
+/// Audit round 3 finding 5: a watch archive under lokr's runtime dir is refused.
+#[test]
+fn resolve_refuses_an_archive_under_the_runtime_dir() {
+    let fx = Fixture::new();
+    let archive = fx.runtime_dir().join("box.7z");
+    let err = WatchSpec::resolve(
+        &WatchConfig {
+            archive: archive.display().to_string(),
+            ..fx.config(&["*"])
+        },
+        &fx.runtime_dir(),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains(&format!("archive {} is under lokr's runtime dir", archive.display())),
+        "{err:#}"
+    );
+}
+
 #[test]
 fn resolve_puts_the_archive_in_the_watch_dir() {
     let fx = Fixture::new();
