@@ -68,12 +68,21 @@ impl Env {
 
     /// Spawn `lokr-daemon` with extra environment, e.g. a test seam.
     pub fn spawn_daemon_process_with(&self, envs: &[(&str, &OsStr)]) -> Child {
+        self.spawn_daemon_process_custom(envs, &[])
+    }
+
+    /// Spawn `lokr-daemon` with extra environment and with the variables in `removed` unset.
+    fn spawn_daemon_process_custom(&self, envs: &[(&str, &OsStr)], removed: &[&str]) -> Child {
         let stderr = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.daemon_stderr())
             .expect("stderr file");
-        self.command(env!("CARGO_BIN_EXE_lokr-daemon"))
+        let mut command = self.command(env!("CARGO_BIN_EXE_lokr-daemon"));
+        for name in removed {
+            command.env_remove(name);
+        }
+        command
             .envs(envs.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -89,8 +98,17 @@ impl Env {
 
     /// [`Env::start_daemon`] with extra environment for the daemon.
     pub fn start_daemon_with(&self, envs: &[(&str, &OsStr)]) -> Daemon {
+        self.start_daemon_custom(envs, &[])
+    }
+
+    /// [`Env::start_daemon`] with `RUST_LOG` unset, as the systemd unit runs it.
+    pub fn start_daemon_without_log_filter(&self) -> Daemon {
+        self.start_daemon_custom(&[], &["RUST_LOG"])
+    }
+
+    fn start_daemon_custom(&self, envs: &[(&str, &OsStr)], removed: &[&str]) -> Daemon {
         let mut daemon = Daemon {
-            child: Some(self.spawn_daemon_process_with(envs)),
+            child: Some(self.spawn_daemon_process_custom(envs, removed)),
         };
         let deadline = Instant::now() + STARTUP;
         while UnixStream::connect(self.socket()).is_err() {

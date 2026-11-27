@@ -14,6 +14,26 @@ use common::{Env, STARTUP, contains, text, wait_exit};
 const PASSWORD: &str = "Zebra-Quartz-9931-custody";
 const NO_DAEMON: &str = "lokr-daemon is not running: systemctl --user start lokr-daemon";
 
+/// Audit round 3 finding 4: the systemd unit sets no `RUST_LOG`, so the daemon's default filter
+/// must keep its info and warn lines (custody, checkout, locked watch batches).
+#[test]
+fn daemon_logs_info_with_rust_log_unset() {
+    let env = Env::new();
+    let daemon = env.start_daemon_without_log_filter();
+    assert!(daemon.terminate().success());
+    let log = fs::read(env.root().join("data/lokr/logs/lokr-daemon.log")).expect("daemon log");
+    assert!(
+        contains(&log, b"INFO") && contains(&log, b"run: SIGTERM"),
+        "{}",
+        text(&log)
+    );
+    assert!(
+        !contains(&log, b"DEBUG"),
+        "debug lines without RUST_LOG:\n{}",
+        text(&log)
+    );
+}
+
 #[test]
 fn password_never_logged() {
     let env = Env::new();

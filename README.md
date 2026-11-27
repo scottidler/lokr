@@ -65,7 +65,7 @@ global: --password-stdin, --config <FILE>
 
 **--password-stdin.** Reads one line per prompt, in prompt order, instead of the tty. A new archive reads one line with no confirmation. It exists for scripts and the end-to-end tests. The tty prompt is the default.
 
-Logs go to `~/.local/share/lokr/logs/lokr.log` and `lokr-daemon.log`.
+Logs go to `~/.local/share/lokr/logs/lokr.log` and `lokr-daemon.log`, at info and above unless `RUST_LOG` says otherwise.
 
 ## Config
 
