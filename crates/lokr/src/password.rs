@@ -5,10 +5,10 @@
 use std::io::{self, Read};
 
 use eyre::{Context, Result, bail};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
-/// Reserved up front so a typical password never reallocates (a reallocation leaves an unzeroed
-/// copy behind).
+/// Reserved up front, and the longest password `--password-stdin` accepts: the buffer never
+/// grows, so it never reallocates (a reallocation leaves an unzeroed copy behind).
 const PASSWORD_CAPACITY: usize = 4096;
 
 pub trait PasswordSource {
@@ -44,17 +44,20 @@ impl<R: Read> PasswordSource for StdinPasswords<R> {
     fn password(&mut self, archive: &str, create: bool) -> Result<Zeroizing<String>> {
         log::debug!("password: reading stdin for {archive} (create={create})");
         let mut bytes = Zeroizing::new(Vec::with_capacity(PASSWORD_CAPACITY));
-        let mut byte = [0u8; 1];
+        // Zeroized on every return, the read-error one included.
+        let mut byte = Zeroizing::new([0u8; 1]);
         loop {
-            match self.reader.read(&mut byte) {
+            match self.reader.read(&mut *byte) {
                 Ok(0) => break,
                 Ok(_) if byte[0] == b'\n' => break,
+                Ok(_) if bytes.len() == PASSWORD_CAPACITY => {
+                    bail!("--password-stdin: the password for {archive} is longer than {PASSWORD_CAPACITY} bytes")
+                }
                 Ok(_) => bytes.push(byte[0]),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e).context("cannot read the password from stdin"),
             }
         }
-        byte.zeroize();
         if bytes.last() == Some(&b'\r') {
             bytes.pop();
         }
@@ -104,6 +107,35 @@ mod tests {
         assert_eq!(source.password("/a.7z", false).unwrap().as_str(), "first");
         assert_eq!(source.password("/b.7z", true).unwrap().as_str(), "second");
         assert_eq!(source.password("/c.7z", false).unwrap().as_str(), "third");
+    }
+
+    /// Audit round 3 finding 9: the buffer never grows past its reserved capacity (a reallocation
+    /// would leave an unzeroed copy of the password behind): a longer line is refused.
+    #[test]
+    fn a_password_longer_than_the_buffer_is_refused() {
+        let mut longest = vec![b'p'; PASSWORD_CAPACITY];
+        longest.push(b'\n');
+        let mut source = StdinPasswords::new(&longest[..]);
+        assert_eq!(source.password("/a.7z", false).unwrap().len(), PASSWORD_CAPACITY);
+
+        let too_long = vec![b'p'; PASSWORD_CAPACITY + 1];
+        let mut source = StdinPasswords::new(&too_long[..]);
+        let err = source.password("/a.7z", false).unwrap_err();
+        assert!(err.to_string().contains("longer than 4096 bytes"), "{err}");
+    }
+
+    struct FailingReader;
+
+    impl Read for FailingReader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("stdin went away"))
+        }
+    }
+
+    #[test]
+    fn a_read_error_is_an_error() {
+        let err = StdinPasswords::new(FailingReader).password("/a.7z", false).unwrap_err();
+        assert!(format!("{err:#}").contains("stdin went away"), "{err:#}");
     }
 
     #[test]
