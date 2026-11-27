@@ -153,6 +153,87 @@ fn resolve_refuses_an_archive_under_the_runtime_dir() {
     );
 }
 
+/// Audit round 3 finding 6: the archive is created in the watch path; an absolute archive or one
+/// that climbs out (or down into a subdirectory) is refused.
+#[test]
+fn resolve_refuses_an_archive_outside_the_watch_dir() {
+    let fx = Fixture::new();
+    fs::create_dir_all(fx.dir().join("sub")).unwrap();
+    let outside = fx.root().join("elsewhere.7z");
+    for archive in [
+        "../outside.7z".to_string(),
+        outside.display().to_string(),
+        "sub/box.7z".to_string(),
+    ] {
+        let err = WatchSpec::resolve(
+            &WatchConfig {
+                archive: archive.clone(),
+                ..fx.config(&["*"])
+            },
+            &fx.runtime_dir(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("which is not in the watch path"),
+            "{archive}: {err:#}"
+        );
+    }
+}
+
+/// Audit round 3 finding 6: an entry whose archive is outside its watch path starts inactive.
+#[test]
+fn start_marks_an_archive_outside_the_watch_dir_inactive() {
+    let fx = Fixture::new();
+    let context = WatchContext {
+        keys: Arc::new(Mutex::new(KeyStore::default())),
+        runtime_dir: fx.runtime_dir(),
+        add_seams: Arc::new(AddSeams::none()),
+        seams: WatchSeams::none(),
+    };
+    let escaping = WatchConfig {
+        archive: "../outside.7z".to_string(),
+        ..fx.config(&["*.pdf"])
+    };
+    let watchers = Watchers::start(&[escaping], &context);
+    let status = watchers.status();
+    assert_eq!(status.len(), 1);
+    assert!(!status[0].active, "{status:?}");
+    watchers.shutdown();
+}
+
+/// Audit round 3 finding 6: two watches on one folder with overlapping patterns never offer each
+/// other's archive.
+#[test]
+fn every_configured_archive_is_excluded() {
+    let fx = Fixture::new();
+    let context = WatchContext {
+        keys: Arc::new(Mutex::new(KeyStore::default())),
+        runtime_dir: fx.runtime_dir(),
+        add_seams: Arc::new(AddSeams::none()),
+        seams: WatchSeams::none(),
+    };
+    let first = WatchConfig {
+        archive: "first.7z".to_string(),
+        ..fx.config(&["*"])
+    };
+    let second = WatchConfig {
+        archive: "second.7z".to_string(),
+        ..fx.config(&["*"])
+    };
+    let watchers = Watchers::start(&[first, second], &context);
+    assert!(watchers.status().iter().all(|w| w.active), "{:?}", watchers.status());
+    let specs = watchers.specs();
+    assert_eq!(specs.len(), 2);
+    for spec in &specs {
+        for archive in ["first.7z", "second.7z"] {
+            let path = fx.write(archive, b"an archive");
+            assert!(spec.is_excluded(&path), "{} offers {archive}", spec.archive.display());
+            assert!(spec.snapshot(&path).is_none());
+        }
+    }
+    watchers.shutdown();
+}
+
 #[test]
 fn resolve_puts_the_archive_in_the_watch_dir() {
     let fx = Fixture::new();

@@ -79,7 +79,8 @@ Watch behavior:
 - Watching is non-recursive. Only files directly in `path` are archived, and entries are named by file name.
 - `~` expands to the home directory in `path`.
 - A file is archived only after its size and mtime have stayed unchanged for `debounce`. A file still being written, or one that a writer reopens, waits.
-- The archive, lokr temp and lock files, and lokr's runtime dir are never archived, so a write does not retrigger itself.
+- Every configured watch archive, lokr temp and lock files, and lokr's runtime dir are never archived, so a write does not retrigger itself and two watches on one folder never archive each other's archive.
+- `archive` must land directly in `path`: an absolute path, `../x.7z` or `sub/x.7z` is logged as an error and `lokr status` shows that watcher inactive.
 - On startup, and after an inotify queue overflow, the daemon scans and picks up files that had no event.
 - A watch `path` that does not exist at startup is logged and skipped, and `lokr status` shows it inactive. The other watchers run.
 - If the daemon has no key for the watch archive, the files stay in place, a warning is logged per batch, and the batch is archived on the next `lokr unlock` of that archive. Run `lokr unlock <archive>` once after each daemon start.

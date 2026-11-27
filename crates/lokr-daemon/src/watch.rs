@@ -10,20 +10,23 @@
 //!   long. The ready candidates are one batch, and one `add`.
 //! - A startup scan, and a full rescan on notify's `Rescan` flag (an inotify queue overflow),
 //!   offer files that had no event. They go through the same readiness rule.
-//! - Never a candidate: the watch's own archive, anything [`is_lokr_internal`] matches (the
+//! - Never a candidate: any configured watch's archive (two watches on one folder never archive
+//!   each other's archive), anything [`is_lokr_internal`] matches (the
 //!   archive's temp, lock and delete staging names), and anything under lokr's runtime dir (the
 //!   checkouts and merge staging). A watch path or a watch archive under lokr's runtime dir is
 //!   refused outright.
 //! - No key for the archive: the batch stays where it is, a warning is logged once per batch, and
 //!   the next `Unlock` of that archive flushes it.
-//! - A watch path that cannot be watched (missing, not a directory, a bad pattern) is logged as
-//!   an error and skipped; the other watchers run, and `lokr status` shows it inactive.
+//! - A watch path that cannot be watched (missing, not a directory, a bad pattern, an archive
+//!   whose parent is not the watch path) is logged as an error and skipped; the other watchers
+//!   run, and `lokr status` shows it inactive.
 //!
 //! Only the watch directory's own entries are watched, not its subdirectories.
 
 mod ready;
 mod worker;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -60,6 +63,8 @@ pub struct WatchSpec {
     pub dir: PathBuf,
     /// The archive's identity.
     pub archive: PathBuf,
+    /// Every configured watch's archive identity, this one's included: none is ever a candidate.
+    pub watch_archives: BTreeSet<PathBuf>,
     pub patterns: GlobSet,
     pub debounce: Duration,
     /// lokr's runtime dir, canonicalized; nothing under it is a candidate.
@@ -68,7 +73,9 @@ pub struct WatchSpec {
 
 impl WatchSpec {
     /// Resolve a config entry: `~` expanded, the path an existing directory outside lokr's runtime
-    /// dir, at least one valid pattern, a non-zero debounce, the archive created in the path.
+    /// dir, at least one valid pattern, a non-zero debounce, the archive created in the path (its
+    /// parent is the watch dir) and outside the runtime dir. `watch_archives` holds only this
+    /// entry's archive; [`Watchers::start`] widens it to every configured archive.
     pub fn resolve(config: &WatchConfig, runtime_dir: &Path) -> Result<Self> {
         log::debug!("WatchSpec::resolve: {}", config.path.display());
         let path = expand_home(&config.path)?;
@@ -106,8 +113,17 @@ impl WatchSpec {
         let archive = archive_identity(&dir.join(&config.archive))
             .with_context(|| format!("bad watch archive {:?}", config.archive))?;
         check_archive_destination(&archive, runtime_dir)?;
+        if archive.parent() != Some(dir.as_path()) {
+            bail!(
+                "watch archive {:?} resolves to {}, which is not in the watch path {}",
+                config.archive,
+                archive.display(),
+                dir.display()
+            );
+        }
         Ok(Self {
             dir,
+            watch_archives: BTreeSet::from([archive.clone()]),
             archive,
             patterns,
             debounce: config.debounce,
@@ -115,10 +131,13 @@ impl WatchSpec {
         })
     }
 
-    /// The archive itself, a lokr temp, lock or delete staging name, or anything under lokr's
-    /// runtime dir.
+    /// Any configured watch's archive, a lokr temp, lock or delete staging name, or anything under
+    /// lokr's runtime dir.
     pub fn is_excluded(&self, path: &Path) -> bool {
-        path == self.archive || is_lokr_internal(path) || path.starts_with(&self.runtime_dir)
+        path == self.archive
+            || self.watch_archives.contains(path)
+            || is_lokr_internal(path)
+            || path.starts_with(&self.runtime_dir)
     }
 
     /// The file's current state when it is a candidate: directly in the watch dir, its name
@@ -171,6 +190,8 @@ pub struct WatchContext {
 
 struct Running {
     archive: PathBuf,
+    /// What the worker was started with.
+    spec: WatchSpec,
     tx: Sender<Msg>,
     thread: JoinHandle<()>,
 }
@@ -187,15 +208,33 @@ impl Watchers {
         Self::default()
     }
 
-    /// Start one watcher per entry. Each one's notify watch is registered and its startup scan
-    /// done before this returns, so nothing written afterwards can fall between the two. An entry
-    /// that cannot start is logged and kept as inactive.
+    /// Start one watcher per entry. Every entry is resolved first, so each watcher excludes every
+    /// configured archive. Each one's notify watch is registered and its startup scan done before
+    /// this returns, so nothing written afterwards can fall between the two. An entry that cannot
+    /// start is logged and kept as inactive.
     pub fn start(entries: &[WatchConfig], context: &WatchContext) -> Self {
         log::debug!("Watchers::start: {} entries", entries.len());
+        let resolved: Vec<Result<WatchSpec>> = entries
+            .iter()
+            .map(|config| WatchSpec::resolve(config, &context.runtime_dir))
+            .collect();
+        let watch_archives: BTreeSet<PathBuf> = entries
+            .iter()
+            .zip(&resolved)
+            .filter_map(|(config, spec)| match spec {
+                Ok(spec) => Some(spec.archive.clone()),
+                // An inactive entry's archive is still never offered to another watcher.
+                Err(_) => configured_archive(config),
+            })
+            .collect();
         let mut watchers = Self::none();
         let mut running = Vec::new();
-        for (index, config) in entries.iter().enumerate() {
-            match start_one(index, config, context) {
+        for (index, (config, spec)) in entries.iter().zip(resolved).enumerate() {
+            let started = spec.and_then(|mut spec| {
+                spec.watch_archives = watch_archives.clone();
+                start_one(index, spec, context)
+            });
+            match started {
                 Ok((spec, started)) => {
                     log::info!(
                         "watch {}: watching for {:?} into {}",
@@ -228,6 +267,14 @@ impl Watchers {
         self.infos.clone()
     }
 
+    /// The spec each running watcher was started with.
+    pub fn specs(&self) -> Vec<WatchSpec> {
+        match self.running.lock() {
+            Ok(running) => running.iter().map(|w| w.spec.clone()).collect(),
+            Err(poisoned) => poisoned.into_inner().iter().map(|w| w.spec.clone()).collect(),
+        }
+    }
+
     /// An `Unlock` of `archive`: each watcher of that archive retries the batch it holds.
     pub fn flush(&self, archive: &Path) -> Result<()> {
         let running = self.running.lock().map_err(|_| eyre!("the watcher list is poisoned"))?;
@@ -256,8 +303,14 @@ impl Watchers {
     }
 }
 
-fn start_one(index: usize, config: &WatchConfig, context: &WatchContext) -> Result<(WatchSpec, Running)> {
-    let spec = WatchSpec::resolve(config, &context.runtime_dir)?;
+/// Best effort: the identity a config entry's archive would have, for an entry that did not
+/// resolve.
+fn configured_archive(config: &WatchConfig) -> Option<PathBuf> {
+    let path = expand_home(&config.path).ok()?;
+    archive_identity(&path.join(&config.archive)).ok()
+}
+
+fn start_one(index: usize, spec: WatchSpec, context: &WatchContext) -> Result<(WatchSpec, Running)> {
     let (tx, rx) = mpsc::channel();
     let events = tx.clone();
     let mute = context.seams.mute.clone();
@@ -292,7 +345,13 @@ fn start_one(index: usize, config: &WatchConfig, context: &WatchContext) -> Resu
         })
         .context("cannot start the watcher thread")?;
     let archive = spec.archive.clone();
-    Ok((spec, Running { archive, tx, thread }))
+    let running = Running {
+        archive,
+        spec: spec.clone(),
+        tx,
+        thread,
+    };
+    Ok((spec, running))
 }
 
 #[cfg(test)]

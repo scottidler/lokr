@@ -13,7 +13,7 @@ watch:
   - path: ~/Downloads/statements
     # globset patterns, matched against the file name
     patterns: ["*.pdf"]
-    # created in `path`
+    # a file name, created in `path`; an absolute path, `..` or a subdirectory is refused
     archive: statements.7z
     # quiet period before a batch is archived
     debounce: 5s
