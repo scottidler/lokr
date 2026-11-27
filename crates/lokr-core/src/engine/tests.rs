@@ -541,3 +541,54 @@ fn missing_source_fails_before_publish() {
     assert!(!archive.exists());
     assert!(fx.leftovers().is_empty());
 }
+
+#[test]
+fn symlink_source_is_refused_not_followed() {
+    let fx = Fixture::new();
+    let archive = fx.archive();
+    let target = fx.dir.path().join("target.txt");
+    fs::write(&target, b"followed bytes").unwrap();
+    let link = fx.dir.path().join("link.txt");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let via_link = NewEntry::File {
+        name: "link.txt".to_string(),
+        source: EntrySource::Path(link.clone()),
+    };
+
+    // A new name: the open happens inside the write, so the write is not published.
+    let err = add(&archive, &key(), vec![via_link.clone()], &WriteHooks::none()).unwrap_err();
+    assert!(matches!(err, EngineError::NotPublished { .. }), "{err}");
+    assert!(err.to_string().contains("is a symlink"), "{err}");
+    assert!(!archive.exists());
+
+    // A colliding name: the pre-hash that decides dedupe vs replace refuses it too.
+    add_ok(&archive, vec![bytes_entry("link.txt", b"archived")]);
+    let err = add(&archive, &key(), vec![via_link], &WriteHooks::none()).unwrap_err();
+    assert!(err.to_string().contains("is a symlink"), "{err}");
+    assert_eq!(contents(&archive)["link.txt"].1, b"archived");
+}
+
+#[test]
+fn add_and_then_runs_under_the_archive_lock() {
+    let fx = Fixture::new();
+    let archive = fx.archive();
+    let (report, locked_elsewhere) = add_and_then(
+        &archive,
+        &key(),
+        vec![bytes_entry("a.txt", b"alpha")],
+        &WriteHooks::none(),
+        |report| {
+            assert!(report.publish.as_ref().is_some_and(Publish::is_published));
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .open(names::lock_path(&archive))
+                .unwrap();
+            let mut other = fd_lock::RwLock::new(file);
+            other.try_write().is_err()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.items[0].action, AddAction::Added);
+    assert!(locked_elsewhere, "the lock was free while `then` ran");
+}

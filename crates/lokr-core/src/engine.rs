@@ -11,7 +11,7 @@ mod lock;
 mod source;
 mod write;
 
-pub use add::{AddAction, AddReport, AddedItem, add};
+pub use add::{AddAction, AddReport, AddedItem, add, add_and_then};
 pub use crypto::{ArchiveKey, KDF_NUM_CYCLES_POWER};
 pub use error::{EngineError, PolicyViolation, SpecProblem};
 pub use hooks::{NameHook, PathHook, WriteHooks};

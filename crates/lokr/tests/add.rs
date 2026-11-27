@@ -1,0 +1,461 @@
+//! Phase 4 end to end: `lokr add` against a real `lokr-daemon`. The race and uncertain-publish
+//! tests drive the daemon's `test-seams` hooks (compiled in only through this package's
+//! dev-dependency) with a script that runs at the named point. Every daemon is reaped on drop.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use common::{Daemon, Env, text};
+use lokr_core::digest::Sha256Digest;
+use lokr_core::engine::{self, ArchiveKey, EntryKind};
+use lokr_core::names;
+
+const PASSWORD: &str = "Harbor-Lantern-5521-add";
+const SEAM_HOOK_ENV: &str = "LOKR_TEST_SEAM_HOOK";
+
+fn stdin() -> String {
+    format!("{PASSWORD}\n")
+}
+
+fn write(path: &Path, bytes: &[u8]) {
+    fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    fs::write(path, bytes).expect("write");
+}
+
+/// Every entry of `archive`: its kind and, for a file, the SHA-256 of its content.
+fn archived(archive: &Path) -> BTreeMap<String, (EntryKind, Option<Sha256Digest>)> {
+    let key = ArchiveKey::new(PASSWORD).expect("key");
+    let mut open = engine::open(archive, &key).expect("open archive");
+    let entries = open.entries();
+    let names = entries.iter().map(|e| e.name.clone()).collect();
+    let digests = open.hash_entries(&names).expect("hash entries").digests;
+    entries
+        .into_iter()
+        .map(|e| {
+            let digest = digests.get(&e.name).copied();
+            (e.name, (e.kind, digest))
+        })
+        .collect()
+}
+
+fn holds(archive: &Path, name: &str, bytes: &[u8]) -> bool {
+    archived(archive).get(name).and_then(|(_, digest)| *digest) == Some(Sha256Digest::of(bytes))
+}
+
+/// lokr temp and delete-staging files left anywhere under `dir` (lock files are kept by design).
+fn leftovers(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).expect("read_dir") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() && !path.is_symlink() {
+            found.extend(leftovers(&path));
+        } else if names::is_lokr_internal(&path) && !path.to_string_lossy().ends_with(".lokr-lock") {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// A daemon whose seam script runs `body` (sh) with `$1` the seam point and `$2`, `$3` its paths.
+fn daemon_with_seam(env: &Env, body: &str) -> Daemon {
+    let script = env.root().join("seam.sh");
+    fs::write(&script, format!("#!/bin/sh\nset -e\n{body}\n")).expect("write seam");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod seam");
+    env.start_daemon_with(&[(SEAM_HOOK_ENV, script.as_os_str())])
+}
+
+fn sh_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+#[test]
+fn add_removes_sources_after_verify() {
+    let env = Env::new();
+    let work = env.work();
+    write(&work.join("docs/a.txt"), b"alpha");
+    write(&work.join("docs/sub/b.txt"), b"bravo");
+    write(&work.join("docs/sub/empty.dat"), b"");
+    fs::create_dir_all(work.join("docs/hollow/deeper")).expect("mkdir");
+    write(&work.join("c.txt"), b"charlie");
+    write(&work.join("x.log"), b"x-ray");
+    write(&work.join("y.log"), b"yankee");
+    let daemon = env.start_daemon();
+
+    let out = env.lokr(
+        &["--password-stdin", "add", "box.7z", "docs", "c.txt", "*.log"],
+        &stdin(),
+    );
+    assert!(out.status.success(), "add: {}", text(&out.stderr));
+    let archive = work.join("box.7z");
+    assert_eq!(
+        text(&out.stdout),
+        format!("{}: added 10, replaced 0, unchanged 0\n", archive.display())
+    );
+
+    let entries = archived(&archive);
+    let file = |bytes: &[u8]| (EntryKind::File, Some(Sha256Digest::of(bytes)));
+    let dir = (EntryKind::Dir, None);
+    let expected: BTreeMap<String, (EntryKind, Option<Sha256Digest>)> = [
+        ("c.txt", file(b"charlie")),
+        ("docs", dir),
+        ("docs/a.txt", file(b"alpha")),
+        ("docs/hollow", dir),
+        ("docs/hollow/deeper", dir),
+        ("docs/sub", dir),
+        ("docs/sub/b.txt", file(b"bravo")),
+        (
+            "docs/sub/empty.dat",
+            (EntryKind::EmptyFile, Some(Sha256Digest::empty())),
+        ),
+        ("x.log", file(b"x-ray")),
+        ("y.log", file(b"yankee")),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_string(), value))
+    .collect();
+    assert_eq!(entries, expected);
+
+    // Every source is gone, the directory argument went bottom-up, nothing staged is left.
+    let mut remaining: Vec<String> = fs::read_dir(&work)
+        .expect("read work")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    remaining.sort();
+    assert_eq!(remaining, vec!["box.7z", "box.7z.lokr-lock"]);
+    assert!(leftovers(&env.root()).is_empty());
+    drop(daemon);
+}
+
+#[test]
+fn add_glob_with_no_match_writes_nothing() {
+    let env = Env::new();
+    let work = env.work();
+    write(&work.join("a.txt"), b"alpha");
+    let daemon = env.start_daemon();
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt", "*.pdf"], &stdin());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("no match for *.pdf"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(work.join("a.txt").exists());
+    assert!(!work.join("box.7z").exists());
+    drop(daemon);
+}
+
+#[test]
+fn add_keeps_source_changed_during_write() {
+    let env = Env::new();
+    let work = env.work();
+    let a = work.join("a.txt");
+    let b = work.join("b.txt");
+    write(&a, b"alpha");
+    write(&b, b"bravo");
+    // After the archive is built and verified, before it is renamed into place: a.txt is edited
+    // in place, as by a program still writing to it.
+    let daemon = daemon_with_seam(
+        &env,
+        &format!(
+            r#"if [ "$1" = before-rename ]; then printf ' edited' >> {}; fi"#,
+            sh_quote(&a)
+        ),
+    );
+
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt", "b.txt"], &stdin());
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(err.contains("1 sources archived but not deleted"), "{err}");
+    assert!(err.contains(&a.display().to_string()), "{err}");
+    assert!(err.contains("changed after it was archived"), "{err}");
+    assert!(!err.contains(&b.display().to_string()), "{err}");
+
+    let archive = work.join("box.7z");
+    assert!(holds(&archive, "a.txt", b"alpha"));
+    assert!(holds(&archive, "b.txt", b"bravo"));
+    assert_eq!(fs::read(&a).expect("a.txt kept"), b"alpha edited");
+    assert!(!b.exists(), "the unchanged source is still deleted");
+    assert!(leftovers(&env.root()).is_empty());
+    drop(daemon);
+}
+
+#[test]
+fn add_keeps_source_replaced_before_unlink() {
+    let env = Env::new();
+    let work = env.work();
+    let a = work.join("a.txt");
+    let b = work.join("b.txt");
+    write(&a, b"alpha");
+    write(&b, b"bravo");
+    // An editor's atomic replace (write a temp, rename it onto the name):
+    // - a.txt is replaced before lokr renames it to its delete name, so lokr stages the new file,
+    //   finds it does not match, and renames it back;
+    // - b.txt is replaced after lokr renamed it away, so the new file lands on the original name,
+    //   untouched, and only the archived copy under the delete name is unlinked.
+    let daemon = daemon_with_seam(
+        &env,
+        &format!(
+            r#"replace() {{ printf "$2" > "$1.editor-tmp"; mv "$1.editor-tmp" "$1"; }}
+if [ "$1" = before-stage ] && [ "$2" = {a} ]; then replace {a} 'alpha v2'; fi
+if [ "$1" = after-stage ] && [ "$2" = {b} ]; then replace {b} 'bravo v2'; fi"#,
+            a = sh_quote(&a),
+            b = sh_quote(&b),
+        ),
+    );
+
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt", "b.txt"], &stdin());
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains(&format!("  {}: changed after it was archived", a.display())),
+        "{err}"
+    );
+    assert!(!err.contains(&b.display().to_string()), "{err}");
+
+    let archive = work.join("box.7z");
+    assert!(holds(&archive, "a.txt", b"alpha"));
+    assert!(holds(&archive, "b.txt", b"bravo"));
+    assert_eq!(fs::read(&a).expect("a.txt kept"), b"alpha v2");
+    assert_eq!(fs::read(&b).expect("b.txt replacement kept"), b"bravo v2");
+    assert!(leftovers(&env.root()).is_empty());
+    drop(daemon);
+}
+
+#[test]
+fn add_leaves_changed_source_under_delete_name_when_name_taken() {
+    let env = Env::new();
+    let work = env.work();
+    let a = work.join("a.txt");
+    write(&a, b"alpha");
+    // After the rename to the delete name: the staged file is written through (a writer that
+    // held it open) and an editor creates a new a.txt, so the original name is taken.
+    let daemon = daemon_with_seam(
+        &env,
+        r#"if [ "$1" = after-stage ]; then printf ' appended' >> "$3"; printf 'new' > "$2"; fi"#,
+    );
+
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt"], &stdin());
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let staged = names::delete_staging_path_for_pid(&a, daemon_pid(&env));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains(&format!("{} (now at {})", a.display(), staged.display())),
+        "{err}"
+    );
+    assert!(err.contains("left under its delete name"), "{err}");
+    assert_eq!(fs::read(&staged).expect("staged kept"), b"alpha appended");
+    assert_eq!(fs::read(&a).expect("editor's file"), b"new");
+    assert!(holds(&work.join("box.7z"), "a.txt", b"alpha"));
+    drop(daemon);
+}
+
+/// The pid in the daemon's delete names: the one `lokr-daemon` process of this env.
+fn daemon_pid(env: &Env) -> u32 {
+    let staged: Vec<PathBuf> = leftovers(&env.work());
+    let name = staged
+        .first()
+        .and_then(|p| p.file_name())
+        .and_then(OsStr::to_str)
+        .expect("a staged file")
+        .to_string();
+    name.rsplit('-').next().expect("pid").parse().expect("numeric pid")
+}
+
+#[test]
+fn add_keeps_sources_when_publish_uncertain() {
+    let env = Env::new();
+    let work = env.work();
+    write(&work.join("docs/a.txt"), b"alpha");
+    write(&work.join("b.txt"), b"bravo");
+    // The archive is renamed into place, then the directory fsync "fails".
+    let daemon = daemon_with_seam(&env, r#"if [ "$1" = after-rename ]; then exit 1; fi"#);
+
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "docs", "b.txt"], &stdin());
+    assert_eq!(out.status.code(), Some(1));
+    let err = text(&out.stderr);
+    assert!(err.contains("archive written, durability not confirmed"), "{err}");
+    assert!(err.contains("kept every source"), "{err}");
+
+    assert!(holds(&work.join("box.7z"), "docs/a.txt", b"alpha"));
+    assert_eq!(fs::read(work.join("docs/a.txt")).expect("kept"), b"alpha");
+    assert_eq!(fs::read(work.join("b.txt")).expect("kept"), b"bravo");
+    assert!(leftovers(&env.root()).is_empty());
+    drop(daemon);
+}
+
+#[test]
+fn add_same_content_twice_has_one_entry() {
+    let env = Env::new();
+    let work = env.work();
+    let a = work.join("a.txt");
+    let daemon = env.start_daemon();
+
+    write(&a, b"alpha");
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt"], &stdin());
+    assert!(out.status.success(), "first add: {}", text(&out.stderr));
+    let archive = work.join("box.7z");
+    let first = fs::read(&archive).expect("archive");
+
+    write(&a, b"alpha");
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt"], &stdin());
+    assert!(out.status.success(), "second add: {}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).ends_with("added 0, replaced 0, unchanged 1\n"),
+        "{}",
+        text(&out.stdout)
+    );
+
+    let entries = archived(&archive);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(holds(&archive, "a.txt", b"alpha"));
+    assert_eq!(fs::read(&archive).expect("archive"), first, "nothing was rewritten");
+    assert!(!a.exists(), "a source the archive already holds is deleted");
+    drop(daemon);
+}
+
+#[test]
+fn add_older_file_replaces_entry() {
+    let env = Env::new();
+    let work = env.work();
+    let a = work.join("a.txt");
+    let daemon = env.start_daemon();
+
+    write(&a, b"newer content");
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt"], &stdin());
+    assert!(out.status.success(), "first add: {}", text(&out.stderr));
+
+    write(&a, b"older content");
+    let year_ago = SystemTime::now() - Duration::from_secs(365 * 24 * 3600);
+    fs::File::options()
+        .write(true)
+        .open(&a)
+        .expect("open")
+        .set_modified(year_ago)
+        .expect("set mtime");
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt"], &stdin());
+    assert!(out.status.success(), "second add: {}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).ends_with("added 0, replaced 1, unchanged 0\n"),
+        "{}",
+        text(&out.stdout)
+    );
+
+    let archive = work.join("box.7z");
+    assert_eq!(archived(&archive).len(), 1);
+    assert!(holds(&archive, "a.txt", b"older content"));
+    assert!(!a.exists());
+    drop(daemon);
+}
+
+#[test]
+fn add_rejects_dotdot_and_symlink() {
+    let env = Env::new();
+    let work = env.work();
+    let a = work.join("a.txt");
+    write(&a, b"alpha");
+    std::os::unix::fs::symlink(&a, work.join("link.txt")).expect("symlink");
+    write(&work.join("docs/b.txt"), b"bravo");
+    std::os::unix::fs::symlink(&a, work.join("docs/inner-link.txt")).expect("symlink");
+    let daemon = env.start_daemon();
+
+    for (args, says) in [
+        (vec!["../work/a.txt"], "has a `..` segment"),
+        (vec!["a.txt", "link.txt"], "link.txt is a symlink"),
+        (vec!["docs"], "inner-link.txt is a symlink"),
+    ] {
+        let mut argv = vec!["--password-stdin", "add", "box.7z"];
+        argv.extend(&args);
+        // No password on stdin: the daemon refuses the paths before it ever asks for one.
+        let out = env.lokr(&argv, "");
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let err = text(&out.stderr);
+        assert!(err.contains(says), "{args:?}: {err}");
+    }
+    // Refused before any password was asked for and before anything was written or deleted.
+    assert!(!work.join("box.7z").exists());
+    assert_eq!(fs::read(&a).expect("a.txt"), b"alpha");
+    assert_eq!(fs::read(work.join("docs/b.txt")).expect("b.txt"), b"bravo");
+    assert!(fs::symlink_metadata(work.join("link.txt")).expect("link").is_symlink());
+    drop(daemon);
+}
+
+#[test]
+fn add_rejects_archive_internal_and_runtime_paths() {
+    let env = Env::new();
+    let work = env.work();
+    write(&work.join("a.txt"), b"alpha");
+    let daemon = env.start_daemon();
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt"], &stdin());
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let archive = work.join("box.7z");
+    let before = fs::read(&archive).expect("archive");
+
+    write(&work.join("b.txt"), b"bravo");
+    // The cwd as a directory argument: its sorted walk reaches the archive first.
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "."], &stdin());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("box.7z is the archive itself"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    write(&work.join(".c.txt.lokr-del-12345"), b"staged");
+    let runtime_file = env.root().join("run/lokr/stray.txt");
+    write(&runtime_file, b"plaintext");
+    let runtime_arg = runtime_file.display().to_string();
+    for (args, says) in [
+        (vec!["b.txt", "box.7z"], "is the archive itself"),
+        (vec!["box.7z.lokr-lock"], "is a lokr temp, lock or delete staging file"),
+        (
+            vec![".c.txt.lokr-del-12345"],
+            "is a lokr temp, lock or delete staging file",
+        ),
+        (vec![runtime_arg.as_str()], "is under lokr's runtime dir"),
+    ] {
+        let mut argv = vec!["--password-stdin", "add", "box.7z"];
+        argv.extend(&args);
+        let out = env.lokr(&argv, &stdin());
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let err = text(&out.stderr);
+        assert!(err.contains(says), "{args:?}: {err}");
+    }
+    assert_eq!(fs::read(&archive).expect("archive"), before);
+    assert!(work.join("b.txt").exists() && runtime_file.exists());
+    drop(daemon);
+}
+
+#[test]
+fn add_absolute_path_under_cwd_is_stored_tar_style() {
+    let env = Env::new();
+    let work = env.work();
+    let a = work.join("docs/a.pdf");
+    write(&a, b"alpha");
+    write(&work.join("docs/b.log"), b"bravo");
+    write(&work.join("c.txt"), b"charlie");
+    let daemon = env.start_daemon();
+
+    // An absolute literal and an absolute glob, both under the cwd, plus a relative one.
+    let absolute = a.display().to_string();
+    let absolute_glob = format!("{}/docs/*.log", work.display());
+    let out = env.lokr(
+        &["--password-stdin", "add", "x.7z", &absolute, &absolute_glob, "c.txt"],
+        &stdin(),
+    );
+    assert!(out.status.success(), "add: {}", text(&out.stderr));
+
+    let tar_style = |path: &Path| path.display().to_string().trim_start_matches('/').to_string();
+    let names: Vec<String> = archived(&work.join("x.7z")).into_keys().collect();
+    let mut expected = vec![tar_style(&a), tar_style(&work.join("docs/b.log")), "c.txt".to_string()];
+    expected.sort();
+    assert_eq!(names, expected);
+    assert!(holds(&work.join("x.7z"), &tar_style(&a), b"alpha"));
+    assert!(!a.exists());
+    drop(daemon);
+}

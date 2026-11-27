@@ -5,23 +5,28 @@
 //! - A request line is capped at `MAX_LINE_BYTES` and must arrive within the I/O timeout. It is
 //!   read into one zeroed, never-reallocated `Zeroizing` buffer, because an `Unlock` line holds a
 //!   password.
-//! - Every connection is its own task, and archive work (the KDF of `Unlock`, key probing) runs on
-//!   a blocking worker, so the accept loop and `status` answer during a long operation.
+//! - Every connection is its own task, and archive work (the KDF of `Unlock`, key probing, `add`)
+//!   runs on a blocking worker, so the accept loop and `status` answer during a long operation.
 
 use std::future::Future;
 use std::os::fd::AsFd;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eyre::{Result, eyre};
-use lokr_ipc::{MAX_LINE_BYTES, OpResult, Request, Response, StatusReport, decode_line, encode_line};
+use lokr_ipc::{
+    AddPath, KeptSource, MAX_LINE_BYTES, OpResult, Request, Response, StatusReport, decode_line, encode_line,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use zeroize::Zeroizing;
 
+use crate::add;
 use crate::custody::{self, KeyResolution, lock_keys};
 use crate::keystore::KeyStore;
 use crate::peer::PeerCredentials;
+use crate::seams::AddSeams;
 
 /// Pause after a failed `accept` (for example EMFILE), so the loop does not spin.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -31,16 +36,32 @@ pub struct Daemon {
     own_uid: u32,
     peer: Box<dyn PeerCredentials>,
     io_timeout: Duration,
+    /// lokr's runtime dir, canonicalized: `add` refuses anything under it.
+    runtime_dir: PathBuf,
+    add_seams: AddSeams,
 }
 
 impl Daemon {
-    pub fn new(keys: KeyStore, own_uid: u32, peer: Box<dyn PeerCredentials>, io_timeout: Duration) -> Self {
+    pub fn new(
+        keys: KeyStore,
+        own_uid: u32,
+        peer: Box<dyn PeerCredentials>,
+        io_timeout: Duration,
+        runtime_dir: PathBuf,
+    ) -> Self {
         Self {
             keys: Mutex::new(keys),
             own_uid,
             peer,
             io_timeout,
+            runtime_dir,
+            add_seams: AddSeams::none(),
         }
+    }
+
+    pub fn with_add_seams(mut self, seams: AddSeams) -> Self {
+        self.add_seams = seams;
+        self
     }
 }
 
@@ -152,7 +173,9 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Response {
             })
             .await
         }
-        Request::Add { archive, .. } => needs_keys(daemon, vec![archive], "add").await,
+        Request::Add { archive, paths, cwd } => {
+            on_worker(daemon, move |daemon| add(daemon, &archive, &paths, &cwd)).await
+        }
         Request::Checkout { archive, .. } => needs_keys(daemon, vec![archive], "checkout").await,
         Request::Merge { src, dst } => needs_keys(daemon, vec![src, dst], "merge").await,
         Request::Checkin { .. } => Err(eyre!("not implemented: lokr checkin")),
@@ -177,8 +200,42 @@ fn status(daemon: &Daemon) -> Result<Response> {
     })
 }
 
+/// Plan first, so a rejected path fails before any password is asked for; then the key; then the
+/// write and the source deletes.
+fn add(daemon: &Daemon, archive: &str, paths: &[AddPath], cwd: &str) -> Result<Response> {
+    let identity = custody::identity_of(archive)?;
+    let plan = add::plan(&identity, paths, cwd, &daemon.runtime_dir)?;
+    let key = match custody::resolve_key(&daemon.keys, &identity)? {
+        KeyResolution::Ready(key) => key,
+        KeyResolution::NeedPassword { create } => {
+            return Ok(Response::NeedPassword {
+                archive: identity.display().to_string(),
+                create,
+            });
+        }
+    };
+    let outcome = add::run(&identity, &key, plan, &daemon.add_seams)?;
+    let kept = outcome
+        .kept
+        .into_iter()
+        .map(|kept| KeptSource {
+            path: kept.path.display().to_string(),
+            left_at: kept.left_at.display().to_string(),
+            reason: kept.reason,
+        })
+        .collect();
+    Ok(Response::Ok {
+        result: OpResult::Added {
+            added: outcome.added,
+            replaced: outcome.replaced,
+            unchanged: outcome.unchanged,
+            kept,
+        },
+    })
+}
+
 /// Resolve a key for each archive, in order; the first without one gets `NeedPassword`. With
-/// every key in hand, the op itself is not built yet (Phases 4-6).
+/// every key in hand, the op itself is not built yet (Phases 5-6).
 async fn needs_keys(daemon: &Arc<Daemon>, archives: Vec<String>, op: &'static str) -> Result<Response> {
     on_worker(daemon, move |daemon| {
         for archive in &archives {

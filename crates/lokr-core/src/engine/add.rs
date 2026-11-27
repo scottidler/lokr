@@ -4,7 +4,6 @@
 //! entry); adding new names decodes no existing block.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
 use std::path::Path;
 
 use super::crypto::ArchiveKey;
@@ -16,6 +15,7 @@ use super::write::{EntrySource, NewEntry, Publish, WriteSpec, open_existing, wri
 use crate::digest::Sha256Digest;
 use crate::entry::validate_entry_name;
 use crate::identity::archive_identity;
+use crate::regular_file;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddAction {
@@ -54,9 +54,36 @@ pub fn add(
     items: Vec<NewEntry>,
     hooks: &WriteHooks,
 ) -> Result<AddReport, EngineError> {
+    add_and_then(archive, key, items, hooks, |_| ()).map(|(report, ())| report)
+}
+
+/// [`add`], then `then` on the report while the archive lock is still held. A caller that deletes
+/// its sources does it here: no other writer can replace an entry between the publish and the
+/// delete check against the digest the archive holds.
+pub fn add_and_then<T>(
+    archive: &Path,
+    key: &ArchiveKey,
+    items: Vec<NewEntry>,
+    hooks: &WriteHooks,
+    then: impl FnOnce(&AddReport) -> T,
+) -> Result<(AddReport, T), EngineError> {
     let archive = archive_identity(archive).map_err(|e| EngineError::io("cannot resolve archive", archive, e))?;
     log::debug!("add: {} items to {}", items.len(), archive.display());
     with_archive_lock(&archive, || {
+        let report = add_locked(&archive, key, items, hooks)?;
+        let after = then(&report);
+        Ok((report, after))
+    })
+}
+
+fn add_locked(
+    archive: &Path,
+    key: &ArchiveKey,
+    items: Vec<NewEntry>,
+    hooks: &WriteHooks,
+) -> Result<AddReport, EngineError> {
+    let archive = archive.to_path_buf();
+    {
         let mut existing = open_existing(&archive, key)?;
         let mut seen = BTreeSet::new();
         for item in &items {
@@ -140,7 +167,7 @@ pub fn add(
             source_blocks_decoded: hash_decodes + report.source_blocks_decoded,
             raw_copied_blocks: report.raw_copied_blocks,
         })
-    })
+    }
 }
 
 /// Pre-hash a source whose name collides, to decide dedupe vs replace. The digest recorded in
@@ -149,7 +176,7 @@ fn source_digest(source: &EntrySource) -> Result<Sha256Digest, EngineError> {
     match source {
         EntrySource::Bytes(bytes) => Ok(Sha256Digest::of(bytes)),
         EntrySource::Path(path) => {
-            let mut file = File::open(path).map_err(|e| EngineError::io("cannot open source", path, e))?;
+            let mut file = regular_file::open(path).map_err(|e| EngineError::io("cannot open source", path, e))?;
             Sha256Digest::of_reader(&mut file).map_err(|e| EngineError::io("cannot read source", path, e))
         }
     }

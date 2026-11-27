@@ -20,7 +20,16 @@ fn every_request_round_trips() {
     });
     roundtrip_request(Request::Add {
         archive: "/a.7z".into(),
-        paths: vec!["/x".into(), "/y".into()],
+        paths: vec![
+            AddPath {
+                given: "x".into(),
+                path: "/w/x".into(),
+            },
+            AddPath {
+                given: "/y".into(),
+                path: "/y".into(),
+            },
+        ],
         cwd: "/".into(),
     });
     roundtrip_request(Request::Checkout {
@@ -49,6 +58,11 @@ fn every_response_round_trips() {
             added: 1,
             replaced: 2,
             unchanged: 3,
+            kept: vec![KeptSource {
+                path: "/w/a.txt".into(),
+                left_at: "/w/.a.txt.lokr-del-42".into(),
+                reason: "changed during add".into(),
+            }],
         },
     });
     roundtrip_response(Response::Ok {

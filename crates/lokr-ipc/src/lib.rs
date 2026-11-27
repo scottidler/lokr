@@ -29,7 +29,7 @@ pub enum Request {
     },
     Add {
         archive: String,
-        paths: Vec<String>,
+        paths: Vec<AddPath>,
         cwd: String,
     },
     Checkout {
@@ -45,6 +45,14 @@ pub enum Request {
         dst: String,
     },
     Status,
+}
+
+/// One `add` argument: the spelling the user gave (a glob match keeps its glob's form), from which
+/// the entry name is derived, and the absolute path the daemon opens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddPath {
+    pub given: String,
+    pub path: String,
 }
 
 /// Hand-written so a logged request can never carry the password.
@@ -90,6 +98,9 @@ pub enum OpResult {
         added: u32,
         replaced: u32,
         unchanged: u32,
+        /// Sources not deleted because they no longer matched the archived content; the CLI
+        /// names each one and exits 1.
+        kept: Vec<KeptSource>,
     },
     CheckedOut {
         id: String,
@@ -105,6 +116,16 @@ pub enum OpResult {
         deduped: u32,
     },
     Status(StatusReport),
+}
+
+/// A source `add` archived but did not delete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptSource {
+    /// The source as added.
+    pub path: String,
+    /// Where the file is now: `path` when it was restored, else its private delete name.
+    pub left_at: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

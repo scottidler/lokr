@@ -103,3 +103,81 @@
 
 ### Open questions
 - Phase 6: a merge SRC may be any readable 7z, but `Unlock` refuses an archive with a plaintext header (no way to check the password without a block decode). Should Phase 6 check such a password by decoding one block, or cache it unchecked?
+
+## Phase 4: `lokr add`
+### Design decisions
+- CLI (`crates/lokr/src/args.rs:expand`, `bin/lokr.rs:cmd_add`): an argument that names no existing path (`NotFound` or `NotADirectory`) and holds `*`, `?` or `[` is a glob. It is expanded with the `glob` crate against the CLI's cwd, shell-like (`*` matches neither `/` nor a leading `.`). Each glob's matches are sorted. A glob with no match fails with `no match for <arg>` before any request is sent. Every path, glob match or literal, is made absolute with `std::path::absolute`, which keeps `..` for the daemon to refuse. A non-UTF-8 path is an error; it is never converted lossily.
+- Entry names (`lokr-daemon/src/add/plan.rs:Planner::entry_name`): the wire's `Add{archive, paths, cwd}` carries absolute paths plus the cwd. The daemon recovers "the path as the user gave it": relative to the cwd when the path is under it, else the absolute path. `normalize_entry_name` then strips the leading `/`. Files under a directory argument keep that argument's name as a prefix (`docs` -> `docs/sub/b.txt`). The cwd itself as an argument (`lokr add x.7z .`) has no entry; its contents are named relative to it.
+- Loud rejections (`add/plan.rs:Rejection`, typed, `thiserror`), checked on every argument and on every path a directory walk finds, all before key resolution:
+  - a `..` component, a symlink (`lstat`), a FIFO, socket or device;
+  - `names::is_lokr_internal`;
+  - the archive itself (`archive_identity(path) == archive identity`, so another spelling of the same file is caught too);
+  - anything whose identity is under the canonicalized `$XDG_RUNTIME_DIR/lokr/`;
+  - two different paths that map to one entry name.
+  The same path given twice (a file plus its directory) is one entry. Planning runs before key resolution, so a rejected path fails before any password is asked for (`server.rs:add`; test `rejected_add_path_fails_before_any_password_is_asked`, and the e2e rejection cases send an empty stdin).
+- Directory arguments recurse in sorted order. Every directory found becomes a `NewEntry::Dir`, so an empty subdirectory survives in the archive. After the deletes, the directories are removed deepest first, each only if it is empty by then (`add/delete.rs:remove_empty_dirs`). A directory holding a kept source, or a file that arrived meanwhile, stays.
+- Race-free delete (`add/delete.rs:delete_verified`):
+  - Rename to `.<name>.lokr-del-<pid>` with `renameat2(RENAME_NOREPLACE)`. A stale file at the delete name is never overwritten; the source is then kept.
+  - Hash the renamed file through `regular_file::open` (`O_NOFOLLOW`).
+  - Unlink on a match against the digest the archive holds (`AddedItem::sha256`).
+  - On a mismatch, rename back with `RENAME_NOREPLACE`. When the name is taken, the file stays under the delete name and the report says where.
+  - Kept sources come back as data: `OpResult::Added { .., kept: Vec<KeptSource { path, left_at, reason }> }`. The CLI prints the counts, names each kept file, and exits 1.
+- The deletes run while the archive lock is still held (new `engine::add_and_then`; `engine::add` is now a thin wrapper over it). Otherwise a concurrent `add` could replace the entry between our publish and our hash check, and we would delete a source the archive no longer holds. Test: `add_and_then_runs_under_the_archive_lock`.
+- `PublishedUncertain` keeps every source: `lokr-daemon/src/add.rs:delete_sources` fails with `archive written, durability not confirmed: <error>; kept every source (N)`, and the CLI exits 1. When every input was unchanged (`publish: None`), the sources are still verified and deleted: their digests came from decoding the archive's own entries.
+- Orchestrator decision (resolves the Phase 2 open question): `EntrySource::Path` opens with `O_NOFOLLOW` too, in both the encoder feed (`engine/write.rs:open_source`) and the dedupe pre-hash (`engine/add.rs:source_digest`), through the new `lokr_core::regular_file::open`. That function sets `O_NOFOLLOW | O_NONBLOCK` (so a FIFO swapped in cannot block the open) and requires a regular file after `fstat`. The entry's times and mode now come from the open file's metadata (`write.rs:file_entry`, same attribute layout as sevenz's `from_path`), not from a second path lookup. Test: `symlink_source_is_refused_not_followed`.
+- Test-only seams (`lokr-daemon/src/seams.rs:AddSeams`): the engine `WriteHooks` plus `before_stage` and `after_stage` around the delete rename.
+  - The env reader `AddSeams::from_env` (`LOKR_TEST_SEAM_HOOK=<script>`, run as `<script> <point> <paths>`) is compiled only under the `test-seams` cargo feature. Only `crates/lokr`'s dev-dependency on `lokr-daemon` enables it.
+  - `cargo tree -e normal` shows `lokr-daemon []`; `-e dev` shows `[test-seams]`. `grep -a -c LOKR_TEST_SEAM_HOOK target/release/lokr-daemon` printed `0` (it printed `1` for the test-built debug binary).
+- E2E harness moved from `tests/custody.rs` to `tests/common/mod.rs` (`Env`, `Daemon` drop guard, `wait_exit`), with `start_daemon_with(envs)` added. `tests/add.rs` (10 tests) and `tests/custody.rs` share it; every daemon is reaped on drop.
+- `password_never_logged` now also runs `lokr --password-stdin add added.7z doc.txt` against an archive with no key: NeedPassword, stdin prompt, Unlock, resend. It asserts the source was deleted, `request: Add` and `send: Add` appear in both logs, and the password bytes (UTF-8 and UTF-16) appear in none.
+- Inverted pins: `server::tests::op_without_key_needs_password_then_unlock_resolves_it` now expects the add to succeed (archive created, source deleted) instead of `not implemented: lokr add`. `skeleton.rs` dropped `add` from the stub list, and `unlock_and_status_are_no_longer_stubs` became `unlock_status_and_add_are_no_longer_stubs`.
+- Break-on-purpose, each named test failed under one mutant and passed again after restore:
+  - `add_removes_sources_after_verify`: `delete_verified` returns early. `left: ["box.7z", "box.7z.lokr-lock", "c.txt", "docs", "x.log", "y.log"]`.
+  - `add_keeps_source_changed_during_write`: hash compare forced true. Exit `Some(0)`, expected `Some(1)`.
+  - `add_keeps_source_replaced_before_unlink`: hash by name then unlink by name, no private rename. The editor's `b.txt` replacement is gone (`b.txt replacement kept` expect failed).
+  - `add_keeps_sources_when_publish_uncertain`: the `PublishedUncertain` bail filtered out. Exit `Some(0)`.
+  - `add_same_content_twice_has_one_entry`: dedupe guard `&& false` in `engine/add.rs`. The `unchanged 1` output assertion failed.
+  - `add_older_file_replaces_entry`: different digest mapped to `Unchanged`. The second add exited 1, its source kept as changed.
+  - `add_rejects_dotdot_and_symlink`, mutant 1: `..` check off. The message became `cannot name an entry for .../work/../work/a.txt`.
+  - `add_rejects_dotdot_and_symlink`, mutant 2: symlink check off. The message became `link.txt is not a regular file or a directory`.
+  - `symlink_source_is_refused_not_followed`: `O_NOFOLLOW` dropped. The add published `link.txt`.
+
+### Deviations
+- The doc names the wire as `Add{archive, paths, cwd}` with absolutized paths. An absolute argument under the cwd (`lokr add x.7z /home/me/a.pdf` run from `/home/me`) is therefore stored as `a.pdf`, not tar's `home/me/a.pdf`: the daemon cannot tell it from a relative `a.pdf`. A relative argument gets exactly its given name. Changing the wire to carry the given spelling was out of this phase's scope.
+- `OpResult::Added` gained `kept: Vec<KeptSource>`, a protocol change while unreleased (Phase 1 notes allowed this). It reports partial success as data rather than an `Error` that would hide the counts.
+- Rejections beyond the doc's list: FIFOs, sockets and devices (`NotRegular`), two paths mapping to one entry name (`NameClash`), and non-UTF-8 paths. All fail loudly before writing.
+- `engine::add_and_then` is a new engine entry point, not in the Phase 4 bullets. It is needed so the deletes run under the archive lock. Same effect, correct seam.
+- The doc's `add_keeps_source_replaced_before_unlink` covers both timings in one test: a replace before the private rename (restored, exit 1, named) and a replace after it (the replacement is untouched, the archived copy is unlinked, not named). A tenth test, `add_leaves_changed_source_under_delete_name_when_name_taken`, covers the "original name taken" branch. `add_glob_with_no_match_writes_nothing` and `add_rejects_archive_internal_and_runtime_paths` are also beyond the named list.
+
+### Tradeoffs
+- A seam script run by the daemon (`LOKR_TEST_SEAM_HOOK`) vs named built-in mutations: a script lets each test say exactly what happens at the seam (append, atomic replace, fail), with no test-specific code in the daemon. The feature gate keeps it out of release builds.
+- Dir entries for every directory under a directory argument vs files only: with files only, an empty subdirectory would either be lost when the directories are removed, or block the removal. Dir entries make removing empty directories lossless.
+- Holding the archive lock across the deletes vs releasing it after the publish: a second `add` to the same archive waits for the hashes of the first add's sources. That wait buys a delete that never trusts a digest another writer could have replaced.
+- The check after the private rename stops name-based replaces (editor atomic saves). It does not stop a process that writes through a file descriptor it already holds between our hash and our unlink. Closing that would need a lease or `fanotify`, out of scope; the threat model is stray plaintext, not a hostile same-uid writer.
+
+### Open questions
+- Should `add` store an absolute argument under the cwd by its absolute name (tar semantics)? That needs the wire to carry each path's given spelling, or a flag per path.
+- Directory removal is skipped for the cwd itself (`lokr add x.7z .` leaves the cwd in place even when it ends up empty), because the cwd has no entry in the archive. Confirm that is wanted.
+
+## Phase 4 (revision): typed spelling on the wire, orchestrator decisions
+Supersedes the Phase 4 entries on entry naming. The earlier entries stay as written.
+
+### Design decisions
+- Supersedes the "Entry names" decision and the first Deviation (an absolute argument under the cwd stored as `a.pdf`). The orchestrator ruled that this broke the Data Model ("the path as the user gave it ... `/home/x/a.pdf` is stored as `home/x/a.pdf`"), and it is fixed rather than recorded:
+  - The wire is now `Add { archive, paths: Vec<AddPath { given, path }>, cwd }` (`lokr-ipc`). `given` is the spelling the user typed; `path` is the absolute path the daemon opens.
+  - The daemon names each entry from `given` (`add/plan.rs:given_name`): `normalize_entry_name` strips the leading `/` and drops `.` segments. A `given` that normalizes to nothing (`.`, `/`) has no entry, and its contents are named without a prefix. A directory's children are named `<dir name>/<child>` (`add/plan.rs:child_name`).
+  - The daemon checks that `given`, resolved against `cwd`, is `path`. Otherwise it fails with `GivenMismatch`, so the name and the bytes cannot drift apart.
+  - One path given under two spellings (`/w/a.pdf` and `a.pdf`) is refused (`TwoNames`). Two entries for one file would make the second source delete fail.
+- Glob matches keep their glob's form (`crates/lokr/src/args.rs:expand`). A relative glob gives cwd-relative spellings; an absolute glob gives absolute ones, so their names are tar-style. The CLI sends `path` re-collected from its components, so a trailing `/` does not travel.
+- Orchestrator decision: never remove the cwd, even when it ends up empty. This is now explicit: `AddPlan.cwd`, and `add.rs:delete_sources` skips a directory equal to it. Before, the cwd was spared only because it had no entry name. Test: `the_cwd_is_never_removed_even_when_empty` covers both `.` and the cwd's absolute path.
+- Orchestrator decision: a writer that holds the file open between our hash and our unlink is out of the threat model. The Phase 4 tradeoff entry stands.
+- New e2e test `add_absolute_path_under_cwd_is_stored_tar_style`: an absolute literal and an absolute glob under the cwd are stored with the leading `/` stripped, and a relative argument stays relative. Break-on-purpose: naming from the cwd-relative path instead of `given` failed it with `left: ["c.txt", "docs/a.pdf", "docs/b.log"]`. It passed again after restore.
+
+### Deviations
+- `OpResult::Added { kept }` and `Request::Add { paths: Vec<AddPath> }` are both wire changes while the protocol is unreleased.
+
+### Tradeoffs
+- Sending both spellings vs only the typed one plus the cwd (the daemon would join them itself): the CLI already resolves paths for glob expansion, and the daemon's `GivenMismatch` check turns any disagreement between the two into a loud error.
+
+### Open questions
+None.

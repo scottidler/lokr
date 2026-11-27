@@ -10,12 +10,12 @@
 //! [`Publish::PublishedUncertain`]: callers keep every source.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Cursor, Read};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use sevenz_rust2::{ArchiveEntry, ArchiveWriter, SourceReader};
+use sevenz_rust2::{ArchiveEntry, ArchiveWriter, NtTime, SourceReader};
 
 use super::crypto::{ArchiveKey, WriteCrypto};
 use super::error::{EngineError, SpecProblem};
@@ -26,7 +26,7 @@ use super::source::{self, BlockDecodes, EntryKind, OpenArchive};
 use crate::digest::{DigestSlot, HashingReader, Sha256Digest};
 use crate::entry::validate_entry_name;
 use crate::identity::archive_identity;
-use crate::names;
+use crate::{names, regular_file};
 
 /// Mode of a newly created archive. A rewrite keeps the original's mode.
 const NEW_ARCHIVE_MODE: u32 = 0o600;
@@ -34,7 +34,8 @@ const NEW_ARCHIVE_MODE: u32 = 0o600;
 /// Where an added file's bytes come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntrySource {
-    /// A file on disk, streamed and hashed while it feeds the encoder.
+    /// A file on disk, streamed and hashed while it feeds the encoder. Opened with `O_NOFOLLOW`:
+    /// a symlink at the path is refused, never followed.
     Path(PathBuf),
     /// Bytes already in memory.
     Bytes(Vec<u8>),
@@ -425,7 +426,10 @@ fn open_source(name: &str, source: EntrySource) -> Result<Opened, EngineError> {
             Ok(Opened::Data(ArchiveEntry::new_file(name), Box::new(Cursor::new(bytes))))
         }
         EntrySource::Path(path) => {
-            let mut file = File::open(&path).map_err(|e| EngineError::io("cannot open source", &path, e))?;
+            let mut file = regular_file::open(&path).map_err(|e| EngineError::io("cannot open source", &path, e))?;
+            let metadata = file
+                .metadata()
+                .map_err(|e| EngineError::io("cannot stat source", &path, e))?;
             let mut prefix = vec![0u8; 64 * 1024];
             let n = loop {
                 match file.read(&mut prefix) {
@@ -435,8 +439,7 @@ fn open_source(name: &str, source: EntrySource) -> Result<Opened, EngineError> {
                 }
             };
             prefix.truncate(n);
-            let mut entry = ArchiveEntry::from_path(&path, name.to_string());
-            entry.is_directory = false;
+            let mut entry = file_entry(name, &metadata);
             if n == 0 {
                 return Ok(Opened::Empty(empty_file_entry(entry)));
             }
@@ -444,6 +447,34 @@ fn open_source(name: &str, source: EntrySource) -> Result<Opened, EngineError> {
             Ok(Opened::Data(entry, Box::new(Cursor::new(prefix).chain(file))))
         }
     }
+}
+
+/// A file entry with the times and Unix mode of the opened source, taken from the open file
+/// (`fstat`), never from a second lookup of the path, which could name a different file. The
+/// attribute layout is sevenz's `ArchiveEntry::from_path`: st_mode in the high 16 bits, flagged by
+/// 0x8000, next to the DOS archive bit, plus the DOS read-only bit for a mode without write bits.
+fn file_entry(name: &str, metadata: &Metadata) -> ArchiveEntry {
+    let mut entry = ArchiveEntry::new_file(name);
+    if let Some(date) = metadata.modified().ok().and_then(|t| NtTime::try_from(t).ok()) {
+        entry.last_modified_date = date;
+        entry.has_last_modified_date = u64::from(date) > 0;
+    }
+    if let Some(date) = metadata.created().ok().and_then(|t| NtTime::try_from(t).ok()) {
+        entry.creation_date = date;
+        entry.has_creation_date = u64::from(date) > 0;
+    }
+    if let Some(date) = metadata.accessed().ok().and_then(|t| NtTime::try_from(t).ok()) {
+        entry.access_date = date;
+        entry.has_access_date = u64::from(date) > 0;
+    }
+    let mode = metadata.permissions().mode();
+    let mut attributes = 0x20;
+    if mode & 0o222 == 0 {
+        attributes |= 0x1;
+    }
+    entry.has_windows_attributes = true;
+    entry.windows_attributes = attributes | 0x8000 | ((mode & 0xFFFF) << 16);
+    entry
 }
 
 fn empty_file_entry(mut entry: ArchiveEntry) -> ArchiveEntry {

@@ -3,7 +3,7 @@ use std::io;
 use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
 
-use lokr_ipc::{PROTOCOL_VERSION, encode_line};
+use lokr_ipc::{AddPath, PROTOCOL_VERSION, encode_line};
 use tokio::sync::oneshot;
 
 use super::*;
@@ -24,7 +24,13 @@ fn own_uid() -> u32 {
 }
 
 fn daemon_with(peer: Box<dyn PeerCredentials>, io_timeout: Duration) -> Arc<Daemon> {
-    Arc::new(Daemon::new(KeyStore::default(), own_uid(), peer, io_timeout))
+    Arc::new(Daemon::new(
+        KeyStore::default(),
+        own_uid(),
+        peer,
+        io_timeout,
+        PathBuf::from("/nonexistent/lokr-runtime"),
+    ))
 }
 
 fn daemon() -> Arc<Daemon> {
@@ -176,11 +182,16 @@ async fn relative_archive_path_is_an_error() {
 async fn op_without_key_needs_password_then_unlock_resolves_it() {
     let (dir, real) = scratch();
     let archive = real.join("new.7z");
+    let source = real.join("a.txt");
+    std::fs::write(&source, b"alpha").unwrap();
     let d = daemon();
     let add = Request::Add {
         archive: archive.display().to_string(),
-        paths: vec!["/x".into()],
-        cwd: "/".into(),
+        paths: vec![AddPath {
+            given: "a.txt".into(),
+            path: source.display().to_string(),
+        }],
+        cwd: real.display().to_string(),
     };
     assert_eq!(
         exchange(&d, add.clone()).await,
@@ -189,9 +200,45 @@ async fn op_without_key_needs_password_then_unlock_resolves_it() {
             create: true
         }
     );
+    assert!(source.exists(), "nothing is deleted before the key is in hand");
     exchange(&d, unlock_request(&archive)).await;
-    // With the key in hand the request gets past custody to the op, which Phase 4 builds.
-    assert_eq!(error_message(exchange(&d, add).await), "not implemented: lokr add");
+    // With the key in hand the add runs: the archive is created and the source deleted.
+    assert_eq!(
+        exchange(&d, add).await,
+        Response::Ok {
+            result: OpResult::Added {
+                added: 1,
+                replaced: 0,
+                unchanged: 0,
+                kept: Vec::new()
+            }
+        }
+    );
+    assert!(archive.exists());
+    assert!(!source.exists());
+    drop(dir);
+}
+
+#[tokio::test]
+async fn rejected_add_path_fails_before_any_password_is_asked() {
+    let (dir, real) = scratch();
+    let archive = real.join("new.7z");
+    let target = real.join("a.txt");
+    std::fs::write(&target, b"alpha").unwrap();
+    let link = real.join("link.txt");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let d = daemon();
+    let add = Request::Add {
+        archive: archive.display().to_string(),
+        paths: vec![AddPath {
+            given: "link.txt".into(),
+            path: link.display().to_string(),
+        }],
+        cwd: real.display().to_string(),
+    };
+    let message = error_message(exchange(&d, add).await);
+    assert!(message.contains("is a symlink"), "{message}");
+    assert!(!archive.exists());
     drop(dir);
 }
 

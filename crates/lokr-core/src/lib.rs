@@ -11,6 +11,7 @@ pub mod entry;
 pub mod identity;
 pub mod logging;
 pub mod names;
+pub mod regular_file;
 pub mod runtime;
 
 pub use config::Config;

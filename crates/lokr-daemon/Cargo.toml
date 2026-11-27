@@ -13,8 +13,14 @@ log.workspace = true
 nix.workspace = true
 region.workspace = true
 secrecy.workspace = true
+thiserror = "2"
 tokio.workspace = true
 zeroize.workspace = true
+
+[features]
+# Compiles in the env-driven failure-injection seams of `add` (seams.rs). Enabled only by the
+# `lokr` package's dev-dependency, for its end-to-end tests; never by a release build.
+test-seams = []
 
 [dev-dependencies]
 sevenz-rust2 = "0.27.0"

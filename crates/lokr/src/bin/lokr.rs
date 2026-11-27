@@ -86,7 +86,12 @@ fn main() -> Result<()> {
             cmd_unlock(&mut transport, passwords.as_mut(), archive)
         }
         Command::Status => cmd_status(&mut transport()?),
-        Command::Add { .. } | Command::Checkout { .. } | Command::Checkin { .. } | Command::Merge { .. } => {
+        Command::Add { archive, paths } => {
+            let mut transport = transport()?;
+            let mut passwords = password_source(cli.password_stdin)?;
+            cmd_add(&mut transport, passwords.as_mut(), archive, paths)
+        }
+        Command::Checkout { .. } | Command::Checkin { .. } | Command::Merge { .. } => {
             bail!("not implemented: lokr {}", cli.command.name())
         }
     }
@@ -114,6 +119,61 @@ fn cmd_unlock(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource,
     client::unlock(transport, passwords, &shown, create)?;
     println!("unlocked {shown}");
     Ok(())
+}
+
+/// Expand globs and absolutize every path before anything is sent: a glob with no match fails
+/// here, before the daemon writes anything. Sources the daemon archived but did not delete are
+/// named, and the exit is 1.
+fn cmd_add(
+    transport: &mut dyn Transport,
+    passwords: &mut dyn PasswordSource,
+    archive: &Path,
+    args: &[String],
+) -> Result<()> {
+    let cwd = std::env::current_dir().context("cannot read the current directory")?;
+    let paths = lokr::args::expand(args, &cwd)?;
+    let archive = std::path::absolute(archive).with_context(|| format!("cannot resolve {}", archive.display()))?;
+    let request = Request::Add {
+        archive: utf8(&archive)?,
+        paths,
+        cwd: utf8(&cwd)?,
+    };
+    match client::request_with_password(transport, passwords, &request)? {
+        OpResult::Added {
+            added,
+            replaced,
+            unchanged,
+            kept,
+        } => {
+            println!(
+                "{}: added {added}, replaced {replaced}, unchanged {unchanged}",
+                archive.display()
+            );
+            if kept.is_empty() {
+                return Ok(());
+            }
+            let lines: Vec<String> = kept
+                .iter()
+                .map(|k| {
+                    if k.left_at == k.path {
+                        format!("  {}: {}", k.path, k.reason)
+                    } else {
+                        format!("  {} (now at {}): {}", k.path, k.left_at, k.reason)
+                    }
+                })
+                .collect();
+            bail!("{} sources archived but not deleted:\n{}", kept.len(), lines.join("\n"))
+        }
+        other => bail!("unexpected response to add: {other:?}"),
+    }
+}
+
+/// The wire carries paths as strings; a lossy conversion would name a different file.
+fn utf8(path: &Path) -> Result<String> {
+    match path.to_str() {
+        Some(text) => Ok(text.to_string()),
+        None => bail!("{} is not valid UTF-8", path.display()),
+    }
 }
 
 fn cmd_status(transport: &mut dyn Transport) -> Result<()> {

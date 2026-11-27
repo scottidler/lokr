@@ -2,5 +2,6 @@
 
 #![deny(clippy::unwrap_used)]
 
+pub mod args;
 pub mod client;
 pub mod password;
