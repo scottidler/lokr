@@ -395,12 +395,14 @@ async fn merge_asks_for_each_archive_once_then_merges() {
     };
     let src = make("src.7z", "source-password", "b.txt");
     let dst = make("dst.7z", PW, "a.txt");
+    crate::instance::prepare_runtime_dir(&real.join("run"), own_uid()).unwrap();
     let d = Arc::new(Daemon::new(
         KeyStore::default(),
         own_uid(),
         Box::new(SoPeerCred),
         Duration::from_secs(5),
-        real.clone(),
+        // lokr's runtime dir beside the archives, never above them: an archive under it is refused.
+        real.join("run"),
     ));
     let merge = Request::Merge {
         src: src.display().to_string(),
@@ -432,7 +434,7 @@ async fn merge_asks_for_each_archive_once_then_merges() {
         }
     );
     assert!(src.exists(), "SRC is never deleted");
-    assert_eq!(std::fs::read_dir(real.join("merge")).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(real.join("run/merge")).unwrap().count(), 0);
     drop(dir);
 }
 
