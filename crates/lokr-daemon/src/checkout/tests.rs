@@ -112,6 +112,78 @@ fn failed_extract_removes_the_partial_dir() {
     assert!(checkouts.is_empty().unwrap());
 }
 
+/// Audit round 3 finding 8: when the partial dir cannot be removed, the error says so and names
+/// it, instead of "nothing was left behind".
+#[test]
+fn failed_extract_reports_a_partial_dir_it_could_not_remove() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts().with_seams(CheckoutSeams {
+        extract: ExtractHooks {
+            after_entry: Some(Box::new(|file| {
+                // A dir the cleanup cannot empty: a file under a read-only dir.
+                let stuck = file.parent().unwrap().join("stuck");
+                fs::create_dir_all(&stuck)?;
+                fs::write(stuck.join("left.txt"), b"plaintext")?;
+                fs::set_permissions(&stuck, fs::Permissions::from_mode(0o500))?;
+                Err(io::Error::other("No space left on device"))
+            })),
+        },
+    });
+    let err = checkouts
+        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap_err();
+    let message = format!("{err:#}");
+    assert!(!message.contains("nothing was left behind"), "{message}");
+    assert!(message.contains("could not be removed"), "{message}");
+    assert!(message.contains("No space left on device"), "{message}");
+    assert!(checkouts.is_empty().unwrap());
+    for stuck in walk_dirs(checkouts.root()) {
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+fn walk_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.push(path.clone());
+            found.extend(walk_dirs(&path));
+        }
+    }
+    found
+}
+
+/// Audit round 3 finding 8: a duration whose deadline is out of range is an error before any
+/// plaintext is written: no checkout dir, no manifest.
+#[test]
+fn an_out_of_range_duration_fails_before_extracting() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    for duration in [Duration::MAX, Duration::from_secs(10_000 * 366 * 86_400)] {
+        let err = checkouts.create(&fx.archive(), &key(), duration).unwrap_err();
+        assert!(format!("{err:#}").contains("is too long"), "{err:#}");
+        assert!(
+            !checkouts.root().exists() || fs::read_dir(checkouts.root()).unwrap().count() == 0,
+            "plaintext was written"
+        );
+        assert!(checkouts.is_empty().unwrap());
+    }
+}
+
+/// Audit round 3 finding 8: a sub-second duration is not truncated into a deadline already due.
+#[test]
+fn a_sub_second_duration_is_not_due_at_once() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    let manifest = checkouts
+        .create(&fx.archive(), &key(), Duration::from_millis(1))
+        .unwrap();
+    assert!(manifest.expires_at > fx.clock.now());
+    assert!(checkouts.take_due().unwrap().0.is_empty());
+}
+
 #[test]
 fn finish_writes_back_and_removes() {
     let fx = Fixture::new();

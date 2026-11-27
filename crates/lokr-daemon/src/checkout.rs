@@ -31,7 +31,7 @@ use lokr_ipc::{CheckoutInfo, SavedAs};
 use tokio::sync::Notify;
 
 use self::clock::Clock;
-use self::manifest::{Manifest, format_time, is_valid_id, manifest_path, whole_seconds};
+use self::manifest::{Manifest, deadline, format_time, is_valid_id, manifest_path};
 use crate::instance::prepare_runtime_dir;
 
 /// How many write-back rounds a settle runs while files keep changing under it before it gives
@@ -182,9 +182,11 @@ impl Checkouts {
         prepare_runtime_dir(&self.root, self.own_uid)
     }
 
-    /// Decrypt `archive` into a new checkout that expires after `duration`.
+    /// Decrypt `archive` into a new checkout that expires after `duration`. The deadline is
+    /// computed and checked first, so a duration out of range fails before any plaintext exists.
     pub fn create(&self, archive: &Path, key: &ArchiveKey, duration: Duration) -> Result<Manifest> {
         log::debug!("create: {} for {duration:?}", archive.display());
+        let expires_at = deadline(self.clock.now(), duration)?;
         self.ensure_root()?;
         let (id, dir) = self.make_dir()?;
         let made = (|| -> Result<Manifest> {
@@ -192,7 +194,7 @@ impl Checkouts {
             let manifest = Manifest {
                 id: id.clone(),
                 archive: archive.to_path_buf(),
-                expires_at: whole_seconds(self.clock.now() + duration),
+                expires_at,
                 entries: extracted.files,
             };
             manifest.save(&self.root)?;
@@ -201,14 +203,20 @@ impl Checkouts {
         let manifest = match made {
             Ok(manifest) => manifest,
             Err(e) => {
-                match fs::remove_dir_all(&dir) {
-                    Ok(()) => log::warn!("create: checkout {id} failed; removed {}", dir.display()),
-                    Err(rm) => log::error!("create: checkout {id} failed and {} remains: {rm}", dir.display()),
-                }
-                return Err(e.wrap_err(format!(
-                    "checkout of {} failed; nothing was left behind",
-                    archive.display()
-                )));
+                let outcome = match fs::remove_dir_all(&dir) {
+                    Ok(()) => {
+                        log::warn!("create: checkout {id} failed; removed {}", dir.display());
+                        "nothing was left behind".to_string()
+                    }
+                    Err(rm) => {
+                        log::error!("create: checkout {id} failed and {} remains: {rm}", dir.display());
+                        format!(
+                            "its partial plaintext dir {} could not be removed ({rm}); remove it by hand",
+                            dir.display()
+                        )
+                    }
+                };
+                return Err(e.wrap_err(format!("checkout of {} failed; {outcome}", archive.display())));
             }
         };
         log::info!(

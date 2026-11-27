@@ -11,6 +11,7 @@
 //! (or has none) is an unsaved edit. Saved atomically: a temp file, fsync, rename.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -70,14 +71,37 @@ pub fn id_of_temp_name(name: &str) -> Option<&str> {
         .filter(|id| is_valid_id(id))
 }
 
-/// Whole seconds: what the manifest stores, so the in-memory deadline equals the file's.
-pub fn whole_seconds(time: SystemTime) -> SystemTime {
-    let secs = time.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    UNIX_EPOCH + Duration::from_secs(secs)
+/// The deadline of a checkout made at `now` for `duration`: rounded up to whole seconds (what the
+/// manifest stores, so the in-memory deadline equals the file's, and never earlier than asked for)
+/// and checked to fit the manifest's RFC 3339 form. An error here comes before any extract.
+pub fn deadline(now: SystemTime, duration: Duration) -> Result<SystemTime> {
+    let too_long = || {
+        eyre!(
+            "a checkout duration of {} is too long",
+            humantime::format_duration(duration)
+        )
+    };
+    let exact = now
+        .checked_add(duration)
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .ok_or_else(too_long)?;
+    let secs = exact.as_secs() + u64::from(exact.subsec_nanos() > 0);
+    let deadline = UNIX_EPOCH.checked_add(Duration::from_secs(secs)).ok_or_else(too_long)?;
+    try_format_time(deadline).map_err(|_| too_long())?;
+    Ok(deadline)
 }
 
+/// RFC 3339 in whole seconds, or an error for a time the format cannot hold (past year 9999).
+pub fn try_format_time(time: SystemTime) -> Result<String> {
+    let mut text = String::new();
+    write!(text, "{}", humantime::format_rfc3339_seconds(time))
+        .map_err(|_| eyre!("{time:?} cannot be written as an RFC 3339 time"))?;
+    Ok(text)
+}
+
+/// [`try_format_time`] for a deadline already checked by [`deadline`] or read from a manifest.
 pub fn format_time(time: SystemTime) -> String {
-    humantime::format_rfc3339_seconds(time).to_string()
+    try_format_time(time).unwrap_or_else(|e| format!("{e}"))
 }
 
 impl Manifest {
@@ -230,8 +254,28 @@ mod tests {
     }
 
     #[test]
-    fn whole_seconds_truncates() {
-        let t = UNIX_EPOCH + Duration::from_millis(1_500);
-        assert_eq!(whole_seconds(t), UNIX_EPOCH + Duration::from_secs(1));
+    fn deadline_rounds_up_to_whole_seconds() {
+        let now = UNIX_EPOCH + Duration::from_millis(1_500);
+        assert_eq!(
+            deadline(now, Duration::from_millis(1)).unwrap(),
+            UNIX_EPOCH + Duration::from_secs(2)
+        );
+        let whole = UNIX_EPOCH + Duration::from_secs(10);
+        assert_eq!(
+            deadline(whole, Duration::from_secs(5)).unwrap(),
+            UNIX_EPOCH + Duration::from_secs(15)
+        );
+    }
+
+    /// Audit round 3 finding 8: a deadline that overflows `SystemTime` or lands past year 9999
+    /// (where the manifest's RFC 3339 form ends) is an error, not a panic.
+    #[test]
+    fn deadline_out_of_range_is_an_error() {
+        let now = SystemTime::now();
+        let ten_thousand_years = Duration::from_secs(10_000 * 366 * 86_400);
+        for duration in [Duration::MAX, ten_thousand_years] {
+            let err = deadline(now, duration).unwrap_err();
+            assert!(err.to_string().contains("is too long"), "{err}");
+        }
     }
 }
