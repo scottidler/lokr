@@ -31,6 +31,8 @@ humantime.workspace = true
 # The end-to-end tests drive the daemon's failure-injection seams; a release build never has them.
 lokr-daemon = { workspace = true, features = ["test-seams"] }
 nix = { workspace = true, features = ["signal"] }
+# Writes the out-of-policy and plaintext-header archives the merge tests feed lokr.
+sevenz-rust2 = "0.27.0"
 tempfile.workspace = true
 
 [build-dependencies]

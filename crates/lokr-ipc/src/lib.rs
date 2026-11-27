@@ -115,9 +115,13 @@ pub enum OpResult {
         saved_as: Vec<SavedAs>,
     },
     Merged {
+        /// SRC entries added under their own name.
         added: u32,
-        renamed: u32,
+        /// SRC entries already in DST (same name and content, or same content at the keep-both
+        /// name), and directories DST already has.
         deduped: u32,
+        /// SRC entries whose name holds other content in DST, added under the keep-both name.
+        renamed: Vec<SavedAs>,
     },
     Status(StatusReport),
 }
@@ -132,8 +136,8 @@ pub struct KeptSource {
     pub reason: String,
 }
 
-/// A checked-out file written back under its keep-both name: the archive entry at `name` changed
-/// since checkout, so both versions are kept.
+/// An entry written under its keep-both name: at checkout write-back, the archive entry at `name`
+/// changed since checkout; at merge, DST holds other content at `name`. Both versions are kept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedAs {
     pub name: String,

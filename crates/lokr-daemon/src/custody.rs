@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use eyre::{Context, Result, bail, eyre};
-use lokr_core::engine::{self, ArchiveKey, EngineError};
+use lokr_core::engine::{self, ArchiveKey, EngineError, Protection};
 use lokr_core::identity::archive_identity;
 
 use crate::keystore::KeyStore;
@@ -36,23 +36,26 @@ pub fn identity_of(archive: &str) -> Result<PathBuf> {
     archive_identity(path).with_context(|| format!("cannot resolve archive {archive}"))
 }
 
-/// Check `password` against the archive and cache it. An existing archive must have an encrypted
-/// header (the only thing a password can be checked against without decoding a block) that the
-/// password opens. A missing archive caches the password as the key it will be created with.
-/// A wrong password, or a password whose pages cannot be locked, caches nothing.
+/// Check `password` against the archive and cache it. An unchecked password is never cached:
+///
+/// - an encrypted header must open with it;
+/// - a plaintext header over AES blocks (a merge source written by `7z a -p` without `-mhe`)
+///   parses under any password, so one of its blocks must decode with it, CRC32 verified;
+/// - an archive with nothing encrypted needs no password, and is refused.
+///
+/// A missing archive caches the password as the key it will be created with. A wrong password,
+/// or a password whose pages cannot be locked, caches nothing.
 pub fn unlock(keys: &Mutex<KeyStore>, identity: &Path, password: &str) -> Result<()> {
     log::debug!("unlock: {}", identity.display());
     let key = ArchiveKey::new(password)?;
     match fs::symlink_metadata(identity) {
-        Ok(_) => {
-            if !engine::header_is_encrypted(identity)? {
-                bail!(
-                    "cannot check a password against {}: its header is not encrypted",
-                    identity.display()
-                );
+        Ok(_) => match engine::protection(identity)? {
+            Protection::HeaderEncrypted => {
+                engine::open(identity, &key)?;
             }
-            engine::open(identity, &key)?;
-        }
+            Protection::BlocksEncrypted => engine::check_block_password(identity, &key)?,
+            Protection::Plaintext => bail!("{} is not encrypted: it needs no password", identity.display()),
+        },
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             log::debug!("unlock: {} does not exist yet; caching its new key", identity.display());
         }
@@ -107,11 +110,48 @@ pub fn resolve_key(keys: &Mutex<KeyStore>, identity: &Path) -> Result<KeyResolut
     Ok(KeyResolution::NeedPassword { create: false })
 }
 
+/// What a merge source gets from [`resolve_source_key`].
+#[derive(Debug)]
+pub enum SourceKey {
+    /// Read it with this key.
+    Ready(ArchiveKey),
+    /// Nothing in it is encrypted: read it without a key.
+    NotNeeded,
+    /// Ask the client for its password.
+    NeedPassword,
+}
+
+/// Find the key for a merge source, which may be any readable 7z. An encrypted header resolves
+/// like any archive ([`resolve_key`], probing included: the probe itself runs only when the
+/// archive is accepted). A plaintext header over AES blocks uses only a key cached for it by
+/// [`unlock`], which checked it on a block; no cached key is probed against it, because a
+/// plaintext header parses under any key. A plaintext archive needs no key.
+pub fn resolve_source_key(keys: &Mutex<KeyStore>, identity: &Path) -> Result<SourceKey> {
+    match engine::protection(identity)? {
+        Protection::HeaderEncrypted => Ok(match resolve_key(keys, identity)? {
+            KeyResolution::Ready(key) => SourceKey::Ready(key),
+            KeyResolution::NeedPassword { .. } => SourceKey::NeedPassword,
+        }),
+        Protection::BlocksEncrypted => Ok(match lock_keys(keys)?.key(identity)? {
+            Some(key) => {
+                log::debug!("resolve_source_key: cached key for {}", identity.display());
+                SourceKey::Ready(key)
+            }
+            None => SourceKey::NeedPassword,
+        }),
+        Protection::Plaintext => {
+            log::debug!("resolve_source_key: {} needs no key", identity.display());
+            Ok(SourceKey::NotNeeded)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use lokr_core::engine::{EntrySource, NewEntry, WriteHooks};
-    use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+    use sevenz_rust2::encoder_options::AesEncoderOptions;
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, Password, SourceReader};
 
     use super::*;
 
@@ -138,6 +178,27 @@ mod tests {
         let mut writer = ArchiveWriter::create(&path).unwrap();
         writer
             .push_archive_entry(ArchiveEntry::new_file("a.txt"), Some(&b"alpha"[..]))
+            .unwrap();
+        writer.finish().unwrap();
+        path
+    }
+
+    /// `7z a -p` without `-mhe`: a plaintext header over an AES-19 block.
+    fn make_plain_header_aes_archive(dir: &Path, name: &str, password: &str) -> PathBuf {
+        let path = dir.join(name);
+        let mut aes = AesEncoderOptions::new(Password::from(password));
+        aes.num_cycles_power = 19;
+        let mut writer = ArchiveWriter::create(&path).unwrap();
+        writer.set_content_methods(vec![
+            EncoderConfiguration::from(aes),
+            EncoderConfiguration::new(EncoderMethod::LZMA2),
+        ]);
+        writer.set_encrypt_header(false);
+        writer
+            .push_archive_entries(
+                vec![ArchiveEntry::new_file("a.txt")],
+                vec![SourceReader::new(&b"alpha"[..])],
+            )
             .unwrap();
         writer.finish().unwrap();
         path
@@ -230,14 +291,74 @@ mod tests {
         drop(dir);
     }
 
+    /// Phase 3 refused every plaintext-header archive (`unlock_plaintext_header_archive_is_refused`).
+    /// Phase 6 checks a password on a block instead; an archive with nothing encrypted is still
+    /// refused, because there is nothing to check a password against.
     #[test]
-    fn unlock_plaintext_header_archive_is_refused() {
+    fn unlock_unencrypted_archive_is_refused_as_needing_no_password() {
         let (dir, real) = base();
         let plain = make_plaintext_archive(&real, "plain.7z");
         let keys = Mutex::new(KeyStore::default());
         let err = unlock(&keys, &plain, PW).unwrap_err();
-        assert!(err.to_string().contains("header is not encrypted"), "{err}");
+        assert!(err.to_string().contains("it needs no password"), "{err}");
         assert!(lock_keys(&keys).unwrap().unlocked().is_empty());
+        drop(dir);
+    }
+
+    #[test]
+    fn unlock_plaintext_header_checks_the_password_on_a_block() {
+        let (dir, real) = base();
+        let blocks = make_plain_header_aes_archive(&real, "blocks.7z", PW);
+        let keys = Mutex::new(KeyStore::default());
+
+        let err = unlock(&keys, &blocks, "not-the-password").unwrap_err();
+        assert!(err.to_string().contains("wrong password"), "{err}");
+        assert!(
+            lock_keys(&keys).unwrap().unlocked().is_empty(),
+            "an unchecked password is never cached"
+        );
+
+        unlock(&keys, &blocks, PW).unwrap();
+        assert_eq!(lock_keys(&keys).unwrap().unlocked(), vec![blocks]);
+        drop(dir);
+    }
+
+    #[test]
+    fn source_key_resolution_by_protection() {
+        let (dir, real) = base();
+        let lokr = make_archive(&real, "lokr.7z", PW);
+        let blocks = make_plain_header_aes_archive(&real, "blocks.7z", PW);
+        let plain = make_plaintext_archive(&real, "plain.7z");
+        let keys = Mutex::new(KeyStore::default());
+
+        assert!(matches!(
+            resolve_source_key(&keys, &plain).unwrap(),
+            SourceKey::NotNeeded
+        ));
+        assert!(matches!(
+            resolve_source_key(&keys, &lokr).unwrap(),
+            SourceKey::NeedPassword
+        ));
+        unlock(&keys, &lokr, PW).unwrap();
+        // The same password is cached for `lokr.7z`, but never probed against a plaintext header.
+        assert!(matches!(
+            resolve_source_key(&keys, &blocks).unwrap(),
+            SourceKey::NeedPassword
+        ));
+        unlock(&keys, &blocks, PW).unwrap();
+        assert!(matches!(
+            resolve_source_key(&keys, &blocks).unwrap(),
+            SourceKey::Ready(_)
+        ));
+        assert!(matches!(resolve_source_key(&keys, &lokr).unwrap(), SourceKey::Ready(_)));
+
+        // An encrypted header is probed with the cached keys, as for any archive.
+        let second = make_archive(&real, "second.7z", PW);
+        assert!(matches!(
+            resolve_source_key(&keys, &second).unwrap(),
+            SourceKey::Ready(_)
+        ));
+        assert!(resolve_source_key(&keys, &real.join("missing.7z")).is_err());
         drop(dir);
     }
 

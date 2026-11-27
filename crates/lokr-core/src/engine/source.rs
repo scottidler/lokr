@@ -7,9 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use sevenz_rust2::{Archive, ArchiveEntry, BlockDecoder, EncoderMethod, Password, SIGNATURE_HEADER_SIZE};
+use sevenz_rust2::{Archive, ArchiveEntry, BlockDecoder, Coder, EncoderMethod, Password, SIGNATURE_HEADER_SIZE};
 
 use super::crypto::{ArchiveKey, KDF_NUM_CYCLES_POWER};
 use super::error::{EngineError, PolicyViolation};
@@ -78,9 +79,15 @@ impl fmt::Debug for OpenArchive {
 /// Open `path` with `key`, any readable 7z (a merge source may be one lokr did not write). Use
 /// [`open_accepted`] before writing to an archive.
 pub fn open(path: &Path, key: &ArchiveKey) -> Result<OpenArchive, EngineError> {
+    open_with(path, key.password().clone())
+}
+
+/// [`open`] with a raw password; the empty password opens an archive that needs none (a merge
+/// source whose header and blocks are plaintext).
+pub(crate) fn open_with(path: &Path, password: Password) -> Result<OpenArchive, EngineError> {
     log::debug!("open: {}", path.display());
     let mut file = File::open(path).map_err(|e| EngineError::io("cannot open archive", path, e))?;
-    let archive = Archive::read(&mut file, key.password()).map_err(|e| EngineError::from_read(path, e))?;
+    let archive = Archive::read(&mut file, &password).map_err(|e| EngineError::from_read(path, e))?;
     log::debug!(
         "open: {} has {} entries in {} blocks",
         path.display(),
@@ -91,7 +98,7 @@ pub fn open(path: &Path, key: &ArchiveKey) -> Result<OpenArchive, EngineError> {
         path: path.to_path_buf(),
         archive,
         file,
-        password: key.password().clone(),
+        password,
     })
 }
 
@@ -128,10 +135,7 @@ pub fn check_policy(archive: &Archive, header_encrypted: bool) -> Result<(), Pol
         return Err(PolicyViolation::HeaderNotEncrypted);
     }
     for (block, coders) in archive.blocks.iter().map(|b| &b.coders).enumerate() {
-        let aes = coders
-            .iter()
-            .find(|coder| coder.encoder_method_id() == EncoderMethod::ID_AES256_SHA256)
-            .ok_or(PolicyViolation::BlockNotEncrypted { block })?;
+        let aes = aes_coder(coders).ok_or(PolicyViolation::BlockNotEncrypted { block })?;
         let num_cycles_power = aes.properties().first().map_or(0, |b0| b0 & 0x3F);
         // 0x3F is 7z's raw-key mode: no key derivation at all.
         if !(KDF_NUM_CYCLES_POWER..0x3F).contains(&num_cycles_power) {
@@ -145,9 +149,25 @@ pub fn check_policy(archive: &Archive, header_encrypted: bool) -> Result<(), Pol
     Ok(())
 }
 
+/// The AES coder of a block's coder chain, if it has one.
+pub(crate) fn aes_coder(coders: &[Coder]) -> Option<&Coder> {
+    coders
+        .iter()
+        .find(|coder| coder.encoder_method_id() == EncoderMethod::ID_AES256_SHA256)
+}
+
 impl OpenArchive {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The `(device, inode)` of the opened file: two paths name the same archive when these match.
+    pub(crate) fn file_id(&self) -> Result<(u64, u64), EngineError> {
+        let meta = self
+            .file
+            .metadata()
+            .map_err(|e| EngineError::io("cannot stat archive", self.path.clone(), e))?;
+        Ok((meta.dev(), meta.ino()))
     }
 
     pub(crate) fn archive(&self) -> &Archive {

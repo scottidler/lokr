@@ -175,7 +175,7 @@ fn add_locked(
 fn source_digest(source: &EntrySource) -> Result<Sha256Digest, EngineError> {
     match source {
         EntrySource::Bytes(bytes) => Ok(Sha256Digest::of(bytes)),
-        EntrySource::Path(path) => {
+        EntrySource::Path(path) | EntrySource::Staged { path, .. } => {
             let mut file = regular_file::open(path).map_err(|e| EngineError::io("cannot open source", path, e))?;
             Sha256Digest::of_reader(&mut file).map_err(|e| EngineError::io("cannot read source", path, e))
         }

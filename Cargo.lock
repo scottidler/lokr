@@ -544,6 +544,7 @@ dependencies = [
  "lokr-ipc",
  "nix",
  "rpassword",
+ "sevenz-rust2",
  "tempfile",
  "zeroize",
 ]

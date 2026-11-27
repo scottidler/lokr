@@ -6,7 +6,7 @@
 //!   read into one zeroed, never-reallocated `Zeroizing` buffer, because an `Unlock` line holds a
 //!   password.
 //! - Every connection is its own task, and archive work (the KDF of `Unlock`, key probing, `add`,
-//!   `checkout`, `checkin`, and hashing checkouts for `status`) runs on a blocking worker, so the
+//!   `checkout`, `checkin`, `merge`, and hashing checkouts for `status`) runs on a blocking worker, so the
 //!   accept loop and `status` answer during a long operation.
 
 use std::future::Future;
@@ -16,21 +16,22 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eyre::{Result, bail, eyre};
+use lokr_core::engine::{self, EngineError, MergeAction, PolicyViolation, Publish, WriteHooks};
 use lokr_ipc::{
-    AddPath, KeptSource, MAX_LINE_BYTES, OpResult, Request, Response, StatusReport, decode_line, encode_line,
+    AddPath, KeptSource, MAX_LINE_BYTES, OpResult, Request, Response, SavedAs, StatusReport, decode_line, encode_line,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use zeroize::Zeroizing;
 
-use crate::add;
 use crate::checkout::clock::SystemClock;
 use crate::checkout::manifest::{format_time, is_valid_id};
 use crate::checkout::{Checkouts, Lookup, SettleMode, Settled};
-use crate::custody::{self, KeyResolution, lock_keys};
+use crate::custody::{self, KeyResolution, SourceKey, lock_keys};
 use crate::keystore::KeyStore;
 use crate::peer::PeerCredentials;
 use crate::seams::AddSeams;
+use crate::{add, merge};
 
 /// Pause after a failed `accept` (for example EMFILE), so the loop does not spin.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -212,7 +213,7 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Response {
             on_worker(daemon, move |daemon| checkout(daemon, &archive, duration.as_deref())).await
         }
         Request::Checkin { id } => on_worker(daemon, move |daemon| checkin(daemon, &id)).await,
-        Request::Merge { src, dst } => needs_keys(daemon, vec![src, dst], "merge").await,
+        Request::Merge { src, dst } => on_worker(daemon, move |daemon| merge(daemon, &src, &dst)).await,
     };
     outcome.unwrap_or_else(|e| Response::Error {
         message: format!("{e:#}"),
@@ -336,22 +337,71 @@ fn add(daemon: &Daemon, archive: &str, paths: &[AddPath], cwd: &str) -> Result<R
     })
 }
 
-/// Resolve a key for each archive, in order; the first without one gets `NeedPassword`. With
-/// every key in hand, the op itself is not built yet (Phase 6).
-async fn needs_keys(daemon: &Arc<Daemon>, archives: Vec<String>, op: &'static str) -> Result<Response> {
-    on_worker(daemon, move |daemon| {
-        for archive in &archives {
-            let identity = custody::identity_of(archive)?;
-            if let KeyResolution::NeedPassword { create } = custody::resolve_key(&daemon.keys, &identity)? {
-                return Ok(Response::NeedPassword {
-                    archive: identity.display().to_string(),
-                    create,
-                });
-            }
+/// Everything that can fail without a key fails first: the same archive twice, a missing
+/// archive, a DST whose header is plaintext. Then SRC's key (none for a SRC that needs none), then
+/// DST's, so a merge across two passwords asks at most twice. Then the merge itself, with plaintext
+/// staged only under the runtime dir.
+fn merge(daemon: &Daemon, src: &str, dst: &str) -> Result<Response> {
+    let src = custody::identity_of(src)?;
+    let dst = custody::identity_of(dst)?;
+    if src == dst {
+        bail!("cannot merge {} into itself", dst.display());
+    }
+    for archive in [&src, &dst] {
+        if !archive.is_file() {
+            bail!("no archive at {}", archive.display());
         }
-        Err(eyre!("not implemented: lokr {op}"))
+    }
+    if !engine::header_is_encrypted(&dst)? {
+        return Err(EngineError::Policy {
+            archive: dst,
+            violation: PolicyViolation::HeaderNotEncrypted,
+        }
+        .into());
+    }
+    let need_password = |archive: &PathBuf| Response::NeedPassword {
+        archive: archive.display().to_string(),
+        create: false,
+    };
+    let src_key = match custody::resolve_source_key(&daemon.keys, &src)? {
+        SourceKey::Ready(key) => Some(key),
+        SourceKey::NotNeeded => None,
+        SourceKey::NeedPassword => return Ok(need_password(&src)),
+    };
+    let dst_key = match custody::resolve_key(&daemon.keys, &dst)? {
+        KeyResolution::Ready(key) => key,
+        KeyResolution::NeedPassword { .. } => return Ok(need_password(&dst)),
+    };
+    let staging = merge::prepare_staging(&daemon.runtime_dir, daemon.own_uid)?;
+    let report = engine::merge(&src, src_key.as_ref(), &dst, &dst_key, &staging, &WriteHooks::none())?;
+    if let Some(Publish::PublishedUncertain { error }) = &report.publish {
+        bail!("archive written, durability not confirmed: {error}");
+    }
+    let (mut added, mut deduped) = (0, 0);
+    let mut saved_as = Vec::new();
+    for item in report.items {
+        match item.action {
+            MergeAction::Added => added += 1,
+            MergeAction::Deduped { .. } => deduped += 1,
+            MergeAction::Renamed { saved_as: name } => saved_as.push(SavedAs {
+                name: item.name,
+                saved_as: name,
+            }),
+        }
+    }
+    log::info!(
+        "merge: {} into {}: added {added}, renamed {}, deduped {deduped}",
+        src.display(),
+        dst.display(),
+        saved_as.len()
+    );
+    Ok(Response::Ok {
+        result: OpResult::Merged {
+            added,
+            deduped,
+            renamed: saved_as,
+        },
     })
-    .await
 }
 
 /// Run blocking archive work off the accept loop and the connection's task.

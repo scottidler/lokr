@@ -233,3 +233,54 @@ None.
 ### Open questions
 - A checkout whose archive was deleted or moved meanwhile: write-back recreates the archive at its old path with only the checkout's edited and new files (`write_back` logs a warning). Should it refuse instead and keep the edits?
 - Should `lokr status` print each checkout's dir as well as its id? `CheckoutInfo` has no dir field yet.
+
+## Phase 6: `merge`
+### Design decisions
+- Engine (`lokr-core/src/engine/merge.rs:merge`): `merge(src, src_key: Option<&ArchiveKey>, dst, dst_key, staging_root, hooks)`. Order, all under DST's archive lock:
+  - SRC and DST with the same archive identity fail with `EngineError::SameArchive` before the lock is taken. After both are opened, a matching `(dev, ino)` (a hard link, a symlinked file) is the same error.
+  - DST is opened with `open_accepted` first, so a refused DST fails before SRC is decoded or a byte is staged.
+  - SRC is opened with its key, or with the empty password when it needs none (`source::open_with`). Every SRC entry name is validated (no `..`, no absolute, normalized) and duplicates are refused, before staging.
+  - `stage_source` decodes each SRC block once. Each file entry is written to its own `0600`, `O_EXCL|O_NOFOLLOW` file in a fresh `0700` dir under `staging_root`, hashed while written. The dir is a `StagingDir` guard, removed on drop whether the merge succeeded or not. A staging write failure is reported as itself, not folded into the decoder's "maybe bad password" (same capture pattern as `extract`).
+  - DST entries are hashed only at the names a placement can look at: each SRC file's name and both keep-both forms (as `write_back` does). Merging only new names decodes no DST block (`dst_blocks_hashed == 0`, test `new_names_hash_no_dst_block_and_copy_every_dst_block_raw`).
+  - Placement is `collision::place_keep_both` over the DST slots, updated as each SRC entry is placed: dedupe, insert under the name, or insert under the short or full keep-both name. The full-hash name taken by other content is `CollisionError::FullHashNameTaken`, before anything is written.
+  - The write is `write_locked` with an empty `remove`: every DST block is copied raw, the new SRC entries are one new block under DST's key, and the inventory gate runs as for any write. Nothing new means no write at all (`publish: None`), so a re-merge leaves DST byte-identical.
+  - After the write, each written entry's digest (taken while the staging file fed the encoder) must equal the digest taken while SRC was decoded.
+- `EntrySource::Staged { path, meta: EntryMeta }` (`engine/write.rs`): read like `Path` (`O_NOFOLLOW`), but the entry keeps the SRC entry's times and Windows/Unix attributes instead of the staging file's. Empty SRC files are staged as empty files and go through the same path. Test: `merged_entry_keeps_the_source_entry_times`.
+- A SRC directory entry is deduped when DST has that directory, added when the name is free, and refused (`SpecProblem::DirOverFile`) when DST has a file of that name. A SRC file whose name is a DST directory gets the keep-both name (`Slot::Dir` is never the same content).
+- SRC is never locked, written or deleted. The merge reads the inode it opened, so a concurrent `add` to SRC (temp + rename) does not change what is read. Not locking SRC also rules out a lock-order deadlock between `merge a b` and `merge b a`.
+- Daemon (`lokr-daemon/src/server.rs:merge`): everything that can fail without a key fails first: the same identity (`cannot merge <dst> into itself`), a missing SRC or DST (`no archive at`), and a DST whose header is plaintext (the policy error). Then SRC's key, then DST's key; each missing one is a `NeedPassword`, so a merge across two passwords prompts twice at most (test `merge_across_passwords_opens_with_dst_key` counts two `send: Unlock` lines in the CLI log). `PublishedUncertain` is an error (`archive written, durability not confirmed`), as for `add`.
+- Staging root (`lokr-daemon/src/merge.rs`): `$XDG_RUNTIME_DIR/lokr/merge/`, created `0700` and owner-checked through `instance::prepare_runtime_dir`. At startup, after checkout recovery and while holding the instance lock, `clear_stale_staging` removes whatever a killed daemon left there. Test: `stale_merge_staging_is_cleared_at_startup`.
+- Wire and CLI: `OpResult::Merged { added, deduped, renamed: Vec<SavedAs> }`. `lokr merge` prints `merged <src> into <dst>: added N, renamed M, deduped K`, plus one line per rename: `<name> holds other content in <dst>; the incoming entry is saved as <saved_as>`.
+- Orchestrator decision 1 (resolves the Phase 3 open question, a merge SRC with a plaintext header):
+  - `engine::protection(path)` classifies an archive without a password: `HeaderEncrypted`, `BlocksEncrypted` (plaintext header over at least one AES block, what `7z a -p` without `-mhe` writes), or `Plaintext`.
+  - `custody::unlock`: `HeaderEncrypted` opens the header with the password, as before. `BlocksEncrypted` accepts the password only after `engine::check_block_password` decodes the smallest AES block whose entries all carry a CRC32, every entry read to its end so the decoder's CRC32 check runs. No such block is `EngineError::PasswordUncheckable`. `Plaintext` is refused with `<archive> is not encrypted: it needs no password`. An unchecked password is never cached.
+  - `custody::resolve_source_key` (merge SRC only): `Plaintext` needs no key (`SourceKey::NotNeeded`, the engine reads it with the empty password). `BlocksEncrypted` uses only a key that `Unlock` cached for that archive after the block check; no cached key is probed against it. `HeaderEncrypted` goes through `resolve_key`, whose probe still runs only on an accepted archive.
+  - Inverted pin: `custody::tests::unlock_plaintext_header_archive_is_refused` became `unlock_unencrypted_archive_is_refused_as_needing_no_password`. New: `unlock_plaintext_header_checks_the_password_on_a_block`, `source_key_resolution_by_protection`. Break-on-purpose: caching a `BlocksEncrypted` password without the block check failed `unlock_plaintext_header_checks_the_password_on_a_block` (`called Result::unwrap_err() on an Ok value`).
+- Orchestrator decision 2 (Phase 5 open question, archive deleted or moved while checked out): keep the current behavior. Write-back recreates the archive with the checkout's edited and new files and logs a warning, because that keeps the edits encrypted instead of losing them on tmpfs. No code change.
+- Orchestrator decision 3 (Phase 5 open question, the checkout dir in `lokr status`): not in scope. No code change.
+- Inverted pin: `skeleton.rs`'s `unbuilt_subcommands_exit_1_not_implemented` had `merge` as its only case and is removed; `merge` joined `built_subcommands_are_no_longer_stubs`, which now covers every subcommand.
+- Tests:
+  - `cargo test -p lokr --test merge`: 9, the six named plus `merge_same_archive_is_an_error_before_any_password`, `merge_src_without_encryption_or_with_a_plaintext_header`, `stale_merge_staging_is_cleared_at_startup`. Every daemon is a `Daemon` guard, reaped on drop.
+  - Core: `engine/merge/tests.rs` (12) and `engine/protection.rs` (3).
+  - Daemon: `merge.rs` (3), `custody.rs` (3 new or inverted), `server/tests.rs` (`merge_asks_for_each_archive_once_then_merges`, `merge_into_itself_or_a_missing_archive_fails_before_a_password`).
+- Break-on-purpose, each named test failed under one mutant in `engine/merge.rs` and passed again after restore:
+  - `merge_identical_entry_once`: identical content written again under its keep-both name instead of deduped. Got `added 1, renamed 1, deduped 0`. (A first mutant, ignoring DST's slots, also failed it, through the engine's `NameExists` guard.)
+  - `merge_conflict_renames_incoming`: a conflicting incoming entry dropped instead of renamed. Got `added 0, renamed 0, deduped 1`.
+  - `merge_conflict_with_occupied_suffix`: the full-hash name left out of the hashed candidates. The blocked merge failed with `entry "a.lokr-3a74...225d.txt" already exists and is not being replaced`, not the collision error, and the stderr assertion failed.
+  - `merge_twice_is_idempotent`: DST rewritten even with nothing new. `DST not rewritten` failed (a new salt and IV changed the bytes).
+  - `merge_across_passwords_opens_with_dst_key`: the write under SRC's key. `open archive: WrongPassword` with DST's key.
+  - `merge_refuses_weak_dst`: DST opened with `open` instead of `open_accepted`. Exit `Some(0)`, expected `Some(1)`.
+
+### Deviations
+- `OpResult::Merged` changed from `{ added, renamed: u32, deduped }` to `{ added, deduped, renamed: Vec<SavedAs> }`, a wire change while unreleased, so the user learns where each renamed entry went (as `CheckedIn.saved_as` does).
+- "Stream-decode SRC entries" stages each decoded entry to a file under `$XDG_RUNTIME_DIR/lokr/merge/<pid>-<n>/` and then feeds the encoder from it. sevenz's decoder is callback-driven and its encoder pulls from readers, so the two cannot be chained without a thread per entry. SRC is still decoded once, block by block, and its plaintext touches only tmpfs. Same effect, correct seam.
+- A missing DST is an error (`no archive at`), not a new archive: a typo in DST would otherwise create a new archive silently. The doc does not say either way.
+- Beyond the bullets: the `(dev, ino)` same-file check, SRC entry-name validation, the directory-over-file refusal, keeping SRC entries' times and attributes, and clearing stale staging at startup.
+
+### Tradeoffs
+- One decode pass that stages every SRC file vs a hash-only pass, then a second decode of only the blocks with entries to add: one pass decodes each SRC block once, at the cost of staging entries that turn out to be deduped (on tmpfs, removed when the merge ends). A re-merge of a large SRC therefore stages all of it once.
+- Holding DST's lock for the whole merge (SRC decode and staging included) vs locking only around the write: the DST hashes that placement relies on cannot go stale under a concurrent `add`, at the cost of blocking writes to DST during the SRC decode.
+- The post-write digest check fails after the rename has happened. Moving it before the rename would need the staging digests inside the engine's write path. The staging dir is `0700` on tmpfs, and the threat model excludes a hostile same-uid writer, so the check exists to make a fault loud, not to keep it out of DST.
+
+### Open questions
+- Should `merge` create a missing DST (re-encrypting SRC into a new lokr archive) instead of refusing it?

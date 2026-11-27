@@ -1,4 +1,4 @@
-//! Phase 1 skeleton: the CLI surface exists and every subcommand not built yet is an honest stub.
+//! Phase 1 skeleton: the CLI surface exists; since Phase 6 no subcommand is a stub any more.
 
 use std::process::{Command, Output};
 
@@ -31,20 +31,9 @@ fn help_lists_every_subcommand() {
     assert!(text.contains("--password-stdin"));
 }
 
-#[test]
-fn unbuilt_subcommands_exit_1_not_implemented() {
-    let home = scratch("stubs");
-    let cases: [&[&str]; 1] = [&["merge", "s.7z", "d.7z"]];
-    for args in cases {
-        let out = run(env!("CARGO_BIN_EXE_lokr"), args, &home);
-        assert_eq!(out.status.code(), Some(1), "{args:?}");
-        let err = String::from_utf8(out.stderr).expect("utf8");
-        assert!(err.contains("not implemented"), "{args:?}: {err}");
-    }
-}
-
-/// Phase 1 pinned `unlock`, `status`, `add`, `checkout` and `checkin` as stubs; Phases 3-5 built
-/// them. With no daemon they now fail on the connection, not as stubs.
+/// Phase 1 pinned every subcommand but `--help` as a stub; Phases 3-6 built them all (Phase 6
+/// retired `unbuilt_subcommands_exit_1_not_implemented`, whose last case was `merge`). With no
+/// daemon they now fail on the connection, not as stubs.
 #[test]
 fn built_subcommands_are_no_longer_stubs() {
     let home = scratch("built");
@@ -54,6 +43,7 @@ fn built_subcommands_are_no_longer_stubs() {
         &["add", "a.7z", "f"][..],
         &["checkout", "a.7z", "--for", "5m"][..],
         &["checkin", "0123abcd"][..],
+        &["merge", "s.7z", "d.7z"][..],
     ] {
         let out = run(env!("CARGO_BIN_EXE_lokr"), args, &home);
         assert_eq!(out.status.code(), Some(1), "{args:?}");

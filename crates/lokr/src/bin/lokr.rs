@@ -101,7 +101,11 @@ fn main() -> Result<()> {
             let mut passwords = password_source(cli.password_stdin)?;
             cmd_checkin(&mut transport, passwords.as_mut(), id)
         }
-        Command::Merge { .. } => bail!("not implemented: lokr {}", cli.command.name()),
+        Command::Merge { src, dst } => {
+            let mut transport = transport()?;
+            let mut passwords = password_source(cli.password_stdin)?;
+            cmd_merge(&mut transport, passwords.as_mut(), src, dst)
+        }
     }
 }
 
@@ -222,6 +226,41 @@ fn cmd_checkin(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource
             Ok(())
         }
         other => bail!("unexpected response to checkin: {other:?}"),
+    }
+}
+
+/// SRC is never written to or deleted. Each SRC entry DST already holds is deduped; one whose name
+/// holds other content in DST is added under its keep-both name, and named here.
+fn cmd_merge(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource, src: &Path, dst: &Path) -> Result<()> {
+    let src = std::path::absolute(src).with_context(|| format!("cannot resolve {}", src.display()))?;
+    let dst = std::path::absolute(dst).with_context(|| format!("cannot resolve {}", dst.display()))?;
+    let request = Request::Merge {
+        src: utf8(&src)?,
+        dst: utf8(&dst)?,
+    };
+    match client::request_with_password(transport, passwords, &request)? {
+        OpResult::Merged {
+            added,
+            deduped,
+            renamed,
+        } => {
+            println!(
+                "merged {} into {}: added {added}, renamed {}, deduped {deduped}",
+                src.display(),
+                dst.display(),
+                renamed.len()
+            );
+            for kept in renamed {
+                println!(
+                    "  {} holds other content in {}; the incoming entry is saved as {}",
+                    kept.name,
+                    dst.display(),
+                    kept.saved_as
+                );
+            }
+            Ok(())
+        }
+        other => bail!("unexpected response to merge: {other:?}"),
     }
 }
 

@@ -39,6 +39,51 @@ pub enum EntrySource {
     Path(PathBuf),
     /// Bytes already in memory.
     Bytes(Vec<u8>),
+    /// A file decoded from another archive into a private staging dir (a merge source entry). Read
+    /// like [`EntrySource::Path`], but the entry keeps the times and attributes of the entry it
+    /// was decoded from, not the staging file's.
+    Staged { path: PathBuf, meta: EntryMeta },
+}
+
+/// The times and attributes of an entry of another archive, carried onto the entry written for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryMeta {
+    created: Option<NtTime>,
+    modified: Option<NtTime>,
+    accessed: Option<NtTime>,
+    windows_attributes: Option<u32>,
+}
+
+impl EntryMeta {
+    pub(crate) fn of(entry: &ArchiveEntry) -> Self {
+        Self {
+            created: entry.has_creation_date.then_some(entry.creation_date),
+            modified: entry.has_last_modified_date.then_some(entry.last_modified_date),
+            accessed: entry.has_access_date.then_some(entry.access_date),
+            windows_attributes: entry.has_windows_attributes.then_some(entry.windows_attributes),
+        }
+    }
+
+    fn file_entry(&self, name: &str) -> ArchiveEntry {
+        let mut entry = ArchiveEntry::new_file(name);
+        if let Some(date) = self.created {
+            entry.creation_date = date;
+            entry.has_creation_date = true;
+        }
+        if let Some(date) = self.modified {
+            entry.last_modified_date = date;
+            entry.has_last_modified_date = true;
+        }
+        if let Some(date) = self.accessed {
+            entry.access_date = date;
+            entry.has_access_date = true;
+        }
+        if let Some(attributes) = self.windows_attributes {
+            entry.windows_attributes = attributes;
+            entry.has_windows_attributes = true;
+        }
+        entry
+    }
 }
 
 /// An entry to add.
@@ -425,28 +470,33 @@ fn open_source(name: &str, source: EntrySource) -> Result<Opened, EngineError> {
             }
             Ok(Opened::Data(ArchiveEntry::new_file(name), Box::new(Cursor::new(bytes))))
         }
-        EntrySource::Path(path) => {
-            let mut file = regular_file::open(&path).map_err(|e| EngineError::io("cannot open source", &path, e))?;
-            let metadata = file
-                .metadata()
-                .map_err(|e| EngineError::io("cannot stat source", &path, e))?;
-            let mut prefix = vec![0u8; 64 * 1024];
-            let n = loop {
-                match file.read(&mut prefix) {
-                    Ok(n) => break n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(EngineError::io("cannot read source", &path, e)),
-                }
-            };
-            prefix.truncate(n);
-            let mut entry = file_entry(name, &metadata);
-            if n == 0 {
-                return Ok(Opened::Empty(empty_file_entry(entry)));
-            }
-            entry.has_stream = true;
-            Ok(Opened::Data(entry, Box::new(Cursor::new(prefix).chain(file))))
-        }
+        EntrySource::Path(path) => open_file(&path, |metadata| file_entry(name, metadata)),
+        EntrySource::Staged { path, meta } => open_file(&path, |_| meta.file_entry(name)),
     }
+}
+
+/// Open a file source with `O_NOFOLLOW`; `entry_for` builds its entry from the open file's
+/// metadata.
+fn open_file(path: &Path, entry_for: impl FnOnce(&Metadata) -> ArchiveEntry) -> Result<Opened, EngineError> {
+    let mut file = regular_file::open(path).map_err(|e| EngineError::io("cannot open source", path, e))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| EngineError::io("cannot stat source", path, e))?;
+    let mut prefix = vec![0u8; 64 * 1024];
+    let n = loop {
+        match file.read(&mut prefix) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(EngineError::io("cannot read source", path, e)),
+        }
+    };
+    prefix.truncate(n);
+    let mut entry = entry_for(&metadata);
+    if n == 0 {
+        return Ok(Opened::Empty(empty_file_entry(entry)));
+    }
+    entry.has_stream = true;
+    Ok(Opened::Data(entry, Box::new(Cursor::new(prefix).chain(file))))
 }
 
 /// A file entry with the times and Unix mode of the opened source, taken from the open file

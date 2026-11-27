@@ -1,7 +1,7 @@
 //! The archive engine over sevenz-rust2: open with a password, list, stream-hash entries, the
 //! archive policy, append a batch as one solid block with raw copy of existing blocks, replace
 //! entries, and the inventory gate, all behind an atomic, locked write; plus extract and the
-//! checkout write-back.
+//! checkout write-back, and the merge of one archive into another.
 
 mod add;
 mod crypto;
@@ -10,6 +10,8 @@ mod extract;
 mod hooks;
 mod inventory;
 mod lock;
+mod merge;
+mod protection;
 mod source;
 mod write;
 mod write_back;
@@ -21,10 +23,12 @@ pub use extract::{Extracted, extract};
 pub use hooks::{ExtractHooks, NameHook, PathHook, WriteHooks};
 pub use inventory::{Crc32Display, InventoryMismatch};
 pub use lock::with_archive_lock;
+pub use merge::{MergeAction, MergeItem, MergeReport, merge};
+pub use protection::{Protection, check_block_password, protection};
 pub use source::{
     EntryInfo, EntryKind, HashedEntries, OpenArchive, check_policy, header_is_encrypted, open, open_accepted,
 };
-pub use write::{EntrySource, NewEntry, Publish, WriteReport, WriteSpec, write};
+pub use write::{EntryMeta, EntrySource, NewEntry, Publish, WriteReport, WriteSpec, write};
 pub use write_back::{WriteBackAction, WriteBackFile, WriteBackItem, WriteBackReport, write_back};
 
 #[cfg(test)]

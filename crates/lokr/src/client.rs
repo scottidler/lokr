@@ -182,8 +182,8 @@ mod tests {
         Response::Ok {
             result: OpResult::Merged {
                 added: 1,
-                renamed: 0,
                 deduped: 0,
+                renamed: Vec::new(),
             },
         }
     }

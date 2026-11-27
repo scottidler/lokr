@@ -374,3 +374,93 @@ async fn checkin_of_an_unknown_id_is_an_error() {
     let message = error_message(exchange(&d, Request::Checkin { id: "../x".into() }).await);
     assert!(message.contains("malformed checkout id"), "{message}");
 }
+
+#[tokio::test]
+async fn merge_asks_for_each_archive_once_then_merges() {
+    let (dir, real) = scratch();
+    let make = |name: &str, password: &str, entry: &str| {
+        let path = real.join(name);
+        let file = lokr_core::engine::NewEntry::File {
+            name: entry.to_string(),
+            source: lokr_core::engine::EntrySource::Bytes(entry.as_bytes().to_vec()),
+        };
+        lokr_core::engine::add(
+            &path,
+            &lokr_core::engine::ArchiveKey::new(password).unwrap(),
+            vec![file],
+            &WriteHooks::none(),
+        )
+        .unwrap();
+        path
+    };
+    let src = make("src.7z", "source-password", "b.txt");
+    let dst = make("dst.7z", PW, "a.txt");
+    let d = Arc::new(Daemon::new(
+        KeyStore::default(),
+        own_uid(),
+        Box::new(SoPeerCred),
+        Duration::from_secs(5),
+        real.clone(),
+    ));
+    let merge = Request::Merge {
+        src: src.display().to_string(),
+        dst: dst.display().to_string(),
+    };
+    let need = |archive: &PathBuf| Response::NeedPassword {
+        archive: archive.display().to_string(),
+        create: false,
+    };
+    assert_eq!(exchange(&d, merge.clone()).await, need(&src));
+    exchange(
+        &d,
+        Request::Unlock {
+            archive: src.display().to_string(),
+            password: Zeroizing::new("source-password".to_string()),
+        },
+    )
+    .await;
+    assert_eq!(exchange(&d, merge.clone()).await, need(&dst));
+    exchange(&d, unlock_request(&dst)).await;
+    assert_eq!(
+        exchange(&d, merge).await,
+        Response::Ok {
+            result: OpResult::Merged {
+                added: 1,
+                deduped: 0,
+                renamed: Vec::new()
+            }
+        }
+    );
+    assert!(src.exists(), "SRC is never deleted");
+    assert_eq!(std::fs::read_dir(real.join("merge")).unwrap().count(), 0);
+    drop(dir);
+}
+
+#[tokio::test]
+async fn merge_into_itself_or_a_missing_archive_fails_before_a_password() {
+    let (dir, real) = scratch();
+    let d = daemon();
+    let same = error_message(
+        exchange(
+            &d,
+            Request::Merge {
+                src: real.join("x.7z").display().to_string(),
+                dst: real.join(".").join("x.7z").display().to_string(),
+            },
+        )
+        .await,
+    );
+    assert!(same.contains("into itself"), "{same}");
+    let missing = error_message(
+        exchange(
+            &d,
+            Request::Merge {
+                src: real.join("none.7z").display().to_string(),
+                dst: real.join("dst.7z").display().to_string(),
+            },
+        )
+        .await,
+    );
+    assert!(missing.contains("no archive at"), "{missing}");
+    drop(dir);
+}

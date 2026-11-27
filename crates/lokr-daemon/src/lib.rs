@@ -1,5 +1,5 @@
 //! lokr-daemon: socket server, KeyStore, hardening (Phase 3), `add` (Phase 4), checkouts and
-//! their expiry (Phase 5); watchers come in Phase 7.
+//! their expiry (Phase 5), `merge` (Phase 6); watchers come in Phase 7.
 
 #![deny(clippy::unwrap_used)]
 
@@ -9,6 +9,7 @@ pub mod custody;
 pub mod harden;
 pub mod instance;
 pub mod keystore;
+pub mod merge;
 pub mod peer;
 pub mod seams;
 pub mod server;
@@ -60,6 +61,8 @@ pub fn run(config: &Config) -> Result<()> {
     .with_seams(seams::checkout_seams_for_daemon());
     let recovered = checkouts.recover()?;
     log::info!("run: {recovered} checkouts picked up from an earlier daemon");
+    let cleared = merge::clear_stale_staging(&runtime_dir, uid)?;
+    log::info!("run: {cleared} stale merge staging entries removed");
     let daemon = Daemon::new(KeyStore::default(), uid, Box::new(SoPeerCred), IO_TIMEOUT, runtime_dir)
         .with_add_seams(AddSeams::for_daemon())
         .with_checkouts(checkouts);

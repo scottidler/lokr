@@ -40,6 +40,12 @@ pub enum EngineError {
     #[error(transparent)]
     EntryName(#[from] EntryNameError),
 
+    #[error("cannot check a password against {archive}: {reason}")]
+    PasswordUncheckable { archive: PathBuf, reason: &'static str },
+
+    #[error("cannot merge {archive} into itself")]
+    SameArchive { archive: PathBuf },
+
     #[error("{archive} holds entry {name:?} more than once")]
     DuplicateEntry { archive: PathBuf, name: String },
 
@@ -123,4 +129,6 @@ pub enum SpecProblem {
     NameExists(String),
     #[error("entry {0:?} is to be removed but is not in the archive")]
     RemoveMissing(String),
+    #[error("directory entry {0:?} would land on a file of the same name")]
+    DirOverFile(String),
 }

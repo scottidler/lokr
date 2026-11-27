@@ -85,8 +85,11 @@ fn every_response_round_trips() {
     roundtrip_response(Response::Ok {
         result: OpResult::Merged {
             added: 1,
-            renamed: 0,
             deduped: 4,
+            renamed: vec![SavedAs {
+                name: "a.pdf".into(),
+                saved_as: "a.lokr-0123abcd.pdf".into(),
+            }],
         },
     });
     roundtrip_response(Response::Ok {
