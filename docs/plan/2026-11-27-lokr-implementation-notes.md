@@ -327,3 +327,23 @@ None.
 
 ### Open questions
 - Should a watch entry also cover subdirectories of `path` (entries named `<sub>/<file>`, empty subdirectories removed)? Not built.
+
+## Phase 8: Unit file and README
+### Design decisions
+- `systemd/lokr-daemon.service`: aka's shape (`Type=simple`, `Restart=always`, `RestartSec=5`, `WantedBy=default.target`) with `ExecStart=%h/.cargo/bin/lokr-daemon` and `TimeoutStopSec=5min`. No `Environment` line, no secrets. aka's `After=graphical-session.target` is left out: the daemon needs only `$XDG_RUNTIME_DIR`, which the user manager provides, and the doc's list does not include it.
+- `crates/lokr/tests/unit_file.rs`: `unit_file_shape` parses the unit as plain INI (no `systemd-analyze`) and asserts each key appears exactly once with the doc's value, `ExecStart` ends in `/lokr-daemon`, and neither `Environment` nor `EnvironmentFile` appears in any section. Two small tests pin the parser itself.
+- Break-on-purpose: `TimeoutStopSec=90s` failed it (`left: "90s"`, `right: "5min"`); an added `Environment=PATH=/bin` failed it (`[Service] must carry no Environment line`). The unit was restored and the test passed again.
+- README replaces the stub. It describes the code as built: tar-style entry names from the typed path, `lokr checkout` printing only the dir on stdout (id, expiry and durability line on stderr), merge refusing a missing DST, watch non-recursive with `~` expansion, per-watch keys needing `lokr unlock` after a daemon start, the custody model, the checkout durability boundary, the swap and hibernation precondition, and the operator install steps from Blast Radius in order.
+- Orchestrator decision (Phase 7 open question): watch stays non-recursive. The doc matches patterns against the file name only; subdirectories are unrequested scope. The README says so. No code change.
+- Orchestrator decision (Phase 7 tradeoff): a batch rejected by `add::plan` is logged and dropped from pending, not retried each tick. Acceptable: the rejection is a safety refusal, and the files stay on disk for the next event, rescan or restart. The README says so. No code change.
+
+### Deviations
+- The unit carries `RestartSec=5` (from aka) and a `Description`, which the doc's list does not name. Same shape as aka.
+- Final-phase commit also stages the design doc, which was untracked. Its `Status:` line is unchanged (Approved); the orchestrator flips it.
+
+### Tradeoffs
+- A hand-rolled INI parse in the test vs a dev-dependency on an INI crate: the unit is a dozen lines, and the test then has no new dependency.
+- The README states the swap precondition as the operator's to check rather than the daemon probing `/proc/swaps` at start: the doc makes it an operator-owned precondition, and a probe would add behavior no phase specifies.
+
+### Open questions
+- The operator steps (install, write config, copy the unit, enable the service, `/cli-shakedown`) are not executed here. They run after release, outside the build.

@@ -1,2 +1,139 @@
 # lokr
-Encrypted 7z locker: add, checkout with expiry, merge, and watch
+
+An encrypted 7z locker. A CLI plus a user daemon over AES-256 7z archives.
+
+- `add` moves files into an archive and deletes the sources once the archive is proven to hold them.
+- `checkout` decrypts an archive to tmpfs for a set time. The daemon deletes the plaintext at expiry.
+- `merge` dedupes one archive into another.
+- The daemon watches folders and archives new files.
+- You type the password once. The daemon holds it, ssh-agent style, and later steps reuse it.
+
+This is per-file custody while the machine is unlocked. Both disks are expected to be LUKS, so it is not about disk theft. Windows and macOS are not supported: it needs Linux, a systemd user session, and `$XDG_RUNTIME_DIR` on tmpfs.
+
+## Install
+
+Run these in order:
+
+1. `cargo install --path crates/lokr` (installs `lokr` and `lokr-daemon` into `~/.cargo/bin`).
+2. Write `~/.config/lokr/lokr.yml`. Start from `lokr.example.yml`.
+3. `cp systemd/lokr-daemon.service ~/.config/systemd/user/`
+4. `systemctl --user enable --now lokr-daemon`
+5. Run `/cli-shakedown` against the installed service.
+
+The unit holds no secrets and no `Environment` line. It sets `TimeoutStopSec=5min` to give the daemon a longer window to write back edits at stop. That widens the window; it does not close it (see the durability boundary).
+
+If the daemon is not running, `lokr` exits 1 with `lokr-daemon is not running: systemctl --user start lokr-daemon`. There is no direct mode: crypto and keys live only in the daemon.
+
+## Commands
+
+```
+lokr add <ARCHIVE> <PATH|GLOB>...
+lokr checkout <ARCHIVE> [--for <DURATION>]
+lokr checkin <ID>
+lokr merge <SRC> <DST>
+lokr unlock <ARCHIVE>
+lokr status
+global: --password-stdin, --config <FILE>
+```
+
+**add.** Creates the archive or adds to it, without extracting to disk, then deletes each source. Details:
+
+- A quoted argument that is not an existing path and contains `*`, `?` or `[` is expanded by lokr against its cwd. Zero matches is an error and nothing is written.
+- Entry names are the path as you typed it, tar-style: the leading `/` is stripped, so `/home/x/a.pdf` is stored as `home/x/a.pdf`. A relative `a.pdf` is stored as `a.pdf`. A directory argument recurses, and its files keep the relative path under the name you gave.
+- Refused before anything is written: a `..` segment, a symlink, a FIFO, socket or device, the archive itself, lokr temp and lock files, anything under `$XDG_RUNTIME_DIR/lokr/`.
+- Same name and same content adds no entry. Same name and new content replaces the entry; the file on disk wins regardless of mtime.
+- Before any source is deleted, lokr re-opens the new archive and checks that its inventory equals what it meant to write. Each source is renamed to a private name, hashed, and unlinked only if it matches what the archive holds. A source that changed meanwhile is kept, named, and `lokr add` exits 1.
+- If the archive was written but the directory fsync failed, every source is kept and `lokr add` exits 1 with `archive written, durability not confirmed`.
+- Deletes are direct unlinks. They are not `rkvr`, and there is no secure overwrite: it does not work on SSD or journaled ext4.
+- lokr writes only to archives it accepts: an encrypted header and AES with a key-derivation cost of 2^19 or more on every block. Anything else is refused by name.
+
+**checkout.** Extracts to `$XDG_RUNTIME_DIR/lokr/checkouts/<id>/` (tmpfs). It prints only the directory on stdout, so `cd "$(lokr checkout x.7z)"` works. The id, the expiry and the durability line go to stderr. `--for` takes a humantime duration (`30m`, `2h 30m`); the default comes from the config. A failed extract removes the partial directory and exits 1.
+
+**checkin.** Runs the expiry action now: unchanged files are unlinked, edited and new files are written back, then the directory is removed. Files you deleted from the checkout never shrink the archive. If the archive entry also changed since checkout, both are kept and the checked-out version is renamed `<stem>.lokr-<first 8 hex of sha256><.ext>`.
+
+**merge.** Decrypts SRC with its own password and merges it into DST under DST's key. The dedupe key is path plus SHA-256 of contents. Same name and same content is one entry. Same name and different content keeps both, the incoming entry renamed `<stem>.lokr-<first 8 hex><.ext>`; if that name is also taken by other content, the full 64-hex hash is used. A re-merge is a no-op. Details:
+
+- DST must exist and must be an archive lokr accepts. A missing DST is an error, not a new archive.
+- SRC may be any readable 7z. It is never written or deleted.
+- SRC and DST being the same archive is an error.
+- With two different passwords you are prompted at most twice, once per archive.
+- Decrypted SRC entries are staged under `$XDG_RUNTIME_DIR/lokr/merge/` (tmpfs) and removed when the merge ends.
+
+**unlock.** Hands the daemon a key without doing an operation. This is how a watch archive gets its key.
+
+**status.** Lists unlocked archives (names only), checkouts with expiry and an `(unsaved edits)` flag, and watchers with an active or inactive state.
+
+**--password-stdin.** Reads one line per prompt, in prompt order, instead of the tty. A new archive reads one line with no confirmation. It exists for scripts and the end-to-end tests. The tty prompt is the default.
+
+Logs go to `~/.local/share/lokr/logs/lokr.log` and `lokr-daemon.log`.
+
+## Config
+
+`~/.config/lokr/lokr.yml`. `lokr.example.yml` in this repo is the annotated reference, and a unit test parses it, so it cannot drift from the code. Keys are kebab-case. A malformed file or an unknown key is an error, never silent defaults. With no config file at all, defaults apply.
+
+- `checkout.default-duration`: how long a checkout lives (humantime). `lokr checkout --for` overrides it.
+- `watch`: one entry per folder, each with `path`, `patterns` (globset, matched against the file name), `archive` (created in `path`), and `debounce`.
+
+Watch behavior:
+
+- Watching is non-recursive. Only files directly in `path` are archived, and entries are named by file name.
+- `~` expands to the home directory in `path`.
+- A file is archived only after its size and mtime have stayed unchanged for `debounce`. A file still being written, or one that a writer reopens, waits.
+- The archive, lokr temp and lock files, and lokr's runtime dir are never archived, so a write does not retrigger itself.
+- On startup, and after an inotify queue overflow, the daemon scans and picks up files that had no event.
+- A watch `path` that does not exist at startup is logged and skipped, and `lokr status` shows it inactive. The other watchers run.
+- If the daemon has no key for the watch archive, the files stay in place, a warning is logged per batch, and the batch is archived on the next `lokr unlock` of that archive. Run `lokr unlock <archive>` once after each daemon start.
+- A batch that `add` refuses (for example a file that became a symlink) is logged and dropped from the pending set. Its files stay on disk and are tried again on their next event, a rescan, or a restart.
+
+## Custody model
+
+- The password goes from the tty or stdin into one message on a unix socket, `$XDG_RUNTIME_DIR/lokr/daemon.sock`. The directory is mode 0700, the socket is 0600, and the daemon checks the peer's uid with `SO_PEERCRED` before reading a byte.
+- All crypto runs in `lokr-daemon`, never in the CLI. It holds one key per archive in `mlock`ed, zeroizing memory.
+- The daemon is non-dumpable (`PR_SET_DUMPABLE 0`) and sets `RLIMIT_CORE` to 0. If either call fails, it exits 1.
+- Only one daemon runs per user: it takes an exclusive lock on `daemon.lock` first.
+- On a cache miss for an archive, the daemon tries its cached keys against the archive header before it asks you. A match is cached for that archive. Otherwise you are prompted once. A wrong password is an error, not a retry loop.
+- The key lives as long as the daemon. There is no idle timeout and no `lock` command. Stop the daemon to drop every key.
+- The password is never logged. `Debug` output of an unlock request prints `<redacted>`, and a test checks the log files for the password bytes.
+- Threat model: other local users and stray plaintext. Root, and a debugger attached as you, are out of scope.
+
+### Swap and hibernation: an operator precondition
+
+lokr does not call `mlockall`. It locks only the pages that hold its copy of the password. The derived AES key in the sevenz-rust2 crate's key cache, and the crate's cloned password buffers, are neither locked nor zeroized. Non-dumpable plus a zero core limit keeps them out of core dumps. Nothing keeps them out of swap.
+
+So you must make sure of both of these. lokr cannot check them for you:
+
+- Swap is encrypted or absent. Swap on a LUKS root passes. zram with no backing device passes.
+- Hibernation is disabled. Check that `/sys/power/disk` shows `[disabled]`.
+
+If either fails, key material can reach unencrypted disk.
+
+## Checkout durability boundary
+
+An edit in a checkout is safe only after a successful `lokr checkin <id>` or an expiry write-back. Until then it lives on tmpfs, and it is lost on reboot, crash or power loss. `lokr checkout` prints this on every run, and `lokr status` flags checkouts with unsaved edits.
+
+Expiry is not a guarantee either:
+
+- On SIGTERM the daemon writes back edited and new files with the keys it has, then keeps the checkout. systemd can kill a long write at the stop timeout. The unit sets `TimeoutStopSec=5min`, which widens that window and does not close it.
+- A daemon that restarted and was not unlocked has no key. At expiry it unlinks the unchanged files and keeps your edits and the manifest, then writes them back after the next `lokr unlock` of that archive.
+- If the archive was deleted or moved while checked out, write-back recreates it at the old path holding only the edited and new files.
+
+Run `lokr checkin <id>` when you are done editing.
+
+## Build and test
+
+- `otto ci` runs lint, check and test. `otto interop` runs the `#[ignore]` tests that shell out to `7z` (26.00) and check that `7z t` passes, `7z l -slt` shows `7zAES:19`, and a listing with no password shows no entry names. `7z` is a test oracle only; lokr does not call it.
+- End-to-end tests spawn `lokr-daemon` against a temp `XDG_RUNTIME_DIR` and drive it with `lokr --password-stdin`. They run with `--test-threads=1`.
+- The test-only seams (`LOKR_TEST_*`) compile only under the `test-seams` feature, which only the tests enable. A release build does not contain them.
+
+## Layout
+
+| Crate | Role |
+|---|---|
+| `crates/lokr-ipc` | Wire types, `PROTOCOL_VERSION`, line cap |
+| `crates/lokr-core` | Archive engine over sevenz-rust2. No sockets, no prompts |
+| `crates/lokr-daemon` | Socket server, key store, checkouts, watchers, hardening |
+| `crates/lokr` | The `lokr` and `lokr-daemon` bins and the end-to-end tests |
+
+The wire is one JSON object per line with a `version` field. A version mismatch is an error that names both versions. The protocol is unreleased and has changed between phases.
+
+License: MIT.
