@@ -5,20 +5,27 @@
 #![deny(clippy::unwrap_used)]
 
 use std::fmt;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Longest accepted line, newline excluded. The daemon refuses anything longer.
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
+/// Bound on reading a request line and on writing either side's line: a peer that connects and
+/// stalls must not hold a connection open forever.
+pub const IO_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Request {
     Unlock {
         archive: String,
-        password: String,
+        /// Zeroed on drop on both sides of the socket.
+        password: Zeroizing<String>,
     },
     Add {
         archive: String,
@@ -165,6 +172,20 @@ pub fn encode_line<T: Serialize>(body: T) -> Result<String, WireError> {
     let mut line = serde_json::to_string(&Envelope::new(body)).map_err(|e| WireError::Malformed(e.to_string()))?;
     line.push('\n');
     Ok(line)
+}
+
+/// Serialize one message as a single line ending in `\n`, appended to `out`. A caller that
+/// sends a password passes a `Zeroizing` buffer reserved with [`MAX_LINE_BYTES`] + 1 bytes, so
+/// the line never reallocates and leaves no unzeroed copy behind. A line over the cap is an error.
+pub fn encode_line_into<T: Serialize>(body: T, out: &mut Vec<u8>) -> Result<(), WireError> {
+    let start = out.len();
+    serde_json::to_writer(&mut *out, &Envelope::new(body)).map_err(|e| WireError::Malformed(e.to_string()))?;
+    let len = out.len() - start;
+    if len > MAX_LINE_BYTES {
+        return Err(WireError::TooLong { len });
+    }
+    out.push(b'\n');
+    Ok(())
 }
 
 /// Parse one line (trailing newline optional), enforcing the length cap and the version.

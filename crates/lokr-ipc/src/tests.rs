@@ -16,7 +16,7 @@ fn roundtrip_response(response: Response) {
 fn every_request_round_trips() {
     roundtrip_request(Request::Unlock {
         archive: "/a.7z".into(),
-        password: "pw".into(),
+        password: Zeroizing::new("pw".to_string()),
     });
     roundtrip_request(Request::Add {
         archive: "/a.7z".into(),
@@ -142,7 +142,7 @@ fn oversized_line_is_refused() {
 fn unlock_debug_is_redacted() {
     let request = Request::Unlock {
         archive: "/a.7z".into(),
-        password: "hunter2-secret".into(),
+        password: Zeroizing::new("hunter2-secret".to_string()),
     };
     let shown = format!("{request:?}");
     assert!(!shown.contains("hunter2-secret"), "{shown}");
@@ -150,4 +150,31 @@ fn unlock_debug_is_redacted() {
     assert!(shown.contains("/a.7z"));
     let pretty = format!("{request:#?}");
     assert!(!pretty.contains("hunter2-secret"), "{pretty}");
+}
+
+#[test]
+fn encode_line_into_matches_encode_line() {
+    let request = Request::Unlock {
+        archive: "/a.7z".into(),
+        password: Zeroizing::new("pw".to_string()),
+    };
+    let mut out = Vec::with_capacity(MAX_LINE_BYTES + 1);
+    encode_line_into(&request, &mut out).unwrap();
+    assert_eq!(out, encode_line(&request).unwrap().into_bytes());
+    assert_eq!(
+        decode_line::<Request>(std::str::from_utf8(&out).unwrap()).unwrap(),
+        request
+    );
+}
+
+#[test]
+fn encode_line_into_refuses_oversized_line() {
+    let request = Request::Checkin {
+        id: "x".repeat(MAX_LINE_BYTES),
+    };
+    let mut out = Vec::new();
+    assert!(matches!(
+        encode_line_into(&request, &mut out),
+        Err(WireError::TooLong { .. })
+    ));
 }

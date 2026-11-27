@@ -1,0 +1,247 @@
+//! The CLI's side of the socket: connect, send one request line, read one response line, and the
+//! `NeedPassword` -> `Unlock` -> resend loop. With no daemon there is no fallback: crypto and keys
+//! never run in the short-lived CLI.
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+
+use eyre::{Context, Result, bail};
+use lokr_ipc::{IO_TIMEOUT, MAX_LINE_BYTES, OpResult, Request, Response, decode_line, encode_line_into};
+use zeroize::Zeroizing;
+
+use crate::password::PasswordSource;
+
+pub const NO_DAEMON: &str = "lokr-daemon is not running: systemctl --user start lokr-daemon";
+
+/// One request, one response.
+pub trait Transport {
+    fn send(&mut self, request: &Request) -> Result<Response>;
+}
+
+/// A new connection to the daemon's socket per request.
+#[derive(Debug, Clone)]
+pub struct SocketTransport {
+    socket: PathBuf,
+}
+
+impl SocketTransport {
+    pub fn new(socket: PathBuf) -> Self {
+        Self { socket }
+    }
+
+    fn connect(&self) -> Result<UnixStream> {
+        match UnixStream::connect(&self.socket) {
+            Ok(stream) => Ok(stream),
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+                log::debug!("connect: {}: {e}", self.socket.display());
+                bail!(NO_DAEMON)
+            }
+            Err(e) => Err(e).with_context(|| format!("cannot connect to {}", self.socket.display())),
+        }
+    }
+}
+
+impl SocketTransport {
+    /// Fail with the no-daemon error before anything is prompted for: one `Status` round trip.
+    pub fn ensure_running(&mut self) -> Result<()> {
+        match self.send(&Request::Status)? {
+            Response::Ok {
+                result: OpResult::Status(_),
+            } => Ok(()),
+            Response::Error { message } => bail!(message),
+            other => bail!("unexpected response to status: {other:?}"),
+        }
+    }
+}
+
+impl Transport for SocketTransport {
+    /// The request line is built in a `Zeroizing` buffer reserved up front, so an `Unlock` line
+    /// never reallocates and is zeroed on drop. The response has no read timeout: archive work
+    /// takes as long as it takes.
+    fn send(&mut self, request: &Request) -> Result<Response> {
+        log::debug!("send: {request:?}");
+        let mut stream = self.connect()?;
+        stream
+            .set_write_timeout(Some(IO_TIMEOUT))
+            .context("cannot set the socket write timeout")?;
+        let mut line = Zeroizing::new(Vec::with_capacity(MAX_LINE_BYTES + 1));
+        encode_line_into(request, &mut line)?;
+        stream
+            .write_all(&line)
+            .context("cannot send the request to lokr-daemon")?;
+        drop(line);
+
+        let mut reply = String::new();
+        let limit = u64::try_from(MAX_LINE_BYTES + 1).unwrap_or(u64::MAX);
+        BufReader::new(stream)
+            .take(limit)
+            .read_line(&mut reply)
+            .context("cannot read the response from lokr-daemon")?;
+        if reply.is_empty() {
+            bail!("lokr-daemon closed the connection without a response");
+        }
+        let response = decode_line::<Response>(&reply)?;
+        log::debug!("send: response {response:?}");
+        Ok(response)
+    }
+}
+
+/// Hand the daemon the password for `archive`. A wrong password is an error, never a re-prompt.
+pub fn unlock(
+    transport: &mut dyn Transport,
+    passwords: &mut dyn PasswordSource,
+    archive: &str,
+    create: bool,
+) -> Result<()> {
+    let password = passwords.password(archive, create)?;
+    let request = Request::Unlock {
+        archive: archive.to_string(),
+        password,
+    };
+    match transport.send(&request)? {
+        Response::Ok {
+            result: OpResult::Unlocked,
+        } => Ok(()),
+        Response::Error { message } => bail!(message),
+        other => bail!("unexpected response to unlock: {other:?}"),
+    }
+}
+
+/// Send `request`; each `NeedPassword` prompts once for that archive, unlocks it, and resends.
+/// A `merge` across two passwords therefore prompts at most twice. The daemon asking again for an
+/// archive it was just given a key for is an error, not a loop.
+pub fn request_with_password(
+    transport: &mut dyn Transport,
+    passwords: &mut dyn PasswordSource,
+    request: &Request,
+) -> Result<OpResult> {
+    let mut unlocked: Vec<String> = Vec::new();
+    loop {
+        match transport.send(request)? {
+            Response::Ok { result } => return Ok(result),
+            Response::Error { message } => bail!(message),
+            Response::NeedPassword { archive, create } => {
+                if unlocked.contains(&archive) {
+                    bail!("lokr-daemon asked again for the password of {archive} after it was unlocked");
+                }
+                unlock(transport, passwords, &archive, create)?;
+                unlocked.push(archive);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use std::collections::VecDeque;
+
+    use super::*;
+    use crate::password::StdinPasswords;
+
+    /// Replays canned responses and records what was sent (passwords included, for asserting).
+    struct Scripted {
+        replies: VecDeque<Response>,
+        sent: Vec<String>,
+    }
+
+    impl Scripted {
+        fn new(replies: Vec<Response>) -> Self {
+            Self {
+                replies: replies.into(),
+                sent: Vec::new(),
+            }
+        }
+    }
+
+    impl Transport for Scripted {
+        fn send(&mut self, request: &Request) -> Result<Response> {
+            self.sent.push(match request {
+                Request::Unlock { archive, password } => format!("unlock {archive} {}", password.as_str()),
+                other => format!("{other:?}"),
+            });
+            Ok(self.replies.pop_front().expect("unscripted request"))
+        }
+    }
+
+    fn need(archive: &str) -> Response {
+        Response::NeedPassword {
+            archive: archive.into(),
+            create: false,
+        }
+    }
+
+    fn unlocked() -> Response {
+        Response::Ok {
+            result: OpResult::Unlocked,
+        }
+    }
+
+    fn merged() -> Response {
+        Response::Ok {
+            result: OpResult::Merged {
+                added: 1,
+                renamed: 0,
+                deduped: 0,
+            },
+        }
+    }
+
+    fn merge() -> Request {
+        Request::Merge {
+            src: "/s.7z".into(),
+            dst: "/d.7z".into(),
+        }
+    }
+
+    #[test]
+    fn need_password_unlocks_and_resends() {
+        let mut transport = Scripted::new(vec![need("/s.7z"), unlocked(), need("/d.7z"), unlocked(), merged()]);
+        let mut passwords = StdinPasswords::new(&b"src-pw\ndst-pw\n"[..]);
+        let result = request_with_password(&mut transport, &mut passwords, &merge()).unwrap();
+        assert!(matches!(result, OpResult::Merged { added: 1, .. }));
+        assert_eq!(transport.sent.len(), 5);
+        assert_eq!(transport.sent[1], "unlock /s.7z src-pw");
+        assert_eq!(transport.sent[3], "unlock /d.7z dst-pw");
+    }
+
+    #[test]
+    fn wrong_password_exits_without_reprompt() {
+        let mut transport = Scripted::new(vec![
+            need("/s.7z"),
+            Response::Error {
+                message: "wrong password for /s.7z".into(),
+            },
+        ]);
+        let mut passwords = StdinPasswords::new(&b"bad\nnever-read\n"[..]);
+        let err = request_with_password(&mut transport, &mut passwords, &merge()).unwrap_err();
+        assert_eq!(err.to_string(), "wrong password for /s.7z");
+        assert_eq!(transport.sent.len(), 2);
+    }
+
+    #[test]
+    fn repeated_need_password_for_same_archive_is_an_error() {
+        let mut transport = Scripted::new(vec![need("/s.7z"), unlocked(), need("/s.7z")]);
+        let mut passwords = StdinPasswords::new(&b"pw\n"[..]);
+        let err = request_with_password(&mut transport, &mut passwords, &merge()).unwrap_err();
+        assert!(err.to_string().contains("asked again"), "{err}");
+    }
+
+    #[test]
+    fn missing_socket_is_the_no_daemon_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut transport = SocketTransport::new(dir.path().join("daemon.sock"));
+        let err = transport.send(&Request::Status).unwrap_err();
+        assert_eq!(err.to_string(), NO_DAEMON);
+    }
+
+    #[test]
+    fn stale_socket_is_the_no_daemon_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        let err = SocketTransport::new(socket).send(&Request::Status).unwrap_err();
+        assert_eq!(err.to_string(), NO_DAEMON);
+    }
+}

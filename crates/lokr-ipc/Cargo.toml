@@ -8,3 +8,4 @@ description = "lokr wire types: Request, Response, PROTOCOL_VERSION, MAX_LINE_BY
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+zeroize.workspace = true

@@ -1,10 +1,13 @@
 #![deny(clippy::unwrap_used)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use eyre::{Context, Result, bail};
+use lokr::client::{self, SocketTransport, Transport};
+use lokr::password::{PasswordSource, StdinPasswords, TtyPasswords};
 use lokr_core::Config;
+use lokr_ipc::{OpResult, Request, Response, StatusReport};
 
 #[derive(Parser)]
 #[command(
@@ -75,5 +78,87 @@ fn main() -> Result<()> {
         cli.password_stdin,
         config.watch.len()
     );
-    bail!("not implemented: lokr {}", cli.command.name())
+    match &cli.command {
+        Command::Unlock { archive } => {
+            let mut transport = transport()?;
+            transport.ensure_running()?;
+            let mut passwords = password_source(cli.password_stdin)?;
+            cmd_unlock(&mut transport, passwords.as_mut(), archive)
+        }
+        Command::Status => cmd_status(&mut transport()?),
+        Command::Add { .. } | Command::Checkout { .. } | Command::Checkin { .. } | Command::Merge { .. } => {
+            bail!("not implemented: lokr {}", cli.command.name())
+        }
+    }
+}
+
+fn transport() -> Result<SocketTransport> {
+    let runtime_dir = lokr_core::runtime::runtime_dir()?;
+    Ok(SocketTransport::new(lokr_core::runtime::socket_path(&runtime_dir)))
+}
+
+fn password_source(password_stdin: bool) -> Result<Box<dyn PasswordSource>> {
+    if password_stdin {
+        Ok(Box::new(StdinPasswords::from_stdin()?))
+    } else {
+        Ok(Box::new(TtyPasswords))
+    }
+}
+
+fn cmd_unlock(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource, archive: &Path) -> Result<()> {
+    let archive = std::path::absolute(archive).with_context(|| format!("cannot resolve {}", archive.display()))?;
+    let create = !archive
+        .try_exists()
+        .with_context(|| format!("cannot stat {}", archive.display()))?;
+    let shown = archive.display().to_string();
+    client::unlock(transport, passwords, &shown, create)?;
+    println!("unlocked {shown}");
+    Ok(())
+}
+
+fn cmd_status(transport: &mut dyn Transport) -> Result<()> {
+    match transport.send(&Request::Status)? {
+        Response::Ok {
+            result: OpResult::Status(report),
+        } => {
+            print!("{}", render_status(&report));
+            Ok(())
+        }
+        Response::Error { message } => bail!(message),
+        other => bail!("unexpected response to status: {other:?}"),
+    }
+}
+
+fn render_status(report: &StatusReport) -> String {
+    let mut out = String::new();
+    section(&mut out, "unlocked", report.unlocked.iter().cloned());
+    section(
+        &mut out,
+        "checkouts",
+        report.checkouts.iter().map(|c| {
+            let unsaved = if c.unsaved_edits { " (unsaved edits)" } else { "" };
+            format!("{} {} expires {}{unsaved}", c.id, c.archive, c.expires_at)
+        }),
+    );
+    section(
+        &mut out,
+        "watchers",
+        report.watchers.iter().map(|w| {
+            let state = if w.active { "active" } else { "inactive" };
+            format!("{} -> {} ({state})", w.path, w.archive)
+        }),
+    );
+    out
+}
+
+fn section(out: &mut String, title: &str, lines: impl Iterator<Item = String>) {
+    let lines: Vec<String> = lines.collect();
+    if lines.is_empty() {
+        out.push_str(&format!("{title}: none\n"));
+    } else {
+        out.push_str(&format!("{title}:\n"));
+        for line in lines {
+            out.push_str(&format!("  {line}\n"));
+        }
+    }
 }

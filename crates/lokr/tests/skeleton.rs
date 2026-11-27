@@ -1,4 +1,4 @@
-//! Phase 1 skeleton: the CLI surface exists and every subcommand is an honest stub.
+//! Phase 1 skeleton: the CLI surface exists and every subcommand not built yet is an honest stub.
 
 use std::process::{Command, Output};
 
@@ -7,6 +7,7 @@ fn run(bin: &str, args: &[&str], home: &std::path::Path) -> Output {
         .args(args)
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_RUNTIME_DIR", home.join("run"))
         .current_dir(home)
         .output()
         .expect("spawn")
@@ -31,15 +32,13 @@ fn help_lists_every_subcommand() {
 }
 
 #[test]
-fn every_subcommand_stub_exits_1_not_implemented() {
+fn unbuilt_subcommands_exit_1_not_implemented() {
     let home = scratch("stubs");
-    let cases: [&[&str]; 6] = [
+    let cases: [&[&str]; 4] = [
         &["add", "a.7z", "f"],
         &["checkout", "a.7z", "--for", "5m"],
         &["checkin", "abc"],
         &["merge", "s.7z", "d.7z"],
-        &["unlock", "a.7z"],
-        &["status"],
     ];
     for args in cases {
         let out = run(env!("CARGO_BIN_EXE_lokr"), args, &home);
@@ -49,12 +48,36 @@ fn every_subcommand_stub_exits_1_not_implemented() {
     }
 }
 
+/// Phase 1 pinned `unlock` and `status` as stubs; Phase 3 built them. With no daemon they now
+/// fail on the connection, not as stubs.
 #[test]
-fn daemon_stub_exits_1_not_implemented() {
+fn unlock_and_status_are_no_longer_stubs() {
+    let home = scratch("built");
+    for args in [&["status"][..], &["unlock", "a.7z"][..]] {
+        let out = run(env!("CARGO_BIN_EXE_lokr"), args, &home);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let err = String::from_utf8(out.stderr).expect("utf8");
+        assert!(!err.contains("not implemented"), "{args:?}: {err}");
+        assert!(err.contains("lokr-daemon is not running"), "{args:?}: {err}");
+    }
+}
+
+/// Phase 1 pinned the daemon as a stub; Phase 3 built it. Without `XDG_RUNTIME_DIR` it refuses
+/// to start.
+#[test]
+fn daemon_without_runtime_dir_exits_1() {
     let home = scratch("daemon");
-    let out = run(env!("CARGO_BIN_EXE_lokr-daemon"), &[], &home);
+    let out = Command::new(env!("CARGO_BIN_EXE_lokr-daemon"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env_remove("XDG_RUNTIME_DIR")
+        .current_dir(&home)
+        .output()
+        .expect("spawn");
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8(out.stderr).expect("utf8").contains("not implemented"));
+    let err = String::from_utf8(out.stderr).expect("utf8");
+    assert!(err.contains("XDG_RUNTIME_DIR is not set"), "{err}");
+    assert!(!err.contains("not implemented"), "{err}");
 }
 
 #[test]

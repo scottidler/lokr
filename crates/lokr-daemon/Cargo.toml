@@ -10,3 +10,12 @@ lokr-core.workspace = true
 lokr-ipc.workspace = true
 eyre.workspace = true
 log.workspace = true
+nix.workspace = true
+region.workspace = true
+secrecy.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+sevenz-rust2 = "0.27.0"
+tempfile.workspace = true

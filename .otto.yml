@@ -66,9 +66,10 @@ tasks:
 
   # Run tests
   test:
-    help: "Run all tests"
+    help: "Run all tests (the lokr package's end-to-end daemon tests run one at a time)"
     bash: |
-      cargo test --all-features
+      cargo test --all-features --workspace --exclude lokr
+      cargo test --all-features -p lokr -- --test-threads=1
 
   # Run coverage tests and output data
   cov:

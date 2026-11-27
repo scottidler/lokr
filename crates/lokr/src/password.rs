@@ -1,0 +1,117 @@
+//! Where passwords come from: the tty (rpassword, confirmed twice for a new archive) or
+//! `--password-stdin` (one line per prompt, in prompt order, no confirmation, like `7z -p`).
+//! Every password lives in a `Zeroizing` buffer.
+
+use std::io::{self, Read};
+
+use eyre::{Context, Result, bail};
+use zeroize::{Zeroize, Zeroizing};
+
+/// Reserved up front so a typical password never reallocates (a reallocation leaves an unzeroed
+/// copy behind).
+const PASSWORD_CAPACITY: usize = 4096;
+
+pub trait PasswordSource {
+    /// The password for `archive`; `create` when the archive does not exist yet.
+    fn password(&mut self, archive: &str, create: bool) -> Result<Zeroizing<String>>;
+}
+
+/// `--password-stdin`: reads one byte at a time from an unbuffered reader, so no buffer outside
+/// the `Zeroizing` one ever holds the password, and nothing past the line is consumed.
+pub struct StdinPasswords<R: Read> {
+    reader: R,
+}
+
+impl<R: Read> StdinPasswords<R> {
+    pub fn new(reader: R) -> Self {
+        Self { reader }
+    }
+}
+
+impl StdinPasswords<std::fs::File> {
+    /// An unbuffered handle on fd 0 (std's `Stdin` always buffers).
+    pub fn from_stdin() -> Result<Self> {
+        use std::os::fd::AsFd;
+        let fd = io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .context("cannot duplicate stdin")?;
+        Ok(Self::new(std::fs::File::from(fd)))
+    }
+}
+
+impl<R: Read> PasswordSource for StdinPasswords<R> {
+    fn password(&mut self, archive: &str, create: bool) -> Result<Zeroizing<String>> {
+        log::debug!("password: reading stdin for {archive} (create={create})");
+        let mut bytes = Zeroizing::new(Vec::with_capacity(PASSWORD_CAPACITY));
+        let mut byte = [0u8; 1];
+        loop {
+            match self.reader.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) if byte[0] == b'\n' => break,
+                Ok(_) => bytes.push(byte[0]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e).context("cannot read the password from stdin"),
+            }
+        }
+        byte.zeroize();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+        if bytes.is_empty() {
+            bail!("--password-stdin: no password for {archive}");
+        }
+        let text = std::str::from_utf8(&bytes).context("--password-stdin: password is not UTF-8")?;
+        let mut password = Zeroizing::new(String::with_capacity(text.len()));
+        password.push_str(text);
+        Ok(password)
+    }
+}
+
+/// The tty prompt. A new archive is prompted twice and the two must match.
+#[derive(Debug, Default)]
+pub struct TtyPasswords;
+
+impl PasswordSource for TtyPasswords {
+    fn password(&mut self, archive: &str, create: bool) -> Result<Zeroizing<String>> {
+        let password = Zeroizing::new(
+            rpassword::prompt_password(format!("Password for {archive}: ")).context("cannot read the password")?,
+        );
+        if password.is_empty() {
+            bail!("an archive password must not be empty");
+        }
+        if create {
+            let confirm = Zeroizing::new(
+                rpassword::prompt_password(format!("Confirm password for new archive {archive}: "))
+                    .context("cannot read the password")?,
+            );
+            if *confirm != *password {
+                bail!("passwords do not match");
+            }
+        }
+        Ok(password)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn one_line_per_prompt_in_order() {
+        let mut source = StdinPasswords::new(&b"first\r\nsecond\nthird"[..]);
+        assert_eq!(source.password("/a.7z", false).unwrap().as_str(), "first");
+        assert_eq!(source.password("/b.7z", true).unwrap().as_str(), "second");
+        assert_eq!(source.password("/c.7z", false).unwrap().as_str(), "third");
+    }
+
+    #[test]
+    fn exhausted_or_empty_stdin_is_an_error() {
+        let mut source = StdinPasswords::new(&b"\n"[..]);
+        let err = source.password("/a.7z", false).unwrap_err();
+        assert!(err.to_string().contains("no password for /a.7z"), "{err}");
+        let err = source.password("/a.7z", false).unwrap_err();
+        assert!(err.to_string().contains("no password"), "{err}");
+    }
+}

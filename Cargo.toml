@@ -23,4 +23,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 tempfile = "3"
+nix = { version = "0.32", features = ["fs", "process", "resource", "socket", "user"] }
+region = "4.0.2"
+rpassword = "7.5.5"
+secrecy = "0.10.3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+zeroize = { version = "1.9.2", features = ["serde"] }
 build-version = { git = "https://github.com/tatari-tv/build-version-rs", tag = "v0.1.0", version = "0.1.0" }

@@ -1,0 +1,210 @@
+//! The socket server. One request line per connection, one response line back.
+//!
+//! - The peer uid is checked (`SO_PEERCRED`) before a byte is read; a foreign uid's connection
+//!   is closed with its request unread and no reply.
+//! - A request line is capped at `MAX_LINE_BYTES` and must arrive within the I/O timeout. It is
+//!   read into one zeroed, never-reallocated `Zeroizing` buffer, because an `Unlock` line holds a
+//!   password.
+//! - Every connection is its own task, and archive work (the KDF of `Unlock`, key probing) runs on
+//!   a blocking worker, so the accept loop and `status` answer during a long operation.
+
+use std::future::Future;
+use std::os::fd::AsFd;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use eyre::{Result, eyre};
+use lokr_ipc::{MAX_LINE_BYTES, OpResult, Request, Response, StatusReport, decode_line, encode_line};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+use zeroize::Zeroizing;
+
+use crate::custody::{self, KeyResolution, lock_keys};
+use crate::keystore::KeyStore;
+use crate::peer::PeerCredentials;
+
+/// Pause after a failed `accept` (for example EMFILE), so the loop does not spin.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+pub struct Daemon {
+    keys: Mutex<KeyStore>,
+    own_uid: u32,
+    peer: Box<dyn PeerCredentials>,
+    io_timeout: Duration,
+}
+
+impl Daemon {
+    pub fn new(keys: KeyStore, own_uid: u32, peer: Box<dyn PeerCredentials>, io_timeout: Duration) -> Self {
+        Self {
+            keys: Mutex::new(keys),
+            own_uid,
+            peer,
+            io_timeout,
+        }
+    }
+}
+
+/// Accept connections until `shutdown` resolves. Each connection runs on its own task.
+pub async fn serve(daemon: Arc<Daemon>, listener: UnixListener, shutdown: impl Future<Output = ()>) -> Result<()> {
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            () = &mut shutdown => {
+                log::info!("serve: shutting down");
+                return Ok(());
+            }
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    tokio::spawn(serve_connection(Arc::clone(&daemon), stream));
+                }
+                Err(e) => {
+                    log::error!("serve: accept failed: {e}");
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                }
+            }
+        }
+    }
+}
+
+/// Check the peer, read one request, answer it, close.
+pub async fn serve_connection(daemon: Arc<Daemon>, mut stream: UnixStream) {
+    let response = match daemon.peer.peer_uid(stream.as_fd()) {
+        Err(e) => {
+            log::warn!("serve_connection: cannot read peer credentials, dropping: {e}");
+            return;
+        }
+        Ok(uid) if uid != daemon.own_uid => {
+            log::warn!(
+                "serve_connection: refusing peer uid {uid} (daemon uid {}): closed unread",
+                daemon.own_uid
+            );
+            return;
+        }
+        Ok(_) => match read_request(&mut stream, daemon.io_timeout).await {
+            Ok(request) => handle(&daemon, request).await,
+            Err(e) => {
+                log::warn!("serve_connection: bad request: {e:#}");
+                Response::Error {
+                    message: format!("{e:#}"),
+                }
+            }
+        },
+    };
+    log::debug!("serve_connection: response: {response:?}");
+    if let Err(e) = write_response(&mut stream, &response, daemon.io_timeout).await {
+        log::warn!("serve_connection: cannot write response: {e:#}");
+    }
+}
+
+/// The log line for a received request. `Request`'s `Debug` redacts the `Unlock` password; this
+/// is the only place a request is formatted for the log.
+pub fn request_log_line(request: &Request) -> String {
+    format!("request: {request:?}")
+}
+
+async fn read_request(stream: &mut UnixStream, timeout: Duration) -> Result<Request> {
+    let mut buf = Zeroizing::new(vec![0u8; MAX_LINE_BYTES + 1]);
+    let read = async {
+        let mut filled = 0;
+        loop {
+            if filled == buf.len() {
+                return Err(eyre!("request line exceeds the {MAX_LINE_BYTES} byte limit"));
+            }
+            let n = stream.read(&mut buf[filled..]).await?;
+            if n == 0 {
+                return Err(eyre!("connection closed before a full request line"));
+            }
+            if let Some(pos) = buf[filled..filled + n].iter().position(|b| *b == b'\n') {
+                return Ok(filled + pos);
+            }
+            filled += n;
+        }
+    };
+    let len = tokio::time::timeout(timeout, read)
+        .await
+        .map_err(|_| eyre!("no request line within {timeout:?}"))??;
+    let text = std::str::from_utf8(&buf[..len]).map_err(|_| eyre!("request line is not UTF-8"))?;
+    Ok(decode_line::<Request>(text)?)
+}
+
+async fn write_response(stream: &mut UnixStream, response: &Response, timeout: Duration) -> Result<()> {
+    let line = encode_line(response)?;
+    tokio::time::timeout(timeout, async {
+        stream.write_all(line.as_bytes()).await?;
+        stream.shutdown().await
+    })
+    .await
+    .map_err(|_| eyre!("response not written within {timeout:?}"))??;
+    Ok(())
+}
+
+async fn handle(daemon: &Arc<Daemon>, request: Request) -> Response {
+    log::debug!("{}", request_log_line(&request));
+    let outcome = match request {
+        Request::Status => status(daemon),
+        Request::Unlock { archive, password } => {
+            on_worker(daemon, move |daemon| {
+                let identity = custody::identity_of(&archive)?;
+                custody::unlock(&daemon.keys, &identity, &password)?;
+                Ok(Response::Ok {
+                    result: OpResult::Unlocked,
+                })
+            })
+            .await
+        }
+        Request::Add { archive, .. } => needs_keys(daemon, vec![archive], "add").await,
+        Request::Checkout { archive, .. } => needs_keys(daemon, vec![archive], "checkout").await,
+        Request::Merge { src, dst } => needs_keys(daemon, vec![src, dst], "merge").await,
+        Request::Checkin { .. } => Err(eyre!("not implemented: lokr checkin")),
+    };
+    outcome.unwrap_or_else(|e| Response::Error {
+        message: format!("{e:#}"),
+    })
+}
+
+fn status(daemon: &Daemon) -> Result<Response> {
+    let unlocked = lock_keys(&daemon.keys)?
+        .unlocked()
+        .into_iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    Ok(Response::Ok {
+        result: OpResult::Status(StatusReport {
+            unlocked,
+            checkouts: Vec::new(),
+            watchers: Vec::new(),
+        }),
+    })
+}
+
+/// Resolve a key for each archive, in order; the first without one gets `NeedPassword`. With
+/// every key in hand, the op itself is not built yet (Phases 4-6).
+async fn needs_keys(daemon: &Arc<Daemon>, archives: Vec<String>, op: &'static str) -> Result<Response> {
+    on_worker(daemon, move |daemon| {
+        for archive in &archives {
+            let identity = custody::identity_of(archive)?;
+            if let KeyResolution::NeedPassword { create } = custody::resolve_key(&daemon.keys, &identity)? {
+                return Ok(Response::NeedPassword {
+                    archive: identity.display().to_string(),
+                    create,
+                });
+            }
+        }
+        Err(eyre!("not implemented: lokr {op}"))
+    })
+    .await
+}
+
+/// Run blocking archive work off the accept loop and the connection's task.
+async fn on_worker(
+    daemon: &Arc<Daemon>,
+    work: impl FnOnce(&Daemon) -> Result<Response> + Send + 'static,
+) -> Result<Response> {
+    let daemon = Arc::clone(daemon);
+    tokio::task::spawn_blocking(move || work(&daemon))
+        .await
+        .map_err(|e| eyre!("worker failed: {e}"))?
+}
+
+#[cfg(test)]
+mod tests;

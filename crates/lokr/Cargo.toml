@@ -22,6 +22,12 @@ lokr-ipc.workspace = true
 clap.workspace = true
 eyre.workspace = true
 log.workspace = true
+rpassword.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+nix = { workspace = true, features = ["signal"] }
+tempfile.workspace = true
 
 [build-dependencies]
 build-version.workspace = true

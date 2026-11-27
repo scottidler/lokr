@@ -1,0 +1,234 @@
+#![allow(clippy::unwrap_used)]
+use std::io;
+use std::os::fd::BorrowedFd;
+use std::path::PathBuf;
+
+use lokr_ipc::{PROTOCOL_VERSION, encode_line};
+use tokio::sync::oneshot;
+
+use super::*;
+use crate::peer::SoPeerCred;
+
+const PW: &str = "server-test-password";
+
+struct ForeignPeer(u32);
+
+impl PeerCredentials for ForeignPeer {
+    fn peer_uid(&self, _: BorrowedFd<'_>) -> io::Result<u32> {
+        Ok(self.0)
+    }
+}
+
+fn own_uid() -> u32 {
+    nix::unistd::getuid().as_raw()
+}
+
+fn daemon_with(peer: Box<dyn PeerCredentials>, io_timeout: Duration) -> Arc<Daemon> {
+    Arc::new(Daemon::new(KeyStore::default(), own_uid(), peer, io_timeout))
+}
+
+fn daemon() -> Arc<Daemon> {
+    daemon_with(Box::new(SoPeerCred), Duration::from_secs(5))
+}
+
+/// Send `bytes` on a fresh socketpair served by `daemon`; return what the daemon wrote back
+/// before closing (an error when it closed with our bytes unread: ECONNRESET).
+async fn send_raw(daemon: &Arc<Daemon>, bytes: &[u8]) -> io::Result<String> {
+    let (mut client, server) = UnixStream::pair().unwrap();
+    let task = tokio::spawn(serve_connection(Arc::clone(daemon), server));
+    // The daemon may answer and close before reading everything (an oversized line), so a failed
+    // write is not the verdict; what comes back is.
+    if let Err(e) = client.write_all(bytes).await {
+        assert_eq!(e.kind(), io::ErrorKind::BrokenPipe, "{e}");
+    }
+    let mut out = String::new();
+    let read = client.read_to_string(&mut out).await;
+    task.await.unwrap();
+    read.map(|_| out)
+}
+
+async fn exchange_raw(daemon: &Arc<Daemon>, bytes: &[u8]) -> Response {
+    decode_line::<Response>(&send_raw(daemon, bytes).await.unwrap()).unwrap()
+}
+
+async fn exchange(daemon: &Arc<Daemon>, request: Request) -> Response {
+    exchange_raw(daemon, encode_line(&request).unwrap().as_bytes()).await
+}
+
+fn unlock_request(archive: &std::path::Path) -> Request {
+    Request::Unlock {
+        archive: archive.display().to_string(),
+        password: Zeroizing::new(PW.to_string()),
+    }
+}
+
+fn unlocked(daemon: &Daemon) -> Vec<PathBuf> {
+    lock_keys(&daemon.keys).unwrap().unlocked()
+}
+
+fn scratch() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().canonicalize().unwrap();
+    (dir, real)
+}
+
+fn error_message(response: Response) -> String {
+    match response {
+        Response::Error { message } => message,
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn rejects_foreign_uid() {
+    let (dir, real) = scratch();
+    let archive = real.join("new.7z");
+
+    let foreign = daemon_with(Box::new(ForeignPeer(own_uid() + 1)), Duration::from_secs(5));
+    let line = encode_line(unlock_request(&archive)).unwrap();
+    match send_raw(&foreign, line.as_bytes()).await {
+        Ok(reply) => assert!(reply.is_empty(), "a foreign peer got a reply: {reply}"),
+        Err(e) => assert_eq!(e.kind(), io::ErrorKind::ConnectionReset, "{e}"),
+    }
+    assert!(unlocked(&foreign).is_empty(), "a foreign peer's unlock was cached");
+
+    // Control: the same request from our own uid is served.
+    let own = daemon();
+    let response = exchange(&own, unlock_request(&archive)).await;
+    assert_eq!(
+        response,
+        Response::Ok {
+            result: OpResult::Unlocked
+        }
+    );
+    assert_eq!(unlocked(&own), vec![archive]);
+    drop(dir);
+}
+
+#[test]
+fn unlock_debug_is_redacted() {
+    let request = Request::Unlock {
+        archive: "/a.7z".into(),
+        password: Zeroizing::new("hunter2-secret".to_string()),
+    };
+    let line = request_log_line(&request);
+    assert!(!line.contains("hunter2-secret"), "{line}");
+    assert!(line.contains("password: <redacted>"), "{line}");
+    assert!(line.contains("/a.7z"), "{line}");
+}
+
+#[tokio::test]
+async fn status_lists_unlocked_names() {
+    let (dir, real) = scratch();
+    let d = daemon();
+    exchange(&d, unlock_request(&real.join("a.7z"))).await;
+    let response = exchange(&d, Request::Status).await;
+    let Response::Ok {
+        result: OpResult::Status(report),
+    } = response
+    else {
+        panic!("expected status, got {response:?}");
+    };
+    assert_eq!(report.unlocked, vec![real.join("a.7z").display().to_string()]);
+    drop(dir);
+}
+
+#[tokio::test]
+async fn oversized_line_is_refused() {
+    let d = daemon();
+    let message = error_message(exchange_raw(&d, &vec![b'x'; MAX_LINE_BYTES + 1]).await);
+    assert!(message.contains("exceeds"), "{message}");
+}
+
+#[tokio::test]
+async fn idle_client_is_dropped_after_timeout() {
+    let d = daemon_with(Box::new(SoPeerCred), Duration::from_millis(200));
+    let message = error_message(exchange_raw(&d, b"").await);
+    assert!(message.contains("no request line within"), "{message}");
+}
+
+#[tokio::test]
+async fn version_mismatch_names_both_versions() {
+    let d = daemon();
+    let line = format!("{{\"version\":{},\"type\":\"status\"}}\n", PROTOCOL_VERSION + 98);
+    let message = error_message(exchange_raw(&d, line.as_bytes()).await);
+    assert!(message.contains(&format!("ours is {PROTOCOL_VERSION}")), "{message}");
+    assert!(message.contains(&format!("{}", PROTOCOL_VERSION + 98)), "{message}");
+}
+
+#[tokio::test]
+async fn relative_archive_path_is_an_error() {
+    let d = daemon();
+    let message = error_message(
+        exchange(
+            &d,
+            Request::Unlock {
+                archive: "rel.7z".into(),
+                password: Zeroizing::new(PW.to_string()),
+            },
+        )
+        .await,
+    );
+    assert!(message.contains("must be absolute"), "{message}");
+}
+
+#[tokio::test]
+async fn op_without_key_needs_password_then_unlock_resolves_it() {
+    let (dir, real) = scratch();
+    let archive = real.join("new.7z");
+    let d = daemon();
+    let add = Request::Add {
+        archive: archive.display().to_string(),
+        paths: vec!["/x".into()],
+        cwd: "/".into(),
+    };
+    assert_eq!(
+        exchange(&d, add.clone()).await,
+        Response::NeedPassword {
+            archive: archive.display().to_string(),
+            create: true
+        }
+    );
+    exchange(&d, unlock_request(&archive)).await;
+    // With the key in hand the request gets past custody to the op, which Phase 4 builds.
+    assert_eq!(error_message(exchange(&d, add).await), "not implemented: lokr add");
+    drop(dir);
+}
+
+#[tokio::test]
+async fn status_answers_while_another_client_is_mid_request() {
+    let (dir, real) = scratch();
+    let socket = real.join("s.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let d = daemon_with(Box::new(SoPeerCred), Duration::from_secs(30));
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = tokio::spawn(serve(Arc::clone(&d), listener, async {
+        stopped.await.ok();
+    }));
+
+    // A client that connects and stalls mid-line must not block anyone else.
+    let mut stalled = UnixStream::connect(&socket).await.unwrap();
+    stalled.write_all(b"{\"version\":1,").await.unwrap();
+
+    let mut client = UnixStream::connect(&socket).await.unwrap();
+    client
+        .write_all(encode_line(Request::Status).unwrap().as_bytes())
+        .await
+        .unwrap();
+    let mut out = String::new();
+    tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut out))
+        .await
+        .expect("status blocked behind a stalled client")
+        .unwrap();
+    assert!(matches!(
+        decode_line::<Response>(&out).unwrap(),
+        Response::Ok {
+            result: OpResult::Status(_)
+        }
+    ));
+
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+    drop(stalled);
+    drop(dir);
+}
