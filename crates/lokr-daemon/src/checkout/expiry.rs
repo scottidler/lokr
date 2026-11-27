@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use eyre::Result;
 
-use super::{Checkouts, SettleMode, Settled};
+use super::{Attempt, Checkouts, ERROR_RETRY, SettleMode, Settled};
 use crate::custody::{self, KeyResolution};
 use crate::keystore::KeyStore;
 
@@ -49,23 +49,24 @@ pub async fn run_scheduler(keys: Arc<Mutex<KeyStore>>, checkouts: Arc<Checkouts>
 }
 
 /// Expire checkout `id`: with a key, write back and remove it; without one, remove only the
-/// unchanged files, keep the edits, log an error, and wait for the next `Unlock`.
+/// unchanged files, keep the edits, log an error, and wait for the next `Unlock`. Any other error
+/// keeps the checkout and the scheduler retries it after [`ERROR_RETRY`].
 pub fn expire(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) {
-    let waiting = match expire_once(keys, checkouts, id) {
-        Ok(waiting) => waiting,
+    let attempt = match expire_once(keys, checkouts, id) {
+        Ok(attempt) => attempt,
         Err(e) => {
-            log::error!("expire: checkout {id} is kept and retries after the next unlock: {e:#}");
-            true
+            log::error!("expire: checkout {id} is kept and retries in {ERROR_RETRY:?}: {e:#}");
+            Attempt::Failed
         }
     };
-    if let Err(e) = checkouts.attempt_done(id, waiting) {
+    if let Err(e) = checkouts.attempt_done(id, attempt) {
         log::error!("expire: checkout {id}: {e:#}");
     }
 }
 
-fn expire_once(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) -> Result<bool> {
+fn expire_once(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) -> Result<Attempt> {
     let super::Lookup::Live { archive } = checkouts.lookup(id)? else {
-        return Ok(false);
+        return Ok(Attempt::Done);
     };
     log::info!("expire: checkout {id} of {}", archive.display());
     let key = match custody::resolve_key(keys, &archive)? {
@@ -79,16 +80,16 @@ fn expire_once(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) -> Resul
                 archive.display(),
                 checkouts.dir_of(id).display()
             );
-            Ok(true)
+            Ok(Attempt::NeedsKey)
         }
         Settled::CheckedIn { written, saved_as } => {
             log::info!(
                 "expire: checkout {id} done, {written} files written back, {} kept both",
                 saved_as.len()
             );
-            Ok(false)
+            Ok(Attempt::Done)
         }
-        Settled::Saved { .. } | Settled::Gone => Ok(false),
+        Settled::Saved { .. } | Settled::Gone => Ok(Attempt::Done),
     }
 }
 

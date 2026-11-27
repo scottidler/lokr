@@ -41,6 +41,10 @@ const SETTLE_ROUNDS: usize = 3;
 /// How many random ids a create tries before giving up.
 const ID_ATTEMPTS: usize = 16;
 
+/// How long an expiry that failed for a reason other than a missing key waits before the
+/// scheduler runs it again.
+pub const ERROR_RETRY: Duration = Duration::from_secs(30);
+
 /// What a settle is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettleMode {
@@ -63,6 +67,17 @@ pub enum Settled {
     Gone,
 }
 
+/// How an expiry attempt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attempt {
+    /// Checked in, or nothing was left to do.
+    Done,
+    /// No key for the archive: the edits are kept and it runs again after the next `Unlock`.
+    NeedsKey,
+    /// Any other failure: it runs again on the scheduler after [`ERROR_RETRY`].
+    Failed,
+}
+
 /// Where a checkout id stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lookup {
@@ -79,8 +94,13 @@ struct Tracked {
     op: Arc<Mutex<()>>,
     /// An expiry is running on a worker.
     in_flight: bool,
-    /// An expiry could not finish (no key, or an error); it runs again after the next `Unlock`.
+    /// An `Unlock` landed while the expiry was in flight: an attempt that ends for want of a key
+    /// runs again at once instead of waiting for another `Unlock`.
+    unlocked_in_flight: bool,
+    /// An expiry found no key; it runs again after the next `Unlock`.
     waiting: bool,
+    /// An expiry failed for another reason; the scheduler runs it again at this time.
+    retry_at: Option<SystemTime>,
 }
 
 #[derive(Default)]
@@ -225,7 +245,9 @@ impl Checkouts {
                 manifest,
                 op: Arc::new(Mutex::new(())),
                 in_flight: false,
+                unlocked_in_flight: false,
                 waiting: false,
+                retry_at: None,
             },
         );
         self.wake.notify_one();
@@ -417,7 +439,8 @@ impl Checkouts {
         bail!("checkout {id} kept changing during checkin; it is kept")
     }
 
-    /// Ids due for expiry now, marked in flight, plus the next deadline after them.
+    /// Ids due for expiry now, marked in flight, plus the next deadline after them. A checkout is
+    /// due at its expiry, or at its retry time after a failed attempt, whichever is later.
     pub fn take_due(&self) -> Result<(Vec<String>, Option<SystemTime>)> {
         let now = self.clock.now();
         let mut state = self.state()?;
@@ -427,32 +450,60 @@ impl Checkouts {
             if tracked.in_flight || tracked.waiting {
                 continue;
             }
-            if tracked.manifest.expires_at <= now {
+            let due_at = tracked.retry_at.map_or(tracked.manifest.expires_at, |retry| {
+                retry.max(tracked.manifest.expires_at)
+            });
+            if due_at <= now {
                 tracked.in_flight = true;
+                tracked.unlocked_in_flight = false;
+                tracked.retry_at = None;
                 due.push(id.clone());
             } else {
-                next = Some(next.map_or(tracked.manifest.expires_at, |n| n.min(tracked.manifest.expires_at)));
+                next = Some(next.map_or(due_at, |n| n.min(due_at)));
             }
         }
         Ok((due, next))
     }
 
-    /// An expiry attempt ended; `waiting` holds it until the next `Unlock`.
-    pub fn attempt_done(&self, id: &str, waiting: bool) -> Result<()> {
-        if let Some(tracked) = self.state()?.live.get_mut(id) {
-            tracked.in_flight = false;
-            tracked.waiting = waiting;
+    /// An expiry attempt ended. [`Attempt::NeedsKey`] waits for the next `Unlock`, unless one
+    /// landed while the attempt was in flight: then it runs again at once. [`Attempt::Failed`]
+    /// runs again after [`ERROR_RETRY`].
+    pub fn attempt_done(&self, id: &str, attempt: Attempt) -> Result<()> {
+        let now = self.clock.now();
+        let mut state = self.state()?;
+        let Some(tracked) = state.live.get_mut(id) else {
+            return Ok(());
+        };
+        tracked.in_flight = false;
+        let unlocked = std::mem::take(&mut tracked.unlocked_in_flight);
+        match attempt {
+            Attempt::Done => tracked.waiting = false,
+            Attempt::NeedsKey if unlocked => {
+                log::info!("attempt_done: checkout {id}: an unlock landed during its expiry; it runs again");
+                tracked.waiting = false;
+                self.wake.notify_one();
+            }
+            Attempt::NeedsKey => tracked.waiting = true,
+            Attempt::Failed => {
+                tracked.waiting = false;
+                tracked.retry_at = Some(now + ERROR_RETRY);
+                self.wake.notify_one();
+            }
         }
         Ok(())
     }
 
-    /// After an `Unlock`: every expiry waiting for a key runs again.
+    /// After an `Unlock`: every expiry waiting for a key runs again, and one in flight is marked
+    /// so that it runs again if it ends for want of a key.
     pub fn retry_waiting(&self) -> Result<()> {
         let mut retried = 0;
         for tracked in self.state()?.live.values_mut() {
             if tracked.waiting {
                 tracked.waiting = false;
                 retried += 1;
+            }
+            if tracked.in_flight {
+                tracked.unlocked_in_flight = true;
             }
         }
         if retried > 0 {

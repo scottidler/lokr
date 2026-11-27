@@ -224,10 +224,81 @@ fn take_due_follows_the_clock_and_skips_in_flight_and_waiting() {
     fx.clock.advance(Duration::from_secs(61));
     assert_eq!(checkouts.take_due().unwrap().0, vec![manifest.id.clone()]);
     assert!(checkouts.take_due().unwrap().0.is_empty(), "in flight");
-    checkouts.attempt_done(&manifest.id, true).unwrap();
+    checkouts.attempt_done(&manifest.id, Attempt::NeedsKey).unwrap();
     assert!(checkouts.take_due().unwrap().0.is_empty(), "waiting for a key");
     checkouts.retry_waiting().unwrap();
     assert_eq!(checkouts.take_due().unwrap().0, vec![manifest.id]);
+}
+
+/// Audit round 3 finding 7: an `Unlock` that lands while an expiry is in flight is not lost. The
+/// attempt that then ends for want of a key runs again at once.
+#[test]
+fn an_unlock_during_an_expiry_in_flight_is_not_lost() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    let manifest = checkouts
+        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    fx.clock.advance(Duration::from_secs(61));
+    assert_eq!(checkouts.take_due().unwrap().0, vec![manifest.id.clone()]);
+    // The worker resolved no key; the Unlock lands before it reports.
+    checkouts.retry_waiting().unwrap();
+    checkouts.attempt_done(&manifest.id, Attempt::NeedsKey).unwrap();
+    assert_eq!(
+        checkouts.take_due().unwrap().0,
+        vec![manifest.id.clone()],
+        "the unlock during the attempt releases it"
+    );
+    // The next attempt without an unlock waits as before.
+    checkouts.attempt_done(&manifest.id, Attempt::NeedsKey).unwrap();
+    assert!(checkouts.take_due().unwrap().0.is_empty(), "waiting for a key");
+}
+
+/// Audit round 3 finding 7: only a missing key parks a checkout until an `Unlock`; any other
+/// failure retries on the scheduler after `ERROR_RETRY`.
+#[test]
+fn a_failed_expiry_retries_on_the_scheduler_without_an_unlock() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    let manifest = checkouts
+        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    fx.clock.advance(Duration::from_secs(61));
+    assert_eq!(checkouts.take_due().unwrap().0, vec![manifest.id.clone()]);
+    checkouts.attempt_done(&manifest.id, Attempt::Failed).unwrap();
+    let (due, next) = checkouts.take_due().unwrap();
+    assert!(due.is_empty(), "not before the retry time");
+    assert_eq!(next, Some(fx.clock.now() + ERROR_RETRY));
+    fx.clock.advance(ERROR_RETRY);
+    assert_eq!(checkouts.take_due().unwrap().0, vec![manifest.id]);
+}
+
+/// Audit round 3 finding 7, through `expire`: an archive that cannot be read is a failure, not a
+/// missing key, so the checkout retries without an unlock.
+#[test]
+fn expire_with_an_unreadable_archive_retries_on_the_scheduler() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    let manifest = checkouts
+        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let dir = checkouts.dir_of(&manifest.id);
+    fs::write(dir.join("a.txt"), b"edited").unwrap();
+    let keys = Mutex::new(KeyStore::default());
+    crate::custody::unlock(&keys, &fx.archive(), PW).unwrap();
+    fs::write(fx.archive(), b"not a 7z any more").unwrap();
+    fx.clock.advance(Duration::from_secs(61));
+
+    assert_eq!(checkouts.take_due().unwrap().0.len(), 1);
+    expiry::expire(&keys, &checkouts, &manifest.id);
+    assert!(dir.join("a.txt").exists(), "a failed expiry keeps the checkout");
+    assert!(checkouts.take_due().unwrap().0.is_empty());
+    fx.clock.advance(ERROR_RETRY);
+    assert_eq!(
+        checkouts.take_due().unwrap().0,
+        vec![manifest.id],
+        "retries with no unlock"
+    );
 }
 
 #[test]

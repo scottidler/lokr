@@ -115,7 +115,7 @@ An edit in a checkout is safe only after a successful `lokr checkin <id>` or an 
 Expiry is not a guarantee either:
 
 - On SIGTERM the daemon writes back edited and new files with the keys it has, then keeps the checkout. systemd can kill a long write at the stop timeout. The unit sets `TimeoutStopSec=5min`, which widens that window and does not close it.
-- A daemon that restarted and was not unlocked has no key. At expiry it unlinks the unchanged files and keeps your edits and the manifest, then writes them back after the next `lokr unlock` of that archive.
+- A daemon that restarted and was not unlocked has no key. At expiry it unlinks the unchanged files and keeps your edits and the manifest, then writes them back after the next `lokr unlock` of that archive. Any other expiry failure (an unreadable archive, a full disk) keeps the checkout, is logged, and is retried every 30 seconds.
 - If the archive was deleted or moved while checked out, write-back recreates it at the old path holding only the edited and new files.
 
 Run `lokr checkin <id>` when you are done editing.
