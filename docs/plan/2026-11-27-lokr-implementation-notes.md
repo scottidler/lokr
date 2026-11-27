@@ -386,3 +386,18 @@ Post-build fix pass for the round 3 implementation audit (review-panel run 4ecfd
 - Finding 1 and checkout write-back: a user who deletes file `a` in a checkout and creates a directory `a/` with files under it now gets a refused write-back (write-back never removes entries, so `a` stays beside `a/...`). Expiry keeps the checkout and retries every 30s with the error logged. Should write-back place such files under a keep-both name instead?
 - Finding 3: the release wiring is verified against the pinned workflow's source only; no tag build has run.
 - Should `checkout::ERROR_RETRY` become a config key?
+
+## Audit round 3 fixes: orchestrator decisions
+
+### Design decisions
+- Write-back after a checked-out file becomes a folder (`a` deleted, `a/` created): keep the refusal. Write-back never removes entries, the edits stay on tmpfs, `lokr status` lists them as unsaved, and expiry retries on the scheduler. A keep-both rename for folders is unrequested scope.
+- The 30-second expiry retry (`ERROR_RETRY`) stays a constant. No config key: nothing in the doc asks for one.
+
+### Deviations
+None.
+
+### Tradeoffs
+- Refusal plus retry vs auto-rename of the folder: refusal never invents archive names the user did not choose, and loses nothing while the daemon runs.
+
+### Open questions
+None.
