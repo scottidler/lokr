@@ -1,14 +1,20 @@
-//! Failure-injection seams for `add`: the engine's write hooks plus two points in the source
-//! delete. Production passes [`AddSeams::none`]. The `test-seams` cargo feature, enabled only by
-//! the `lokr` package's dev-dependency, compiles in [`AddSeams::from_env`]: the end-to-end tests
-//! point `LOKR_TEST_SEAM_HOOK` at a script the daemon runs at each point. A release build has no
-//! code that reads it.
+//! Failure-injection seams for `add` (the engine's write hooks plus two points in the source
+//! delete) and `checkout` (a point after each extracted file), and the clock checkouts expire by.
+//! Production passes [`AddSeams::none`], [`CheckoutSeams::none`] and the system clock. The
+//! `test-seams` cargo feature, enabled only by the `lokr` package's dev-dependency, compiles in
+//! the env readers: the end-to-end tests point `LOKR_TEST_SEAM_HOOK` at a script the daemon runs
+//! at each point, and `LOKR_TEST_CLOCK` at a file holding a clock offset in seconds. A release
+//! build has no code that reads either.
 
 use std::fmt;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
 use lokr_core::engine::{PathHook, WriteHooks};
+
+pub use crate::checkout::CheckoutSeams;
+use crate::checkout::clock::{Clock, SystemClock};
 
 /// Runs with the source path and its private delete name, after the rename to that name.
 pub type StageHook = Box<dyn Fn(&Path, &Path) -> io::Result<()> + Send + Sync>;
@@ -56,8 +62,59 @@ impl AddSeams {
     }
 }
 
+/// What the daemon's checkouts run with: no seams, unless built with `test-seams` and
+/// `LOKR_TEST_SEAM_HOOK` is set.
+pub fn checkout_seams_for_daemon() -> CheckoutSeams {
+    #[cfg(feature = "test-seams")]
+    {
+        checkout_seams_from_env()
+    }
+    #[cfg(not(feature = "test-seams"))]
+    {
+        CheckoutSeams::none()
+    }
+}
+
+/// The clock checkouts expire by: the system clock, unless built with `test-seams` and
+/// `LOKR_TEST_CLOCK` names an offset file.
+pub fn clock_for_daemon() -> Arc<dyn Clock> {
+    #[cfg(feature = "test-seams")]
+    if let Some(path) = std::env::var_os(CLOCK_ENV) {
+        log::warn!("seams: test clock {} is active", Path::new(&path).display());
+        return Arc::new(crate::checkout::clock::OffsetFileClock { path: path.into() });
+    }
+    Arc::new(SystemClock)
+}
+
 #[cfg(feature = "test-seams")]
 pub const SEAM_HOOK_ENV: &str = "LOKR_TEST_SEAM_HOOK";
+
+#[cfg(feature = "test-seams")]
+pub const CLOCK_ENV: &str = "LOKR_TEST_CLOCK";
+
+/// Run the script named by `LOKR_TEST_SEAM_HOOK` as `<script> extract-entry <file>` after each
+/// file a checkout extracts. A non-zero exit fails the extract.
+#[cfg(feature = "test-seams")]
+pub fn checkout_seams_from_env() -> CheckoutSeams {
+    let Some(script) = std::env::var_os(SEAM_HOOK_ENV) else {
+        return CheckoutSeams::none();
+    };
+    CheckoutSeams {
+        extract: lokr_core::engine::ExtractHooks {
+            after_entry: Some(Box::new(move |file| {
+                let status = std::process::Command::new(&script)
+                    .arg("extract-entry")
+                    .arg(file)
+                    .status()?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(io::Error::other(format!("seam extract-entry exited {status}")))
+                }
+            })),
+        },
+    }
+}
 
 #[cfg(feature = "test-seams")]
 impl AddSeams {

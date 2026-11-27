@@ -109,6 +109,10 @@ pub enum OpResult {
     },
     CheckedIn {
         id: String,
+        /// Edited and new files written to the archive.
+        written: u32,
+        /// Files kept both ways because the archive entry changed since checkout.
+        saved_as: Vec<SavedAs>,
     },
     Merged {
         added: u32,
@@ -126,6 +130,14 @@ pub struct KeptSource {
     /// Where the file is now: `path` when it was restored, else its private delete name.
     pub left_at: String,
     pub reason: String,
+}
+
+/// A checked-out file written back under its keep-both name: the archive entry at `name` changed
+/// since checkout, so both versions are kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedAs {
+    pub name: String,
+    pub saved_as: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

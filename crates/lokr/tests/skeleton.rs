@@ -34,11 +34,7 @@ fn help_lists_every_subcommand() {
 #[test]
 fn unbuilt_subcommands_exit_1_not_implemented() {
     let home = scratch("stubs");
-    let cases: [&[&str]; 3] = [
-        &["checkout", "a.7z", "--for", "5m"],
-        &["checkin", "abc"],
-        &["merge", "s.7z", "d.7z"],
-    ];
+    let cases: [&[&str]; 1] = [&["merge", "s.7z", "d.7z"]];
     for args in cases {
         let out = run(env!("CARGO_BIN_EXE_lokr"), args, &home);
         assert_eq!(out.status.code(), Some(1), "{args:?}");
@@ -47,12 +43,18 @@ fn unbuilt_subcommands_exit_1_not_implemented() {
     }
 }
 
-/// Phase 1 pinned `unlock`, `status` and `add` as stubs; Phases 3 and 4 built them. With no
-/// daemon they now fail on the connection, not as stubs.
+/// Phase 1 pinned `unlock`, `status`, `add`, `checkout` and `checkin` as stubs; Phases 3-5 built
+/// them. With no daemon they now fail on the connection, not as stubs.
 #[test]
-fn unlock_status_and_add_are_no_longer_stubs() {
+fn built_subcommands_are_no_longer_stubs() {
     let home = scratch("built");
-    for args in [&["status"][..], &["unlock", "a.7z"][..], &["add", "a.7z", "f"][..]] {
+    for args in [
+        &["status"][..],
+        &["unlock", "a.7z"][..],
+        &["add", "a.7z", "f"][..],
+        &["checkout", "a.7z", "--for", "5m"][..],
+        &["checkin", "0123abcd"][..],
+    ] {
         let out = run(env!("CARGO_BIN_EXE_lokr"), args, &home);
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         let err = String::from_utf8(out.stderr).expect("utf8");

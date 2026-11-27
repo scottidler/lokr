@@ -27,6 +27,7 @@ rpassword.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+humantime.workspace = true
 # The end-to-end tests drive the daemon's failure-injection seams; a release build never has them.
 lokr-daemon = { workspace = true, features = ["test-seams"] }
 nix = { workspace = true, features = ["signal"] }

@@ -279,3 +279,98 @@ async fn status_answers_while_another_client_is_mid_request() {
     drop(stalled);
     drop(dir);
 }
+
+#[tokio::test]
+async fn checkout_asks_for_a_password_then_extracts_and_checkin_removes_it() {
+    let (dir, real) = scratch();
+    let archive = real.join("box.7z");
+    lokr_core::engine::add(
+        &archive,
+        &lokr_core::engine::ArchiveKey::new(PW).unwrap(),
+        vec![lokr_core::engine::NewEntry::File {
+            name: "a.txt".into(),
+            source: lokr_core::engine::EntrySource::Bytes(b"alpha".to_vec()),
+        }],
+        &lokr_core::engine::WriteHooks::none(),
+    )
+    .unwrap();
+    std::fs::create_dir(real.join("run")).unwrap();
+    let d = Arc::new(Daemon::new(
+        KeyStore::default(),
+        own_uid(),
+        Box::new(SoPeerCred),
+        Duration::from_secs(5),
+        real.join("run"),
+    ));
+    let checkout = Request::Checkout {
+        archive: archive.display().to_string(),
+        duration: Some("5m".into()),
+    };
+    assert_eq!(
+        exchange(&d, checkout.clone()).await,
+        Response::NeedPassword {
+            archive: archive.display().to_string(),
+            create: false
+        }
+    );
+    exchange(&d, unlock_request(&archive)).await;
+    let Response::Ok {
+        result: OpResult::CheckedOut { id, dir: co_dir, .. },
+    } = exchange(&d, checkout).await
+    else {
+        panic!("expected a checkout");
+    };
+    assert_eq!(std::fs::read(PathBuf::from(&co_dir).join("a.txt")).unwrap(), b"alpha");
+
+    let response = exchange(&d, Request::Checkin { id: id.clone() }).await;
+    assert_eq!(
+        response,
+        Response::Ok {
+            result: OpResult::CheckedIn {
+                id,
+                written: 0,
+                saved_as: Vec::new()
+            }
+        }
+    );
+    assert!(!PathBuf::from(co_dir).exists());
+    drop(dir);
+}
+
+#[tokio::test]
+async fn checkout_of_a_missing_archive_or_bad_duration_fails_before_a_password() {
+    let (dir, real) = scratch();
+    let d = daemon();
+    let missing = error_message(
+        exchange(
+            &d,
+            Request::Checkout {
+                archive: real.join("none.7z").display().to_string(),
+                duration: None,
+            },
+        )
+        .await,
+    );
+    assert!(missing.contains("no archive at"), "{missing}");
+    let bad = error_message(
+        exchange(
+            &d,
+            Request::Checkout {
+                archive: real.join("none.7z").display().to_string(),
+                duration: Some("0s".into()),
+            },
+        )
+        .await,
+    );
+    assert!(bad.contains("longer than zero"), "{bad}");
+    drop(dir);
+}
+
+#[tokio::test]
+async fn checkin_of_an_unknown_id_is_an_error() {
+    let d = daemon();
+    let message = error_message(exchange(&d, Request::Checkin { id: "0123abcd".into() }).await);
+    assert_eq!(message, "no checkout 0123abcd");
+    let message = error_message(exchange(&d, Request::Checkin { id: "../x".into() }).await);
+    assert!(message.contains("malformed checkout id"), "{message}");
+}

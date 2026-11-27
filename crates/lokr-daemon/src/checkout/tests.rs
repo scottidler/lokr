@@ -1,0 +1,349 @@
+#![allow(clippy::unwrap_used)]
+use std::io;
+
+use lokr_core::digest::Sha256Digest;
+use lokr_core::engine::{EntrySource, NewEntry, add, open};
+
+use super::clock::tests::ManualClock;
+use super::*;
+use crate::keystore::KeyStore;
+
+const PW: &str = "checkout-test-password";
+
+fn key() -> ArchiveKey {
+    ArchiveKey::new(PW).unwrap()
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    clock: Arc<ManualClock>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let fixture = Self {
+            dir: tempfile::tempdir().unwrap(),
+            clock: Arc::new(ManualClock::new()),
+        };
+        let file = |name: &str, bytes: &[u8]| NewEntry::File {
+            name: name.to_string(),
+            source: EntrySource::Bytes(bytes.to_vec()),
+        };
+        add(
+            &fixture.archive(),
+            &key(),
+            vec![file("a.txt", b"alpha"), file("d/b.txt", b"bravo")],
+            &WriteHooks::none(),
+        )
+        .unwrap();
+        fixture
+    }
+
+    fn root(&self) -> PathBuf {
+        self.dir.path().canonicalize().unwrap()
+    }
+
+    fn archive(&self) -> PathBuf {
+        self.root().join("box.7z")
+    }
+
+    fn checkouts(&self) -> Checkouts {
+        let clock: Arc<dyn Clock> = self.clock.clone();
+        Checkouts::new(
+            self.root().join("checkouts"),
+            nix::unistd::getuid().as_raw(),
+            clock,
+            Duration::from_secs(3600),
+        )
+    }
+
+    fn contents(&self) -> BTreeMap<String, Sha256Digest> {
+        let mut open = open(&self.archive(), &key()).unwrap();
+        let names = open.entries().into_iter().map(|e| e.name).collect();
+        open.hash_entries(&names).unwrap().digests
+    }
+}
+
+fn sha(bytes: &[u8]) -> Sha256Digest {
+    Sha256Digest::of(bytes)
+}
+
+#[test]
+fn duration_is_for_else_default_and_never_zero() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    assert_eq!(checkouts.duration(None).unwrap(), Duration::from_secs(3600));
+    assert_eq!(checkouts.duration(Some("5m")).unwrap(), Duration::from_secs(300));
+    assert!(checkouts.duration(Some("0s")).is_err());
+    assert!(checkouts.duration(Some("soon")).is_err());
+}
+
+#[test]
+fn create_extracts_and_writes_the_manifest() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    let manifest = checkouts
+        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let dir = checkouts.dir_of(&manifest.id);
+    assert_eq!(fs::read(dir.join("d/b.txt")).unwrap(), b"bravo");
+    assert_eq!(manifest.entries["a.txt"], sha(b"alpha"));
+    let on_disk = Manifest::load(&manifest_path(checkouts.root(), &manifest.id)).unwrap();
+    assert_eq!(on_disk, manifest);
+    assert_eq!(
+        checkouts.lookup(&manifest.id).unwrap(),
+        Lookup::Live { archive: fx.archive() }
+    );
+}
+
+#[test]
+fn failed_extract_removes_the_partial_dir() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts().with_seams(CheckoutSeams {
+        extract: ExtractHooks {
+            after_entry: Some(Box::new(|_| Err(io::Error::other("No space left on device")))),
+        },
+    });
+    let err = checkouts
+        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("No space left on device"), "{err:#}");
+    assert_eq!(fs::read_dir(checkouts.root()).unwrap().count(), 0);
+    assert!(checkouts.is_empty().unwrap());
+}
+
+#[test]
+fn finish_writes_back_and_removes() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    let manifest = checkouts
+        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let dir = checkouts.dir_of(&manifest.id);
+    fs::write(dir.join("a.txt"), b"edited").unwrap();
+    fs::write(dir.join("new.txt"), b"new").unwrap();
+    fs::remove_file(dir.join("d/b.txt")).unwrap();
+
+    let settled = checkouts
+        .settle(&manifest.id, Some(&key()), SettleMode::Finish)
+        .unwrap();
+    assert_eq!(
+        settled,
+        Settled::CheckedIn {
+            written: 2,
+            saved_as: Vec::new()
+        }
+    );
+    assert!(!dir.exists());
+    assert!(!manifest_path(checkouts.root(), &manifest.id).exists());
+    assert_eq!(checkouts.lookup(&manifest.id).unwrap(), Lookup::Finished);
+    let contents = fx.contents();
+    assert_eq!(contents["a.txt"], sha(b"edited"));
+    assert_eq!(contents["new.txt"], sha(b"new"));
+    assert_eq!(
+        contents["d/b.txt"],
+        sha(b"bravo"),
+        "a deletion never shrinks the archive"
+    );
+    assert_eq!(
+        checkouts
+            .settle(&manifest.id, Some(&key()), SettleMode::Finish)
+            .unwrap(),
+        Settled::Gone
+    );
+}
+
+#[test]
+fn finish_without_key_unlinks_unchanged_and_keeps_edits() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    let manifest = checkouts
+        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let dir = checkouts.dir_of(&manifest.id);
+    fs::write(dir.join("a.txt"), b"edited").unwrap();
+
+    let settled = checkouts.settle(&manifest.id, None, SettleMode::Finish).unwrap();
+    assert_eq!(
+        settled,
+        Settled::WaitingForKey {
+            unsaved: 1,
+            unlinked: 1
+        }
+    );
+    assert!(!dir.join("d/b.txt").exists());
+    assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"edited");
+    assert!(checkouts.has_unsaved(&manifest.id).unwrap());
+    assert_eq!(fx.contents()["a.txt"], sha(b"alpha"));
+}
+
+#[test]
+fn finish_without_key_and_without_edits_needs_no_key() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    let manifest = checkouts
+        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    assert!(!checkouts.has_unsaved(&manifest.id).unwrap());
+    let settled = checkouts.settle(&manifest.id, None, SettleMode::Finish).unwrap();
+    assert!(matches!(settled, Settled::CheckedIn { written: 0, .. }), "{settled:?}");
+}
+
+#[test]
+fn save_only_writes_back_keeps_the_checkout_and_records_what_was_saved() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    let manifest = checkouts
+        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let dir = checkouts.dir_of(&manifest.id);
+    fs::write(dir.join("a.txt"), b"edited").unwrap();
+
+    let settled = checkouts
+        .settle(&manifest.id, Some(&key()), SettleMode::SaveOnly)
+        .unwrap();
+    assert_eq!(settled, Settled::Saved { written: 1 });
+    assert!(dir.join("d/b.txt").exists() && dir.join("a.txt").exists());
+    assert!(!checkouts.has_unsaved(&manifest.id).unwrap());
+    let saved = Manifest::load(&manifest_path(checkouts.root(), &manifest.id)).unwrap();
+    assert_eq!(saved.entries["a.txt"], sha(b"edited"));
+    assert_eq!(fx.contents()["a.txt"], sha(b"edited"));
+}
+
+#[test]
+fn take_due_follows_the_clock_and_skips_in_flight_and_waiting() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    let manifest = checkouts
+        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let (due, next) = checkouts.take_due().unwrap();
+    assert!(due.is_empty());
+    assert_eq!(next, Some(manifest.expires_at));
+
+    fx.clock.advance(Duration::from_secs(61));
+    assert_eq!(checkouts.take_due().unwrap().0, vec![manifest.id.clone()]);
+    assert!(checkouts.take_due().unwrap().0.is_empty(), "in flight");
+    checkouts.attempt_done(&manifest.id, true).unwrap();
+    assert!(checkouts.take_due().unwrap().0.is_empty(), "waiting for a key");
+    checkouts.retry_waiting().unwrap();
+    assert_eq!(checkouts.take_due().unwrap().0, vec![manifest.id]);
+}
+
+#[test]
+fn expire_with_a_cached_key_checks_in_and_without_one_waits() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    let manifest = checkouts
+        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let dir = checkouts.dir_of(&manifest.id);
+    fs::write(dir.join("a.txt"), b"edited").unwrap();
+    fx.clock.advance(Duration::from_secs(61));
+    let keys = Mutex::new(KeyStore::default());
+
+    assert_eq!(checkouts.take_due().unwrap().0.len(), 1);
+    expiry::expire(&keys, &checkouts, &manifest.id);
+    assert!(dir.join("a.txt").exists(), "no key: the edit stays");
+    assert!(checkouts.take_due().unwrap().0.is_empty(), "waits for an unlock");
+
+    crate::custody::unlock(&keys, &fx.archive(), PW).unwrap();
+    checkouts.retry_waiting().unwrap();
+    assert_eq!(checkouts.take_due().unwrap().0.len(), 1);
+    expiry::expire(&keys, &checkouts, &manifest.id);
+    assert!(!dir.exists());
+    assert_eq!(fx.contents()["a.txt"], sha(b"edited"));
+}
+
+#[test]
+fn save_on_shutdown_saves_with_cached_keys_only() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    let manifest = checkouts
+        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let dir = checkouts.dir_of(&manifest.id);
+    fs::write(dir.join("a.txt"), b"edited").unwrap();
+
+    expiry::save_on_shutdown(&Mutex::new(KeyStore::default()), &checkouts);
+    assert_eq!(fx.contents()["a.txt"], sha(b"alpha"), "no key, nothing written");
+    assert!(dir.join("d/b.txt").exists(), "a shutdown never unlinks");
+
+    let keys = Mutex::new(KeyStore::default());
+    crate::custody::unlock(&keys, &fx.archive(), PW).unwrap();
+    expiry::save_on_shutdown(&keys, &checkouts);
+    assert_eq!(fx.contents()["a.txt"], sha(b"edited"));
+    assert!(dir.join("a.txt").exists() && dir.join("d/b.txt").exists());
+}
+
+#[test]
+fn recover_picks_up_manifests_and_clears_half_states() {
+    let fx = Fixture::new();
+    let first = fx.checkouts();
+    let live = first.create(&fx.archive(), &key(), Duration::from_secs(60)).unwrap();
+    let gone = first.create(&fx.archive(), &key(), Duration::from_secs(60)).unwrap();
+    let root = first.root().to_path_buf();
+    fs::remove_dir_all(first.dir_of(&gone.id)).unwrap();
+    fs::create_dir(root.join("0badc0de")).unwrap();
+    fs::write(root.join("0badc0de/plain.txt"), b"never handed out").unwrap();
+    fs::write(root.join(".0123abcd.json.tmp"), b"{").unwrap();
+    fs::create_dir(root.join("feedface")).unwrap();
+    fs::write(root.join("feedface.json"), b"not json").unwrap();
+
+    let second = fx.checkouts();
+    assert_eq!(second.recover().unwrap(), 1);
+    assert_eq!(second.live_ids().unwrap(), vec![live.id.clone()]);
+    assert!(!manifest_path(&root, &gone.id).exists(), "manifest without dir removed");
+    assert!(!root.join("0badc0de").exists(), "dir without manifest removed");
+    assert!(!root.join(".0123abcd.json.tmp").exists());
+    assert!(
+        root.join("feedface.json").exists() && root.join("feedface").exists(),
+        "unreadable left alone"
+    );
+}
+
+#[test]
+fn recover_without_a_checkouts_dir_is_nothing() {
+    let fx = Fixture::new();
+    assert_eq!(fx.checkouts().recover().unwrap(), 0);
+}
+
+#[test]
+fn status_reports_unsaved_edits() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    let manifest = checkouts
+        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let infos = checkouts.status().unwrap();
+    assert_eq!(infos.len(), 1);
+    assert!(!infos[0].unsaved_edits);
+    assert_eq!(infos[0].expires_at, format_time(manifest.expires_at));
+    fs::write(checkouts.dir_of(&manifest.id).join("x"), b"new").unwrap();
+    assert!(checkouts.status().unwrap()[0].unsaved_edits);
+}
+
+#[tokio::test]
+async fn scheduler_expires_a_due_checkout() {
+    let fx = Fixture::new();
+    let checkouts = Arc::new(fx.checkouts());
+    let manifest = checkouts
+        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let dir = checkouts.dir_of(&manifest.id);
+    let keys = Arc::new(Mutex::new(KeyStore::default()));
+    let task = tokio::spawn(expiry::run_scheduler(keys, Arc::clone(&checkouts)));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(dir.exists(), "not due yet");
+
+    fx.clock.advance(Duration::from_secs(61));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while dir.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "scheduler did not expire the checkout"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    task.abort();
+}

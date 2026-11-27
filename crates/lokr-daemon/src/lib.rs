@@ -1,9 +1,10 @@
-//! lokr-daemon: socket server, KeyStore, hardening (Phase 3), `add` (Phase 4); checkouts and
-//! watchers come in Phases 5 and 7.
+//! lokr-daemon: socket server, KeyStore, hardening (Phase 3), `add` (Phase 4), checkouts and
+//! their expiry (Phase 5); watchers come in Phase 7.
 
 #![deny(clippy::unwrap_used)]
 
 pub mod add;
+pub mod checkout;
 pub mod custody;
 pub mod harden;
 pub mod instance;
@@ -19,14 +20,18 @@ use lokr_core::Config;
 use lokr_ipc::IO_TIMEOUT;
 use tokio::signal::unix::{SignalKind, signal};
 
+use crate::checkout::Checkouts;
+use crate::checkout::expiry;
 use crate::instance::InstanceLock;
 use crate::keystore::KeyStore;
 use crate::peer::SoPeerCred;
 use crate::seams::AddSeams;
-use crate::server::Daemon;
+use crate::server::{CHECKOUTS_DIR, Daemon};
 
 /// Run the daemon until SIGTERM or SIGINT. Order matters: harden before anything else, then the
-/// runtime dir, then the single-instance lock, and only then touch the socket.
+/// runtime dir, then the single-instance lock, and only then touch the socket and the checkouts.
+/// On SIGTERM or SIGINT the expiry scheduler stops, each checkout's edits are written back with
+/// the keys in hand (best effort; the checkouts stay), and the socket is removed.
 pub fn run(config: &Config) -> Result<()> {
     log::debug!("run: {} watch entries", config.watch.len());
     harden::harden()?;
@@ -46,10 +51,24 @@ pub fn run(config: &Config) -> Result<()> {
     let runtime_dir = runtime_dir
         .canonicalize()
         .with_context(|| format!("cannot resolve {}", runtime_dir.display()))?;
+    let checkouts = Checkouts::new(
+        runtime_dir.join(CHECKOUTS_DIR),
+        uid,
+        seams::clock_for_daemon(),
+        config.checkout.default_duration,
+    )
+    .with_seams(seams::checkout_seams_for_daemon());
+    let recovered = checkouts.recover()?;
+    log::info!("run: {recovered} checkouts picked up from an earlier daemon");
     let daemon = Daemon::new(KeyStore::default(), uid, Box::new(SoPeerCred), IO_TIMEOUT, runtime_dir)
-        .with_add_seams(AddSeams::for_daemon());
+        .with_add_seams(AddSeams::for_daemon())
+        .with_checkouts(checkouts);
     let daemon = Arc::new(daemon);
     let served = runtime.block_on(async {
+        let scheduler = tokio::spawn(expiry::run_scheduler(
+            Arc::clone(daemon.keys()),
+            Arc::clone(daemon.checkouts()),
+        ));
         let listener = tokio::net::UnixListener::from_std(listener).context("cannot register the socket")?;
         let mut term = signal(SignalKind::terminate()).context("cannot install the SIGTERM handler")?;
         let mut int = signal(SignalKind::interrupt()).context("cannot install the SIGINT handler")?;
@@ -59,7 +78,13 @@ pub fn run(config: &Config) -> Result<()> {
                 _ = int.recv() => log::info!("run: SIGINT"),
             }
         };
-        server::serve(daemon, listener, shutdown).await
+        let served = server::serve(Arc::clone(&daemon), listener, shutdown).await;
+        scheduler.abort();
+        let (keys, checkouts) = (Arc::clone(daemon.keys()), Arc::clone(daemon.checkouts()));
+        if let Err(e) = tokio::task::spawn_blocking(move || expiry::save_on_shutdown(&keys, &checkouts)).await {
+            log::error!("run: the shutdown save failed: {e}");
+        }
+        served
     });
     let removed = instance.remove_socket();
     served.and(removed)

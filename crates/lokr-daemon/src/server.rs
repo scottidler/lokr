@@ -5,8 +5,9 @@
 //! - A request line is capped at `MAX_LINE_BYTES` and must arrive within the I/O timeout. It is
 //!   read into one zeroed, never-reallocated `Zeroizing` buffer, because an `Unlock` line holds a
 //!   password.
-//! - Every connection is its own task, and archive work (the KDF of `Unlock`, key probing, `add`)
-//!   runs on a blocking worker, so the accept loop and `status` answer during a long operation.
+//! - Every connection is its own task, and archive work (the KDF of `Unlock`, key probing, `add`,
+//!   `checkout`, `checkin`, and hashing checkouts for `status`) runs on a blocking worker, so the
+//!   accept loop and `status` answer during a long operation.
 
 use std::future::Future;
 use std::os::fd::AsFd;
@@ -14,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use eyre::{Result, eyre};
+use eyre::{Result, bail, eyre};
 use lokr_ipc::{
     AddPath, KeptSource, MAX_LINE_BYTES, OpResult, Request, Response, StatusReport, decode_line, encode_line,
 };
@@ -23,6 +24,9 @@ use tokio::net::{UnixListener, UnixStream};
 use zeroize::Zeroizing;
 
 use crate::add;
+use crate::checkout::clock::SystemClock;
+use crate::checkout::manifest::{format_time, is_valid_id};
+use crate::checkout::{Checkouts, Lookup, SettleMode, Settled};
 use crate::custody::{self, KeyResolution, lock_keys};
 use crate::keystore::KeyStore;
 use crate::peer::PeerCredentials;
@@ -31,14 +35,21 @@ use crate::seams::AddSeams;
 /// Pause after a failed `accept` (for example EMFILE), so the loop does not spin.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
+/// A checkout's default lifetime when no config sets one.
+const DEFAULT_CHECKOUT_DURATION: Duration = Duration::from_secs(3600);
+
+/// The checkouts dir inside lokr's runtime dir.
+pub const CHECKOUTS_DIR: &str = "checkouts";
+
 pub struct Daemon {
-    keys: Mutex<KeyStore>,
+    keys: Arc<Mutex<KeyStore>>,
     own_uid: u32,
     peer: Box<dyn PeerCredentials>,
     io_timeout: Duration,
     /// lokr's runtime dir, canonicalized: `add` refuses anything under it.
     runtime_dir: PathBuf,
     add_seams: AddSeams,
+    checkouts: Arc<Checkouts>,
 }
 
 impl Daemon {
@@ -49,14 +60,34 @@ impl Daemon {
         io_timeout: Duration,
         runtime_dir: PathBuf,
     ) -> Self {
+        let checkouts = Checkouts::new(
+            runtime_dir.join(CHECKOUTS_DIR),
+            own_uid,
+            Arc::new(SystemClock),
+            DEFAULT_CHECKOUT_DURATION,
+        );
         Self {
-            keys: Mutex::new(keys),
+            keys: Arc::new(Mutex::new(keys)),
             own_uid,
             peer,
             io_timeout,
             runtime_dir,
             add_seams: AddSeams::none(),
+            checkouts: Arc::new(checkouts),
         }
+    }
+
+    pub fn with_checkouts(mut self, checkouts: Checkouts) -> Self {
+        self.checkouts = Arc::new(checkouts);
+        self
+    }
+
+    pub fn checkouts(&self) -> &Arc<Checkouts> {
+        &self.checkouts
+    }
+
+    pub fn keys(&self) -> &Arc<Mutex<KeyStore>> {
+        &self.keys
     }
 
     pub fn with_add_seams(mut self, seams: AddSeams) -> Self {
@@ -162,11 +193,12 @@ async fn write_response(stream: &mut UnixStream, response: &Response, timeout: D
 async fn handle(daemon: &Arc<Daemon>, request: Request) -> Response {
     log::debug!("{}", request_log_line(&request));
     let outcome = match request {
-        Request::Status => status(daemon),
+        Request::Status => on_worker(daemon, status).await,
         Request::Unlock { archive, password } => {
             on_worker(daemon, move |daemon| {
                 let identity = custody::identity_of(&archive)?;
                 custody::unlock(&daemon.keys, &identity, &password)?;
+                daemon.checkouts.retry_waiting()?;
                 Ok(Response::Ok {
                     result: OpResult::Unlocked,
                 })
@@ -176,9 +208,11 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Response {
         Request::Add { archive, paths, cwd } => {
             on_worker(daemon, move |daemon| add(daemon, &archive, &paths, &cwd)).await
         }
-        Request::Checkout { archive, .. } => needs_keys(daemon, vec![archive], "checkout").await,
+        Request::Checkout { archive, duration } => {
+            on_worker(daemon, move |daemon| checkout(daemon, &archive, duration.as_deref())).await
+        }
+        Request::Checkin { id } => on_worker(daemon, move |daemon| checkin(daemon, &id)).await,
         Request::Merge { src, dst } => needs_keys(daemon, vec![src, dst], "merge").await,
-        Request::Checkin { .. } => Err(eyre!("not implemented: lokr checkin")),
     };
     outcome.unwrap_or_else(|e| Response::Error {
         message: format!("{e:#}"),
@@ -194,10 +228,78 @@ fn status(daemon: &Daemon) -> Result<Response> {
     Ok(Response::Ok {
         result: OpResult::Status(StatusReport {
             unlocked,
-            checkouts: Vec::new(),
+            checkouts: daemon.checkouts.status()?,
             watchers: Vec::new(),
         }),
     })
+}
+
+/// The duration first (a bad `--for` fails before any password is asked for), then the key,
+/// then the extract.
+fn checkout(daemon: &Daemon, archive: &str, duration: Option<&str>) -> Result<Response> {
+    let identity = custody::identity_of(archive)?;
+    let duration = daemon.checkouts.duration(duration)?;
+    if !identity.is_file() {
+        bail!("no archive at {}", identity.display());
+    }
+    let key = match custody::resolve_key(&daemon.keys, &identity)? {
+        KeyResolution::Ready(key) => key,
+        KeyResolution::NeedPassword { create } => {
+            return Ok(Response::NeedPassword {
+                archive: identity.display().to_string(),
+                create,
+            });
+        }
+    };
+    let manifest = daemon.checkouts.create(&identity, &key, duration)?;
+    Ok(Response::Ok {
+        result: OpResult::CheckedOut {
+            dir: daemon.checkouts.dir_of(&manifest.id).display().to_string(),
+            id: manifest.id,
+            expires_at: format_time(manifest.expires_at),
+        },
+    })
+}
+
+/// Settle the checkout now, as expiry would. A key is asked for only when there is something to
+/// write back. A checkout an expiry finished meanwhile is reported as checked in.
+fn checkin(daemon: &Daemon, id: &str) -> Result<Response> {
+    if !is_valid_id(id) {
+        bail!("malformed checkout id {id:?}");
+    }
+    let checked_in = |written, saved_as| Response::Ok {
+        result: OpResult::CheckedIn {
+            id: id.to_string(),
+            written,
+            saved_as,
+        },
+    };
+    let archive = match daemon.checkouts.lookup(id)? {
+        Lookup::Live { archive } => archive,
+        Lookup::Finished => return Ok(checked_in(0, Vec::new())),
+        Lookup::Unknown => bail!("no checkout {id}"),
+    };
+    let key = match custody::resolve_key(&daemon.keys, &archive)? {
+        KeyResolution::Ready(key) => Some(key),
+        KeyResolution::NeedPassword { create } => {
+            if daemon.checkouts.has_unsaved(id)? {
+                return Ok(Response::NeedPassword {
+                    archive: archive.display().to_string(),
+                    create,
+                });
+            }
+            None
+        }
+    };
+    match daemon.checkouts.settle(id, key.as_ref(), SettleMode::Finish)? {
+        Settled::CheckedIn { written, saved_as } => Ok(checked_in(written, saved_as)),
+        Settled::Gone => Ok(checked_in(0, Vec::new())),
+        Settled::WaitingForKey { .. } => Ok(Response::NeedPassword {
+            archive: archive.display().to_string(),
+            create: !archive.exists(),
+        }),
+        Settled::Saved { .. } => bail!("checkout {id} was saved, not checked in"),
+    }
 }
 
 /// Plan first, so a rejected path fails before any password is asked for; then the key; then the
@@ -235,7 +337,7 @@ fn add(daemon: &Daemon, archive: &str, paths: &[AddPath], cwd: &str) -> Result<R
 }
 
 /// Resolve a key for each archive, in order; the first without one gets `NeedPassword`. With
-/// every key in hand, the op itself is not built yet (Phases 5-6).
+/// every key in hand, the op itself is not built yet (Phase 6).
 async fn needs_keys(daemon: &Arc<Daemon>, archives: Vec<String>, op: &'static str) -> Result<Response> {
     on_worker(daemon, move |daemon| {
         for archive in &archives {

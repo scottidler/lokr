@@ -73,7 +73,14 @@ fn every_response_round_trips() {
         },
     });
     roundtrip_response(Response::Ok {
-        result: OpResult::CheckedIn { id: "a1b2c3".into() },
+        result: OpResult::CheckedIn {
+            id: "a1b2c3d4".into(),
+            written: 2,
+            saved_as: vec![SavedAs {
+                name: "a.pdf".into(),
+                saved_as: "a.lokr-0123abcd.pdf".into(),
+            }],
+        },
     });
     roundtrip_response(Response::Ok {
         result: OpResult::Merged {

@@ -181,3 +181,55 @@ Supersedes the Phase 4 entries on entry naming. The earlier entries stay as writ
 
 ### Open questions
 None.
+
+## Phase 5: `checkout`, `checkin`, expiry
+### Design decisions
+- Engine (`lokr-core`): two new entry points.
+  - `engine::extract` (`engine/extract.rs`): opens with `open_accepted`, validates every entry name (no `..`, no absolute, no duplicate) before the first byte is written, then writes dirs `0700` and files `0600` with `O_CREAT|O_EXCL|O_NOFOLLOW`, hashing each file while it is written. A failure-injection hook (`ExtractHooks::after_entry`) runs after each file.
+  - `engine::write_back` (`engine/write_back.rs`): the checkout collision rule, under the archive lock. An edited file replaces its entry only when the entry still holds its checkout digest. Otherwise `place_keep_both` decides: a free name inserts, the same content dedupes (`AlreadyThere`, nothing written), anything else gets the keep-both name. A new file whose name was taken meanwhile is kept both ways too. Inputs never remove an entry they do not replace, so a deleted checkout file never shrinks the archive. Placement also tracks names taken earlier in the same batch.
+  - Checkout is refused on an archive the policy refuses, so a write-back cannot fail on policy later.
+- Daemon (`lokr-daemon/src/checkout.rs` + `checkout/{manifest,tree,clock,expiry}.rs`):
+  - `Checkouts::create`: random 8-hex id from `/dev/urandom`, `mkdir 0700`, extract, then the manifest (temp, fsync, rename). Any failure removes the dir and fails with `checkout of <archive> failed; nothing was left behind`. The id is returned only after the manifest exists.
+  - Manifest (`checkout/manifest.rs`): the doc's shape, `{id, archive, expires-at, entries}`, `deny_unknown_fields`, stored next to the dir as `<id>.json`. `entries` holds the digest the archive holds for each file: its checkout digest, then the digest of each successful write-back. "Unsaved edit" means a file that differs from its entry, or has none.
+  - `Checkouts::settle(id, key, mode)` holds a per-checkout op lock, so a checkin, an expiry and the shutdown save never interleave. Each round: scan the checkout, write back the unsaved files, update and save the manifest, then unlink each file whose content matches its entry. The unlink uses Phase 4's `delete_verified`: rename to a private name, hash, unlink, so an editor's atomic save that lands meanwhile is never the file removed. Finally the tree is removed bottom-up with `rmdir`, which fails if anything appeared, and then the manifest. A tree that changed during the round runs again, up to 3 rounds, then the checkout is kept with an error.
+  - No key: if nothing is unsaved, the checkout settles without one. Otherwise expiry unlinks the unchanged files, keeps the edits and the manifest, logs `checkout <id>: no key for <archive>; removed N unchanged files, kept M edited or new files ...`, and marks the checkout waiting. Every successful `Unlock` calls `retry_waiting` and wakes the scheduler. `checkin` asks for a password (`NeedPassword`) only when there is something to write back.
+  - Scheduler (`checkout/expiry.rs:run_scheduler`): one tokio task. It sleeps until the next deadline or `TICK` (1s), whichever comes first, and is woken by a new checkout or an `Unlock`; with no checkouts it sleeps until woken. Each due checkout expires on `spawn_blocking`. It compares wall-clock time with `expires-at`, so a deadline that passed during suspend fires on the first tick after resume.
+  - Startup (`Checkouts::recover`, called from `run` before serving): each valid manifest is tracked again, and an overdue one expires on the first tick. A dir without a manifest is an extract that never finished (its id was never handed out) and is removed. A manifest without a dir is a settle that stopped between the two removals; the manifest is removed. Stale `.<id>.json.tmp` files are removed. An unreadable manifest is logged and left in place with its dir.
+  - SIGTERM/SIGINT (`lib.rs:run`): serve returns, the scheduler is aborted, then `expiry::save_on_shutdown` runs on a worker. It writes back edited and new files for each checkout whose key is cached (or probes to one), updates the manifest, keeps the checkout, and only then removes the socket. With no key it logs that the edits stay on tmpfs only.
+- Test-only clock: `Clock` trait (`checkout/clock.rs`). Production uses `SystemClock`. Under `test-seams`, `LOKR_TEST_CLOCK=<file>` gives `OffsetFileClock` (real time plus the file's offset in seconds, re-read on every call), so the e2e tests move a running daemon's time forward. `LOKR_TEST_SEAM_HOOK` gains an `extract-entry` point (`seams.rs:checkout_seams_from_env`). `grep -a -c LOKR_TEST_CLOCK target/release/lokr-daemon` printed `0` (debug test build: `1`).
+- Wire and CLI:
+  - `--for` is parsed by the daemon with humantime, before key resolution, so a bad or zero duration fails before any password prompt. Without `--for` the daemon uses `checkout.default-duration` from the config passed to `run`.
+  - `lokr checkout` prints only the checkout dir on stdout, so `cd "$(lokr checkout x.7z)"` works. The id, the expiry and the durability line go to stderr: ``edits are saved only by `lokr checkin <id>` or at expiry; until then they live on tmpfs and are lost on reboot, crash or power loss``.
+  - `lokr checkin <id>` prints `checked in <id>: N files written back`, plus one line per keep-both rename. Ids are 8 lowercase hex digits; anything else is refused before it touches a path.
+  - `lokr status` already rendered `(unsaved edits)`. The daemon now fills `checkouts` by hashing each checkout on a worker.
+- Inverted pins: in `skeleton.rs`, `checkout` and `checkin` left the stub list, and `unlock_status_and_add_are_no_longer_stubs` became `built_subcommands_are_no_longer_stubs`, which now covers both.
+- Tests:
+  - `cargo test -p lokr --test checkout`: 11, the six named plus `checkout_extracts_to_runtime_dir_and_prints_the_durability_boundary`, `failed_extract_removes_partial_dir`, `for_overrides_the_configured_default`, `checkin_of_an_unknown_or_malformed_id_is_an_error`, `checkin_without_edits_needs_no_password`.
+  - Daemon unit tests: `checkout/tests.rs` (14, including the scheduler under a `ManualClock`), `tree.rs`, `manifest.rs`, `clock.rs`, and 3 more in `server/tests.rs`.
+  - Core unit tests: `extract.rs` (4, including a crafted AES archive holding `../escaped.txt`), `write_back.rs` (6), `digest::from_hex`.
+  - Every e2e daemon is a `Daemon` guard, reaped on drop.
+- Break-on-purpose: each named test failed under one mutant and passed again after restore.
+  - `expiry_unlinks_unchanged`: `unlink_saved` returns early. `timed out waiting for the checkout to expire`.
+  - `expiry_writes_back_edited_and_new`: `write_back` reports new files as `AlreadyThere`. The new files were then unlinked as "saved" and were missing from the archive (`left` lacked `fresh/deep.txt`, `new.txt`).
+  - `expiry_without_key_keeps_edits`: the no-key branch does `remove_dir_all`. `edit kept: ... NotFound`.
+  - `sigterm_writes_back_and_keeps_checkout`: the `save_on_shutdown` call dropped. The archive still held the old `a.txt` and no `new.txt`.
+  - `concurrent_change_keeps_both`: replace without checking the entry still holds its checkout digest. The `saved as a.lokr-3fd30542.txt` line was missing, and the other writer's `a.txt` was overwritten.
+  - `status_lists_unsaved_edits`: `unsaved_edits` forced false. The status line had no `(unsaved edits)`.
+
+### Deviations
+- The doc's manifest example id is 6 hex (`a1b2c3`); ids are 8 hex digits (32 random bits).
+- "Schedule a tokio timer": one scheduler task over wall-clock deadlines, not one `tokio::time::sleep` per checkout. tokio's timers run on the monotonic clock, which stops during suspend, so a per-checkout sleep would expire late by the length of every suspend. Same effect, correct seam.
+- `OpResult::CheckedIn` gained `written` and `saved_as: Vec<SavedAs { name, saved_as }>` (a wire change while unreleased), so the user learns where a keep-both edit went.
+- The manifest's `entries` is updated after each write-back (the doc names it "sha256 at checkout"). Without that, a SIGTERM save would leave every saved edit showing as unsaved, and the next expiry would compare against a stale digest.
+- Beyond the bullets: a checkout's empty directories are not written back (a directory holding a new file is implied by the file's name). Symlinks, FIFOs and sockets created in a checkout are not archive content: they are logged, skipped by the write-back, and removed with the tree. `checkin` of an id that an expiry finished during this daemon's life reports `checked in` with 0 written, instead of `no checkout`, so a `NeedPassword` -> `Unlock` -> resend that races the unlock-triggered retry does not error.
+
+### Tradeoffs
+- A 1s tick while checkouts exist vs sleeping exactly until the next deadline: the tick costs one wakeup a second, and in exchange a deadline passed during suspend, or moved by the test clock, fires within a second.
+- Re-hash-then-rename-then-unlink per file (Phase 4's `delete_verified`) vs `remove_dir_all` after a scan: more syscalls, but an edit saved during the checkin is never deleted. The worst case is another round, or a kept checkout.
+- Bounded settle rounds (3) vs looping until stable: a file rewritten continuously (a log being written into the checkout) keeps the checkout and logs an error instead of spinning.
+- `status` hashes every checkout file on each call vs comparing size and mtime: exact, at the cost of reading the checkouts (tmpfs, on a worker thread).
+- The shutdown save probes cached keys (`resolve_key`), so a KDF can run inside systemd's stop timeout. The unit's `TimeoutStopSec=5min` (Phase 8) covers that.
+
+### Open questions
+- A checkout whose archive was deleted or moved meanwhile: write-back recreates the archive at its old path with only the checkout's edited and new files (`write_back` logs a warning). Should it refuse instead and keep the edits?
+- Should `lokr status` print each checkout's dir as well as its id? `CheckoutInfo` has no dir field yet.

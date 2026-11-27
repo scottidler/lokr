@@ -54,6 +54,20 @@ impl Sha256Digest {
         out
     }
 
+    /// Parse 64 hex digits (either case), the form [`Sha256Digest::to_hex`] writes. Anything else
+    /// is `None`.
+    pub fn from_hex(text: &str) -> Option<Self> {
+        if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut bytes = [0u8; 32];
+        for (byte, pair) in bytes.iter_mut().zip(text.as_bytes().chunks(2)) {
+            let pair = std::str::from_utf8(pair).ok()?;
+            *byte = u8::from_str_radix(pair, 16).ok()?;
+        }
+        Some(Self(bytes))
+    }
+
     /// The first 8 hex digits, used by the short `conflict_name` suffix.
     pub fn short_hex(&self) -> String {
         self.to_hex().chars().take(8).collect()
@@ -164,6 +178,17 @@ mod tests {
                 size: data.len() as u64
             })
         );
+    }
+
+    #[test]
+    fn from_hex_round_trips_and_rejects_garbage() {
+        let digest = Sha256Digest::of(b"abc");
+        assert_eq!(Sha256Digest::from_hex(&digest.to_hex()), Some(digest));
+        assert_eq!(Sha256Digest::from_hex(&digest.to_hex().to_uppercase()), Some(digest));
+        assert_eq!(Sha256Digest::from_hex("abc"), None);
+        assert_eq!(Sha256Digest::from_hex(&"g".repeat(64)), None);
+        assert_eq!(Sha256Digest::from_hex(&"+1".repeat(32)), None);
+        assert_eq!(Sha256Digest::from_hex(&"é".repeat(32)), None);
     }
 
     #[test]

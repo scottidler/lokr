@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 use super::inventory::InventoryMismatch;
+use crate::collision::CollisionError;
 use crate::entry::EntryNameError;
 
 #[derive(Debug, Error)]
@@ -38,6 +39,12 @@ pub enum EngineError {
 
     #[error(transparent)]
     EntryName(#[from] EntryNameError),
+
+    #[error("{archive} holds entry {name:?} more than once")]
+    DuplicateEntry { archive: PathBuf, name: String },
+
+    #[error(transparent)]
+    Collision(#[from] CollisionError),
 
     #[error("{context} {path}: {source}")]
     Io {

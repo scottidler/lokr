@@ -54,3 +54,25 @@ impl fmt::Debug for WriteHooks {
             .finish()
     }
 }
+
+/// Failure-injection seam for [`super::extract`]. Production passes [`ExtractHooks::none`].
+#[derive(Default)]
+pub struct ExtractHooks {
+    /// Runs on each file after it is written to the destination. An error fails the extract, as a
+    /// full tmpfs (`ENOSPC`) would.
+    pub after_entry: Option<PathHook>,
+}
+
+impl ExtractHooks {
+    pub fn none() -> Self {
+        Self::default()
+    }
+}
+
+impl fmt::Debug for ExtractHooks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtractHooks")
+            .field("after_entry", &self.after_entry.is_some())
+            .finish()
+    }
+}

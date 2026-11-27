@@ -1,0 +1,489 @@
+//! Checkouts: an archive decrypted to `$XDG_RUNTIME_DIR/lokr/checkouts/<id>/` (tmpfs) with its
+//! manifest `<id>.json` beside it, until it expires or is checked in.
+//!
+//! - Create: extract into a fresh 0700 dir, then write the manifest. A failed extract (a full
+//!   tmpfs, say) removes the partial dir; the id is handed out only once the manifest exists, so a
+//!   half checkout never exists.
+//! - Settle (expiry and `checkin`): edited and new files are written back under the checkout
+//!   collision rule; files the archive holds are unlinked; deleted files never shrink the archive;
+//!   then the dir and the manifest are removed. With no key, only the unchanged files go.
+//! - Save (SIGTERM): edited and new files are written back, and the checkout stays.
+//!
+//! Every settle of one checkout holds that checkout's op lock, so a checkin, an expiry and the
+//! shutdown save never interleave.
+
+pub mod clock;
+pub mod expiry;
+pub mod manifest;
+pub mod tree;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, DirBuilder};
+use std::io::{self, Read};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
+
+use eyre::{Context, Result, bail, eyre};
+use lokr_core::engine::{self, ArchiveKey, ExtractHooks, Publish, WriteBackAction, WriteBackFile, WriteHooks};
+use lokr_ipc::{CheckoutInfo, SavedAs};
+use tokio::sync::Notify;
+
+use self::clock::Clock;
+use self::manifest::{Manifest, format_time, is_valid_id, manifest_path, whole_seconds};
+use crate::instance::prepare_runtime_dir;
+
+/// How many write-back rounds a settle runs while files keep changing under it before it gives
+/// up and keeps the checkout.
+const SETTLE_ROUNDS: usize = 3;
+
+/// How many random ids a create tries before giving up.
+const ID_ATTEMPTS: usize = 16;
+
+/// What a settle is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleMode {
+    /// Expiry or `checkin`: write back, then remove the checkout.
+    Finish,
+    /// SIGTERM: write back, keep the checkout.
+    SaveOnly,
+}
+
+/// What a settle did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Settled {
+    /// Written back (`written` files) and removed.
+    CheckedIn { written: u32, saved_as: Vec<SavedAs> },
+    /// No key and unsaved files: `unlinked` unchanged files removed, `unsaved` kept.
+    WaitingForKey { unsaved: usize, unlinked: usize },
+    /// [`SettleMode::SaveOnly`]: written back, kept.
+    Saved { written: u32 },
+    /// Removed by another settle while this one waited.
+    Gone,
+}
+
+/// Where a checkout id stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    Live {
+        archive: PathBuf,
+    },
+    /// Checked in or expired during this daemon's life.
+    Finished,
+    Unknown,
+}
+
+struct Tracked {
+    manifest: Manifest,
+    op: Arc<Mutex<()>>,
+    /// An expiry is running on a worker.
+    in_flight: bool,
+    /// An expiry could not finish (no key, or an error); it runs again after the next `Unlock`.
+    waiting: bool,
+}
+
+#[derive(Default)]
+struct State {
+    live: BTreeMap<String, Tracked>,
+    finished: BTreeSet<String>,
+}
+
+/// Test-only failure injection for checkouts. Production passes [`CheckoutSeams::none`].
+#[derive(Debug, Default)]
+pub struct CheckoutSeams {
+    pub extract: ExtractHooks,
+}
+
+impl CheckoutSeams {
+    pub fn none() -> Self {
+        Self::default()
+    }
+}
+
+pub struct Checkouts {
+    root: PathBuf,
+    own_uid: u32,
+    clock: Arc<dyn Clock>,
+    default_duration: Duration,
+    seams: CheckoutSeams,
+    state: Mutex<State>,
+    wake: Notify,
+}
+
+impl Checkouts {
+    /// `root` is `$XDG_RUNTIME_DIR/lokr/checkouts`; it is created on first use.
+    pub fn new(root: PathBuf, own_uid: u32, clock: Arc<dyn Clock>, default_duration: Duration) -> Self {
+        Self {
+            root,
+            own_uid,
+            clock,
+            default_duration,
+            seams: CheckoutSeams::none(),
+            state: Mutex::new(State::default()),
+            wake: Notify::new(),
+        }
+    }
+
+    pub fn with_seams(mut self, seams: CheckoutSeams) -> Self {
+        self.seams = seams;
+        self
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn dir_of(&self, id: &str) -> PathBuf {
+        self.root.join(id)
+    }
+
+    pub fn now(&self) -> SystemTime {
+        self.clock.now()
+    }
+
+    fn state(&self) -> Result<MutexGuard<'_, State>> {
+        self.state.lock().map_err(|_| eyre!("checkout state lock poisoned"))
+    }
+
+    /// `--for`, else the configured default. Zero is refused.
+    pub fn duration(&self, requested: Option<&str>) -> Result<Duration> {
+        let duration = match requested {
+            Some(text) => humantime::parse_duration(text).with_context(|| format!("bad duration {text:?}"))?,
+            None => self.default_duration,
+        };
+        if duration.is_zero() {
+            bail!("a checkout duration must be longer than zero");
+        }
+        Ok(duration)
+    }
+
+    fn ensure_root(&self) -> Result<()> {
+        prepare_runtime_dir(&self.root, self.own_uid)
+    }
+
+    /// Decrypt `archive` into a new checkout that expires after `duration`.
+    pub fn create(&self, archive: &Path, key: &ArchiveKey, duration: Duration) -> Result<Manifest> {
+        log::debug!("create: {} for {duration:?}", archive.display());
+        self.ensure_root()?;
+        let (id, dir) = self.make_dir()?;
+        let made = (|| -> Result<Manifest> {
+            let extracted = engine::extract(archive, key, &dir, &self.seams.extract)?;
+            let manifest = Manifest {
+                id: id.clone(),
+                archive: archive.to_path_buf(),
+                expires_at: whole_seconds(self.clock.now() + duration),
+                entries: extracted.files,
+            };
+            manifest.save(&self.root)?;
+            Ok(manifest)
+        })();
+        let manifest = match made {
+            Ok(manifest) => manifest,
+            Err(e) => {
+                match fs::remove_dir_all(&dir) {
+                    Ok(()) => log::warn!("create: checkout {id} failed; removed {}", dir.display()),
+                    Err(rm) => log::error!("create: checkout {id} failed and {} remains: {rm}", dir.display()),
+                }
+                return Err(e.wrap_err(format!(
+                    "checkout of {} failed; nothing was left behind",
+                    archive.display()
+                )));
+            }
+        };
+        log::info!(
+            "create: checkout {id} of {} expires {} ({} files)",
+            archive.display(),
+            format_time(manifest.expires_at),
+            manifest.entries.len()
+        );
+        self.track(manifest.clone())?;
+        Ok(manifest)
+    }
+
+    fn make_dir(&self) -> Result<(String, PathBuf)> {
+        for _ in 0..ID_ATTEMPTS {
+            let id = random_id()?;
+            let dir = self.dir_of(&id);
+            if manifest_path(&self.root, &id).exists() {
+                continue;
+            }
+            match DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return Ok((id, dir)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).with_context(|| format!("cannot create {}", dir.display())),
+            }
+        }
+        bail!("no free checkout id after {ID_ATTEMPTS} tries")
+    }
+
+    fn track(&self, manifest: Manifest) -> Result<()> {
+        let id = manifest.id.clone();
+        self.state()?.live.insert(
+            id,
+            Tracked {
+                manifest,
+                op: Arc::new(Mutex::new(())),
+                in_flight: false,
+                waiting: false,
+            },
+        );
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Daemon start: pick up every manifest left by an earlier daemon. Its timer runs again; an
+    /// overdue one expires on the scheduler's first tick. A dir with no manifest is an extract
+    /// that never finished (its id was never handed out): removed. A manifest with no dir is a
+    /// settle that removed the dir but not yet the manifest: removed. An unreadable manifest is
+    /// logged and left alone, with its dir. Returns how many checkouts were picked up.
+    pub fn recover(&self) -> Result<usize> {
+        match fs::symlink_metadata(&self.root) {
+            Ok(_) => self.ensure_root()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e).with_context(|| format!("cannot stat {}", self.root.display())),
+        }
+        let mut recovered = 0;
+        for entry in fs::read_dir(&self.root).with_context(|| format!("cannot list {}", self.root.display()))? {
+            let path = entry
+                .with_context(|| format!("cannot list {}", self.root.display()))?
+                .path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                log::warn!("recover: ignoring {}", path.display());
+                continue;
+            };
+            if let Some(id) = manifest::id_of_manifest_name(name) {
+                if !self.dir_of(id).is_dir() {
+                    log::warn!("recover: checkout {id} has a manifest but no dir; removing the manifest");
+                    fs::remove_file(&path).with_context(|| format!("cannot remove {}", path.display()))?;
+                    continue;
+                }
+                match Manifest::load(&path) {
+                    Ok(manifest) => {
+                        log::info!(
+                            "recover: checkout {id} of {} expires {}",
+                            manifest.archive.display(),
+                            format_time(manifest.expires_at)
+                        );
+                        self.track(manifest)?;
+                        recovered += 1;
+                    }
+                    Err(e) => log::error!("recover: checkout {id} is left in place: {e:#}"),
+                }
+            } else if is_valid_id(name) {
+                if !manifest_path(&self.root, name).exists() {
+                    log::warn!(
+                        "recover: checkout dir {name} has no manifest (an extract that never finished); removing it"
+                    );
+                    fs::remove_dir_all(&path).with_context(|| format!("cannot remove {}", path.display()))?;
+                }
+            } else if manifest::id_of_temp_name(name).is_some() {
+                log::warn!("recover: removing stale manifest temp {}", path.display());
+                fs::remove_file(&path).with_context(|| format!("cannot remove {}", path.display()))?;
+            } else {
+                log::warn!("recover: ignoring {}", path.display());
+            }
+        }
+        Ok(recovered)
+    }
+
+    pub fn lookup(&self, id: &str) -> Result<Lookup> {
+        let state = self.state()?;
+        Ok(match state.live.get(id) {
+            Some(tracked) => Lookup::Live {
+                archive: tracked.manifest.archive.clone(),
+            },
+            None if state.finished.contains(id) => Lookup::Finished,
+            None => Lookup::Unknown,
+        })
+    }
+
+    /// Whether checkout `id` holds edited or new files. An unreadable checkout counts as edited.
+    pub fn has_unsaved(&self, id: &str) -> Result<bool> {
+        let Some(saved) = self.state()?.live.get(id).map(|t| t.manifest.entries.clone()) else {
+            return Ok(false);
+        };
+        Ok(match tree::scan(&self.dir_of(id)) {
+            Ok(files) => !tree::unsaved(&files, &saved).is_empty(),
+            Err(e) => {
+                log::warn!("has_unsaved: checkout {id}: {e:#}");
+                true
+            }
+        })
+    }
+
+    /// One line per live checkout, for `lokr status`. Hashes the checkout files: run it on a
+    /// worker.
+    pub fn status(&self) -> Result<Vec<CheckoutInfo>> {
+        let live: Vec<(String, PathBuf, SystemTime)> = self
+            .state()?
+            .live
+            .values()
+            .map(|t| (t.manifest.id.clone(), t.manifest.archive.clone(), t.manifest.expires_at))
+            .collect();
+        let mut infos = Vec::with_capacity(live.len());
+        for (id, archive, expires_at) in live {
+            infos.push(CheckoutInfo {
+                unsaved_edits: self.has_unsaved(&id)?,
+                id,
+                archive: archive.display().to_string(),
+                expires_at: format_time(expires_at),
+            });
+        }
+        Ok(infos)
+    }
+
+    /// Settle checkout `id`; see [`SettleMode`]. Blocking: run it on a worker.
+    pub fn settle(&self, id: &str, key: Option<&ArchiveKey>, mode: SettleMode) -> Result<Settled> {
+        let Some(op) = self.state()?.live.get(id).map(|t| Arc::clone(&t.op)) else {
+            return Ok(Settled::Gone);
+        };
+        let held = op.lock().map_err(|_| eyre!("checkout {id} op lock poisoned"))?;
+        let settled = self.settle_locked(id, key, mode);
+        drop(held);
+        settled
+    }
+
+    /// [`Checkouts::settle`] while holding the checkout's op lock.
+    fn settle_locked(&self, id: &str, key: Option<&ArchiveKey>, mode: SettleMode) -> Result<Settled> {
+        let Some(mut manifest) = self.state()?.live.get(id).map(|t| t.manifest.clone()) else {
+            return Ok(Settled::Gone);
+        };
+        log::debug!("settle: checkout {id} {mode:?}, key {}", key.is_some());
+        let dir = self.dir_of(id);
+        let mut written = 0u32;
+        let mut saved_as = Vec::new();
+        for round in 1..=SETTLE_ROUNDS {
+            let files = tree::scan(&dir)?;
+            let unsaved: Vec<WriteBackFile> = tree::unsaved(&files, &manifest.entries)
+                .into_iter()
+                .map(|file| WriteBackFile {
+                    name: file.name.clone(),
+                    path: file.path.clone(),
+                    at_checkout: manifest.entries.get(&file.name).copied(),
+                    sha256: file.sha256,
+                })
+                .collect();
+            if !unsaved.is_empty() {
+                let Some(key) = key else {
+                    let unlinked = match mode {
+                        SettleMode::Finish => tree::unlink_saved(&dir, &manifest.entries)?,
+                        SettleMode::SaveOnly => 0,
+                    };
+                    return Ok(Settled::WaitingForKey {
+                        unsaved: unsaved.len(),
+                        unlinked,
+                    });
+                };
+                let report = engine::write_back(&manifest.archive, key, unsaved, &WriteHooks::none())?;
+                if let Some(Publish::PublishedUncertain { error }) = &report.publish {
+                    bail!("archive written, durability not confirmed: {error}; checkout {id} is kept");
+                }
+                for item in report.items {
+                    match &item.action {
+                        WriteBackAction::AlreadyThere { .. } => {}
+                        WriteBackAction::KeptBoth { saved_as: as_name } => {
+                            written += 1;
+                            saved_as.push(SavedAs {
+                                name: item.name.clone(),
+                                saved_as: as_name.clone(),
+                            });
+                        }
+                        WriteBackAction::Replaced | WriteBackAction::Inserted => written += 1,
+                    }
+                    manifest.entries.insert(item.name, item.archived);
+                }
+                manifest.save(&self.root)?;
+                if let Some(tracked) = self.state()?.live.get_mut(id) {
+                    tracked.manifest = manifest.clone();
+                }
+            }
+            if mode == SettleMode::SaveOnly {
+                log::info!("settle: checkout {id} saved {written} files and is kept");
+                return Ok(Settled::Saved { written });
+            }
+            tree::unlink_saved(&dir, &manifest.entries)?;
+            if tree::remove_if_settled(&dir)? {
+                let path = manifest_path(&self.root, id);
+                fs::remove_file(&path).with_context(|| format!("cannot remove {}", path.display()))?;
+                let mut state = self.state()?;
+                state.live.remove(id);
+                state.finished.insert(id.to_string());
+                log::info!("settle: checkout {id} checked in, {written} files written back");
+                return Ok(Settled::CheckedIn { written, saved_as });
+            }
+            log::warn!("settle: checkout {id} changed during round {round}; going again");
+        }
+        bail!("checkout {id} kept changing during checkin; it is kept")
+    }
+
+    /// Ids due for expiry now, marked in flight, plus the next deadline after them.
+    pub fn take_due(&self) -> Result<(Vec<String>, Option<SystemTime>)> {
+        let now = self.clock.now();
+        let mut state = self.state()?;
+        let mut due = Vec::new();
+        let mut next: Option<SystemTime> = None;
+        for (id, tracked) in state.live.iter_mut() {
+            if tracked.in_flight || tracked.waiting {
+                continue;
+            }
+            if tracked.manifest.expires_at <= now {
+                tracked.in_flight = true;
+                due.push(id.clone());
+            } else {
+                next = Some(next.map_or(tracked.manifest.expires_at, |n| n.min(tracked.manifest.expires_at)));
+            }
+        }
+        Ok((due, next))
+    }
+
+    /// An expiry attempt ended; `waiting` holds it until the next `Unlock`.
+    pub fn attempt_done(&self, id: &str, waiting: bool) -> Result<()> {
+        if let Some(tracked) = self.state()?.live.get_mut(id) {
+            tracked.in_flight = false;
+            tracked.waiting = waiting;
+        }
+        Ok(())
+    }
+
+    /// After an `Unlock`: every expiry waiting for a key runs again.
+    pub fn retry_waiting(&self) -> Result<()> {
+        let mut retried = 0;
+        for tracked in self.state()?.live.values_mut() {
+            if tracked.waiting {
+                tracked.waiting = false;
+                retried += 1;
+            }
+        }
+        if retried > 0 {
+            log::info!("retry_waiting: {retried} expired checkouts retry");
+            self.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Ids of every live checkout.
+    pub fn live_ids(&self) -> Result<Vec<String>> {
+        Ok(self.state()?.live.keys().cloned().collect())
+    }
+
+    pub fn is_empty(&self) -> Result<bool> {
+        Ok(self.state()?.live.is_empty())
+    }
+
+    pub(crate) fn woken(&self) -> &Notify {
+        &self.wake
+    }
+}
+
+/// 8 hex digits from the kernel's CSPRNG.
+fn random_id() -> Result<String> {
+    let mut bytes = [0u8; manifest::ID_LEN / 2];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .context("cannot read /dev/urandom")?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests;

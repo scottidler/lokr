@@ -537,6 +537,7 @@ dependencies = [
  "clap",
  "eyre",
  "glob",
+ "humantime",
  "log",
  "lokr-core",
  "lokr-daemon",
@@ -571,12 +572,15 @@ name = "lokr-daemon"
 version = "0.1.0"
 dependencies = [
  "eyre",
+ "humantime",
  "log",
  "lokr-core",
  "lokr-ipc",
  "nix",
  "region",
  "secrecy",
+ "serde",
+ "serde_json",
  "sevenz-rust2",
  "tempfile",
  "thiserror",

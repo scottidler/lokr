@@ -91,9 +91,17 @@ fn main() -> Result<()> {
             let mut passwords = password_source(cli.password_stdin)?;
             cmd_add(&mut transport, passwords.as_mut(), archive, paths)
         }
-        Command::Checkout { .. } | Command::Checkin { .. } | Command::Merge { .. } => {
-            bail!("not implemented: lokr {}", cli.command.name())
+        Command::Checkout { archive, duration } => {
+            let mut transport = transport()?;
+            let mut passwords = password_source(cli.password_stdin)?;
+            cmd_checkout(&mut transport, passwords.as_mut(), archive, duration.as_deref())
         }
+        Command::Checkin { id } => {
+            let mut transport = transport()?;
+            let mut passwords = password_source(cli.password_stdin)?;
+            cmd_checkin(&mut transport, passwords.as_mut(), id)
+        }
+        Command::Merge { .. } => bail!("not implemented: lokr {}", cli.command.name()),
     }
 }
 
@@ -165,6 +173,55 @@ fn cmd_add(
             bail!("{} sources archived but not deleted:\n{}", kept.len(), lines.join("\n"))
         }
         other => bail!("unexpected response to add: {other:?}"),
+    }
+}
+
+/// Printed by every `lokr checkout`: until a checkin or expiry writes them back, edits exist only
+/// on tmpfs.
+fn durability_line(id: &str) -> String {
+    format!(
+        "edits are saved only by `lokr checkin {id}` or at expiry; until then they live on tmpfs and are lost on reboot, crash or power loss"
+    )
+}
+
+/// stdout is the checkout dir alone, so `cd "$(lokr checkout x.7z)"` works; the id, the expiry
+/// and the durability boundary go to stderr.
+fn cmd_checkout(
+    transport: &mut dyn Transport,
+    passwords: &mut dyn PasswordSource,
+    archive: &Path,
+    duration: Option<&str>,
+) -> Result<()> {
+    let archive = std::path::absolute(archive).with_context(|| format!("cannot resolve {}", archive.display()))?;
+    let request = Request::Checkout {
+        archive: utf8(&archive)?,
+        duration: duration.map(str::to_string),
+    };
+    match client::request_with_password(transport, passwords, &request)? {
+        OpResult::CheckedOut { id, dir, expires_at } => {
+            println!("{dir}");
+            eprintln!("checkout {id} of {} expires {expires_at}", archive.display());
+            eprintln!("{}", durability_line(&id));
+            Ok(())
+        }
+        other => bail!("unexpected response to checkout: {other:?}"),
+    }
+}
+
+fn cmd_checkin(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource, id: &str) -> Result<()> {
+    let request = Request::Checkin { id: id.to_string() };
+    match client::request_with_password(transport, passwords, &request)? {
+        OpResult::CheckedIn { id, written, saved_as } => {
+            println!("checked in {id}: {written} files written back");
+            for kept in saved_as {
+                println!(
+                    "  {} changed in the archive since checkout; your version is saved as {}",
+                    kept.name, kept.saved_as
+                );
+            }
+            Ok(())
+        }
+        other => bail!("unexpected response to checkin: {other:?}"),
     }
 }
 
