@@ -276,6 +276,13 @@ tasks:
       echo "mutants: cargo-mutants exit code $rc written to $(pwd)/rc"
       exit "$rc"
 
+  # Interop with the system 7z (7-Zip 26.00): the #[ignore]d tests (NOT part of ci)
+  interop:
+    help: "Check lokr archives against the system 7z: 7z t, 7zAES:19, no names without a password (NOT part of ci)"
+    bash: |
+      7z i | head -n 3
+      cargo test -p lokr-core --test interop -- --ignored --test-threads=1
+
   # Full CI pipeline
   ci:
     help: "Full CI pipeline (lint + bloat + check + test)"

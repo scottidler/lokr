@@ -1,0 +1,119 @@
+//! Typed engine errors. Callers match on variants (a wrong password, a refused archive, a write
+//! that was not published); nothing parses a message.
+
+use std::io;
+use std::path::PathBuf;
+
+use thiserror::Error;
+
+use super::inventory::InventoryMismatch;
+use crate::entry::EntryNameError;
+
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("an archive password must not be empty")]
+    EmptyPassword,
+
+    #[error("wrong password for {archive}")]
+    WrongPassword { archive: PathBuf },
+
+    #[error("{archive} needs a password")]
+    PasswordRequired { archive: PathBuf },
+
+    #[error("{archive} cannot be read as a 7z archive: {source}")]
+    Unreadable {
+        archive: PathBuf,
+        #[source]
+        source: sevenz_rust2::Error,
+    },
+
+    #[error("{archive} is refused by the archive policy: {violation}")]
+    Policy {
+        archive: PathBuf,
+        violation: PolicyViolation,
+    },
+
+    #[error("invalid write to {archive}: {problem}")]
+    InvalidSpec { archive: PathBuf, problem: SpecProblem },
+
+    #[error(transparent)]
+    EntryName(#[from] EntryNameError),
+
+    #[error("{context} {path}: {source}")]
+    Io {
+        context: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("encoding {archive} failed: {source}")]
+    Encode {
+        archive: PathBuf,
+        #[source]
+        source: sevenz_rust2::Error,
+    },
+
+    #[error("inventory check of {archive} failed: {mismatch}")]
+    Inventory {
+        archive: PathBuf,
+        mismatch: InventoryMismatch,
+    },
+
+    /// The write failed before the rename: the original archive is untouched and the temp file
+    /// is removed.
+    #[error("archive {archive} not published: {cause}")]
+    NotPublished {
+        archive: PathBuf,
+        #[source]
+        cause: Box<EngineError>,
+    },
+}
+
+impl EngineError {
+    pub(crate) fn io(context: &'static str, path: impl Into<PathBuf>, source: io::Error) -> Self {
+        Self::Io {
+            context,
+            path: path.into(),
+            source,
+        }
+    }
+
+    /// Classify an error from reading an archive: a wrong or missing password is its own
+    /// variant, never folded into "unreadable".
+    pub(crate) fn from_read(archive: impl Into<PathBuf>, source: sevenz_rust2::Error) -> Self {
+        let archive = archive.into();
+        match source {
+            sevenz_rust2::Error::MaybeBadPassword(_) => Self::WrongPassword { archive },
+            sevenz_rust2::Error::PasswordRequired => Self::PasswordRequired { archive },
+            source => Self::Unreadable { archive, source },
+        }
+    }
+}
+
+/// Why the archive policy refuses an archive. Raw copy keeps a block's original coders, so a
+/// plaintext or weak block would survive under a new, encrypted header.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PolicyViolation {
+    #[error("its header is not encrypted")]
+    HeaderNotEncrypted,
+    #[error("block {block} is not AES-encrypted")]
+    BlockNotEncrypted { block: usize },
+    #[error("block {block} uses a weak key derivation (num_cycles_power {num_cycles_power}, need >= {minimum})")]
+    WeakKdf {
+        block: usize,
+        num_cycles_power: u8,
+        minimum: u8,
+    },
+}
+
+/// A write that is rejected before any byte is written.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SpecProblem {
+    #[error("entry {0:?} is listed twice")]
+    DuplicateName(String),
+    #[error("entry {0:?} already exists and is not being replaced")]
+    NameExists(String),
+    #[error("entry {0:?} is to be removed but is not in the archive")]
+    RemoveMissing(String),
+}

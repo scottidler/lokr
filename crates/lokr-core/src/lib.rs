@@ -3,7 +3,13 @@
 
 #![deny(clippy::unwrap_used)]
 
+pub mod collision;
 pub mod config;
+pub mod digest;
+pub mod engine;
+pub mod entry;
+pub mod identity;
 pub mod logging;
+pub mod names;
 
 pub use config::Config;

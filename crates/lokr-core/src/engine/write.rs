@@ -1,0 +1,486 @@
+//! The atomic write: temp file -> write -> fsync -> inventory gate -> rename -> fsync dir.
+//!
+//! Existing blocks are copied raw (their compressed, encrypted bytes are not decoded), except a
+//! block holding an entry being removed or replaced: that block is decoded and its surviving
+//! entries are re-encoded. Survivors and added files with data become one new solid block.
+//! Empty files and directories belong to no block and are pushed on their own.
+//!
+//! A failure before the rename leaves the original untouched, removes the temp file, and returns
+//! [`EngineError::NotPublished`]. A failure after the rename (the directory fsync) returns
+//! [`Publish::PublishedUncertain`]: callers keep every source.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Cursor, Read};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use sevenz_rust2::{ArchiveEntry, ArchiveWriter, SourceReader};
+
+use super::crypto::{ArchiveKey, WriteCrypto};
+use super::error::{EngineError, SpecProblem};
+use super::hooks::WriteHooks;
+use super::inventory::{self, ExpectedContent, ExpectedEntry, ExpectedInventory, InventoryMismatch};
+use super::lock::with_archive_lock;
+use super::source::{self, BlockDecodes, EntryKind, OpenArchive};
+use crate::digest::{DigestSlot, HashingReader, Sha256Digest};
+use crate::entry::validate_entry_name;
+use crate::identity::archive_identity;
+use crate::names;
+
+/// Mode of a newly created archive. A rewrite keeps the original's mode.
+const NEW_ARCHIVE_MODE: u32 = 0o600;
+
+/// Where an added file's bytes come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntrySource {
+    /// A file on disk, streamed and hashed while it feeds the encoder.
+    Path(PathBuf),
+    /// Bytes already in memory.
+    Bytes(Vec<u8>),
+}
+
+/// An entry to add.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewEntry {
+    File { name: String, source: EntrySource },
+    Dir { name: String },
+}
+
+impl NewEntry {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::File { name, .. } | Self::Dir { name } => name,
+        }
+    }
+}
+
+/// One write: entries to remove from the archive, then entries to add. Replacing an entry is
+/// removing and adding the same name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WriteSpec {
+    pub remove: BTreeSet<String>,
+    pub add: Vec<NewEntry>,
+}
+
+/// Whether the rename's durability is confirmed.
+#[derive(Debug)]
+pub enum Publish {
+    Published,
+    /// The archive was renamed into place, but the directory fsync failed: callers keep every
+    /// source and report `archive written, durability not confirmed`.
+    PublishedUncertain {
+        error: io::Error,
+    },
+}
+
+impl Publish {
+    pub fn is_published(&self) -> bool {
+        matches!(self, Self::Published)
+    }
+}
+
+#[derive(Debug)]
+pub struct WriteReport {
+    pub publish: Publish,
+    /// Each added entry's SHA-256 as archived (taken while it fed the encoder, and matched by
+    /// the inventory gate); `None` for a directory.
+    pub written: BTreeMap<String, Option<Sha256Digest>>,
+    /// Existing blocks decoded to re-encode survivors of a remove or replace.
+    pub source_blocks_decoded: usize,
+    /// Existing blocks copied without a decode.
+    pub raw_copied_blocks: usize,
+    /// Blocks of the new archive decoded by the inventory gate.
+    pub verify_blocks_decoded: usize,
+}
+
+/// Apply `spec` to the archive at `archive` (created when missing) under the archive's lock.
+pub fn write(
+    archive: &Path,
+    key: &ArchiveKey,
+    spec: WriteSpec,
+    hooks: &WriteHooks,
+) -> Result<WriteReport, EngineError> {
+    let archive = archive_identity(archive).map_err(|e| EngineError::io("cannot resolve archive", archive, e))?;
+    with_archive_lock(&archive, || {
+        let existing = open_existing(&archive, key)?;
+        write_locked(&archive, key, existing, spec, hooks)
+    })
+}
+
+/// The accepted archive at `archive`, or `None` when it does not exist yet.
+pub(crate) fn open_existing(archive: &Path, key: &ArchiveKey) -> Result<Option<OpenArchive>, EngineError> {
+    match fs::symlink_metadata(archive) {
+        Ok(_) => source::open_accepted(archive, key).map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(EngineError::io("cannot stat archive", archive, e)),
+    }
+}
+
+/// The write itself; the caller holds the archive lock and has opened `existing` under it.
+pub(crate) fn write_locked(
+    archive: &Path,
+    key: &ArchiveKey,
+    mut existing: Option<OpenArchive>,
+    spec: WriteSpec,
+    hooks: &WriteHooks,
+) -> Result<WriteReport, EngineError> {
+    log::debug!(
+        "write: {} remove={} add={} existing={}",
+        archive.display(),
+        spec.remove.len(),
+        spec.add.len(),
+        existing.is_some()
+    );
+    validate_spec(archive, existing.as_ref(), &spec)?;
+    let temp = names::temp_path(archive);
+    let not_published = |cause: EngineError| EngineError::NotPublished {
+        archive: archive.to_path_buf(),
+        cause: Box::new(cause),
+    };
+
+    let built = build_verified(archive, &temp, key, existing.as_mut(), spec, hooks);
+    let built = match built {
+        Ok(built) => built,
+        Err(cause) => {
+            discard_temp(&temp);
+            return Err(not_published(cause));
+        }
+    };
+    if let Err(e) = WriteHooks::run(&hooks.before_rename, &temp) {
+        discard_temp(&temp);
+        return Err(not_published(EngineError::io(
+            "before-rename hook failed for",
+            &temp,
+            e,
+        )));
+    }
+    if let Err(e) = fs::rename(&temp, archive) {
+        discard_temp(&temp);
+        return Err(not_published(EngineError::io(
+            "cannot rename temp archive onto",
+            archive,
+            e,
+        )));
+    }
+
+    let publish = match WriteHooks::run(&hooks.after_rename, archive).and_then(|()| sync_parent_dir(archive)) {
+        Ok(()) => Publish::Published,
+        Err(error) => {
+            log::error!(
+                "write: {} renamed, durability not confirmed: {error}",
+                archive.display()
+            );
+            Publish::PublishedUncertain { error }
+        }
+    };
+    log::debug!("write: {} done, {:?}", archive.display(), publish);
+    Ok(WriteReport { publish, ..built })
+}
+
+fn validate_spec(archive: &Path, existing: Option<&OpenArchive>, spec: &WriteSpec) -> Result<(), EngineError> {
+    let problem = |problem: SpecProblem| EngineError::InvalidSpec {
+        archive: archive.to_path_buf(),
+        problem,
+    };
+    let present: BTreeSet<String> = existing
+        .map(|open| open.entries().into_iter().map(|entry| entry.name).collect())
+        .unwrap_or_default();
+    if let Some(missing) = spec.remove.iter().find(|name| !present.contains(*name)) {
+        return Err(problem(SpecProblem::RemoveMissing(missing.clone())));
+    }
+    let mut adding = BTreeSet::new();
+    for entry in &spec.add {
+        let name = entry.name();
+        validate_entry_name(name)?;
+        if !adding.insert(name) {
+            return Err(problem(SpecProblem::DuplicateName(name.to_string())));
+        }
+        if present.contains(name) && !spec.remove.contains(name) {
+            return Err(problem(SpecProblem::NameExists(name.to_string())));
+        }
+    }
+    Ok(())
+}
+
+/// An entry headed for the new solid block.
+struct Pending {
+    entry: ArchiveEntry,
+    reader: Box<dyn Read>,
+}
+
+/// Write the temp archive, fsync it, and run the inventory gate on it.
+///
+/// The expected set is built from the source header and the spec, not from what is pushed, so an
+/// entry the push steps drop is caught by the gate as missing.
+fn build_verified(
+    archive: &Path,
+    temp: &Path,
+    key: &ArchiveKey,
+    mut existing: Option<&mut OpenArchive>,
+    spec: WriteSpec,
+    hooks: &WriteHooks,
+) -> Result<WriteReport, EngineError> {
+    let encode = |source: sevenz_rust2::Error| EngineError::Encode {
+        archive: archive.to_path_buf(),
+        source,
+    };
+    let mismatch = |mismatch| EngineError::Inventory {
+        archive: temp.to_path_buf(),
+        mismatch,
+    };
+    let expect = |expected: &mut ExpectedInventory, name: &str, kind, size, content| {
+        expected
+            .insert(name, ExpectedEntry { kind, size, content })
+            .map_err(mismatch)
+    };
+    let mode = match existing {
+        Some(_) => {
+            fs::metadata(archive)
+                .map_err(|e| EngineError::io("cannot stat archive", archive, e))?
+                .permissions()
+                .mode()
+                & 0o7777
+        }
+        None => NEW_ARCHIVE_MODE,
+    };
+    let file = create_temp(temp, mode)?;
+    let crypto = WriteCrypto::new(key);
+    let mut writer = ArchiveWriter::new(file).map_err(encode)?;
+    writer.set_content_methods(crypto.content_methods());
+
+    let mut expected = ExpectedInventory::default();
+    let mut source_decodes = BlockDecodes::default();
+    let mut pending: Vec<Pending> = Vec::new();
+    let mut no_data: Vec<ArchiveEntry> = Vec::new();
+    let mut written = BTreeMap::new();
+
+    if let Some(open) = existing.as_deref_mut() {
+        let (source_archive, source_file, password) = open.parts_mut();
+        let inventory = source::header_inventory(source_archive);
+        let decoded_blocks: BTreeSet<usize> = inventory
+            .iter()
+            .filter(|entry| spec.remove.contains(&entry.name))
+            .filter_map(|entry| entry.block)
+            .collect();
+        let mut raw_block_of = BTreeMap::new();
+        for block in (0..source_archive.blocks.len()).filter(|b| !decoded_blocks.contains(b)) {
+            raw_block_of.insert(block, expected.push_raw_block(block));
+        }
+        for entry in inventory.iter().filter(|entry| !spec.remove.contains(&entry.name)) {
+            match entry.block {
+                Some(block) => {
+                    if let Some(new_block) = raw_block_of.get(&block) {
+                        let crc32 = entry
+                            .crc32
+                            .ok_or_else(|| mismatch(InventoryMismatch::MissingCrc32(entry.name.clone())))?;
+                        let content = ExpectedContent::Raw {
+                            crc32,
+                            block: *new_block,
+                        };
+                        expect(&mut expected, &entry.name, EntryKind::File, entry.size, content)?;
+                    }
+                }
+                None => expect(&mut expected, &entry.name, entry.kind, 0, ExpectedContent::NoData)?,
+            }
+        }
+
+        let mut survivors: BTreeMap<String, (ArchiveEntry, Vec<u8>)> = BTreeMap::new();
+        for block in 0..source_archive.blocks.len() {
+            if !decoded_blocks.contains(&block) {
+                writer
+                    .push_raw_block(source_archive, block, source_file, |entry| hooks.raw_name(entry.name()))
+                    .map_err(encode)?;
+                continue;
+            }
+            source_decodes.decode(
+                archive,
+                source_archive,
+                source_file,
+                password,
+                block,
+                |entry, reader| {
+                    if !spec.remove.contains(entry.name()) {
+                        let mut bytes = Vec::with_capacity(entry.size() as usize);
+                        reader.read_to_end(&mut bytes)?;
+                        survivors.insert(entry.name().to_string(), (entry.clone(), bytes));
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        // Survivors are expected by the source header, and must have come out of their decode.
+        for entry in &inventory {
+            let in_decoded_block = entry.block.is_some_and(|block| decoded_blocks.contains(&block));
+            if !in_decoded_block || spec.remove.contains(&entry.name) {
+                continue;
+            }
+            let (archive_entry, bytes) = survivors
+                .remove(&entry.name)
+                .ok_or_else(|| mismatch(InventoryMismatch::NotDecoded(entry.name.clone())))?;
+            let content = ExpectedContent::Encoded(Sha256Digest::of(&bytes));
+            expect(&mut expected, &entry.name, EntryKind::File, bytes.len() as u64, content)?;
+            pending.push(Pending {
+                entry: archive_entry,
+                reader: Box::new(Cursor::new(bytes)),
+            });
+        }
+        for entry in &source_archive.files {
+            if !entry.has_stream() && !spec.remove.contains(entry.name()) {
+                no_data.push(entry.clone());
+            }
+        }
+    }
+    log::debug!(
+        "write: {} raw-copied blocks, {} source blocks decoded",
+        expected.raw_block_count(),
+        source_decodes.count()
+    );
+
+    // Added files are hashed while they feed the encoder; the slot stays empty for one that was
+    // never fed, which fails the write.
+    let mut added_slots: Vec<(String, DigestSlot)> = Vec::new();
+    for new in spec.add {
+        match new {
+            NewEntry::Dir { name } => {
+                expect(&mut expected, &name, EntryKind::Dir, 0, ExpectedContent::NoData)?;
+                written.insert(name.clone(), None);
+                no_data.push(ArchiveEntry::new_directory(&name));
+            }
+            NewEntry::File { name, source } => match open_source(&name, source)? {
+                Opened::Empty(entry) => {
+                    expect(&mut expected, &name, EntryKind::EmptyFile, 0, ExpectedContent::NoData)?;
+                    written.insert(name, Some(Sha256Digest::empty()));
+                    no_data.push(entry);
+                }
+                Opened::Data(entry, reader) => {
+                    let (hashing, slot) = HashingReader::new(reader);
+                    added_slots.push((name, slot));
+                    pending.push(Pending {
+                        entry,
+                        reader: Box::new(hashing),
+                    });
+                }
+            },
+        }
+    }
+
+    if !pending.is_empty() {
+        writer.set_content_methods(crypto.content_methods());
+        let (entries, readers): (Vec<_>, Vec<_>) = pending
+            .into_iter()
+            .map(|Pending { entry, reader }| (entry, SourceReader::new(reader)))
+            .unzip();
+        writer.push_archive_entries(entries, readers).map_err(encode)?;
+        expected.set_new_block();
+    }
+    for (name, slot) in added_slots {
+        let hashed = slot
+            .get()
+            .ok_or_else(|| mismatch(InventoryMismatch::NotEncoded(name.clone())))?;
+        let content = ExpectedContent::Encoded(hashed.sha256);
+        expect(&mut expected, &name, EntryKind::File, hashed.size, content)?;
+        written.insert(name, Some(hashed.sha256));
+    }
+
+    for entry in no_data {
+        writer.push_archive_entry::<&[u8]>(entry, None).map_err(encode)?;
+    }
+
+    // A fresh IV for the header, which is encrypted because the content methods hold AES.
+    writer.set_content_methods(crypto.content_methods());
+    let file = writer
+        .finish()
+        .map_err(|e| EngineError::io("cannot finish temp archive", temp, e))?;
+    file.sync_all()
+        .map_err(|e| EngineError::io("cannot fsync temp archive", temp, e))?;
+    drop(file);
+
+    WriteHooks::run(&hooks.after_temp_written, temp)
+        .map_err(|e| EngineError::io("after-write hook failed for", temp, e))?;
+    let verify_blocks_decoded = inventory::verify(temp, key, &expected, existing)?;
+
+    Ok(WriteReport {
+        publish: Publish::Published,
+        written,
+        source_blocks_decoded: source_decodes.count(),
+        raw_copied_blocks: expected.raw_block_count(),
+        verify_blocks_decoded,
+    })
+}
+
+enum Opened {
+    Empty(ArchiveEntry),
+    Data(ArchiveEntry, Box<dyn Read>),
+}
+
+/// Open an added file's source. Emptiness is decided by reading, not by a stat that could race:
+/// a source that yields no bytes is an empty-file entry with no stream.
+fn open_source(name: &str, source: EntrySource) -> Result<Opened, EngineError> {
+    match source {
+        EntrySource::Bytes(bytes) => {
+            if bytes.is_empty() {
+                return Ok(Opened::Empty(empty_file_entry(ArchiveEntry::new_file(name))));
+            }
+            Ok(Opened::Data(ArchiveEntry::new_file(name), Box::new(Cursor::new(bytes))))
+        }
+        EntrySource::Path(path) => {
+            let mut file = File::open(&path).map_err(|e| EngineError::io("cannot open source", &path, e))?;
+            let mut prefix = vec![0u8; 64 * 1024];
+            let n = loop {
+                match file.read(&mut prefix) {
+                    Ok(n) => break n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(EngineError::io("cannot read source", &path, e)),
+                }
+            };
+            prefix.truncate(n);
+            let mut entry = ArchiveEntry::from_path(&path, name.to_string());
+            entry.is_directory = false;
+            if n == 0 {
+                return Ok(Opened::Empty(empty_file_entry(entry)));
+            }
+            entry.has_stream = true;
+            Ok(Opened::Data(entry, Box::new(Cursor::new(prefix).chain(file))))
+        }
+    }
+}
+
+fn empty_file_entry(mut entry: ArchiveEntry) -> ArchiveEntry {
+    entry.has_stream = false;
+    entry.is_directory = false;
+    entry
+}
+
+/// Create the temp archive exclusively. A leftover temp of this pid is stale (the caller holds the
+/// archive lock), so it is removed first.
+fn create_temp(temp: &Path, mode: u32) -> Result<File, EngineError> {
+    match fs::remove_file(temp) {
+        Ok(()) => log::warn!("write: removed stale temp archive {}", temp.display()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(EngineError::io("cannot remove stale temp archive", temp, e)),
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(temp)
+        .map_err(|e| EngineError::io("cannot create temp archive", temp, e))?;
+    file.set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(|e| EngineError::io("cannot set mode of temp archive", temp, e))?;
+    Ok(file)
+}
+
+fn discard_temp(temp: &Path) {
+    match fs::remove_file(temp) {
+        Ok(()) => log::debug!("write: removed temp archive {}", temp.display()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => log::warn!("write: cannot remove temp archive {}: {e}", temp.display()),
+    }
+}
+
+fn sync_parent_dir(archive: &Path) -> io::Result<()> {
+    let parent = archive.parent().unwrap_or(Path::new("/"));
+    File::open(parent)?.sync_all()
+}
