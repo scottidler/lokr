@@ -131,4 +131,8 @@ pub enum SpecProblem {
     RemoveMissing(String),
     #[error("directory entry {0:?} would land on a file of the same name")]
     DirOverFile(String),
+    /// The resulting tree would hold a file `file` and an entry `entry` under it: no checkout
+    /// can create both, so the archive could never be extracted again.
+    #[error("entry {entry:?} needs {file:?} to be a directory, but the archive would hold {file:?} as a file")]
+    FileIsParent { file: String, entry: String },
 }

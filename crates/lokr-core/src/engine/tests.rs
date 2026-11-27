@@ -505,6 +505,68 @@ fn write_rejects_bad_specs_before_writing() {
     assert_eq!(fs::read(&archive).unwrap(), original);
 }
 
+fn assert_file_is_parent(err: EngineError, want_file: &str, want_entry: &str) {
+    match err {
+        EngineError::InvalidSpec {
+            problem: SpecProblem::FileIsParent { file, entry },
+            ..
+        } => assert_eq!((file.as_str(), entry.as_str()), (want_file, want_entry)),
+        other => panic!("expected a file-is-parent refusal, got {other}"),
+    }
+}
+
+#[test]
+fn add_refuses_an_entry_under_an_archived_file() {
+    let fx = Fixture::new();
+    let archive = fx.archive();
+    add_ok(&archive, vec![fx.file("a", b"one")]);
+    let original = fs::read(&archive).unwrap();
+    let err = add(&archive, &key(), vec![bytes_entry("a/b", b"two")], &WriteHooks::none()).unwrap_err();
+    assert_file_is_parent(err, "a", "a/b");
+    assert_eq!(fs::read(&archive).unwrap(), original);
+    assert_eq!(contents(&archive), file_contents(&[("a", b"one")]));
+}
+
+#[test]
+fn add_refuses_a_file_over_an_archived_subtree() {
+    let fx = Fixture::new();
+    let archive = fx.archive();
+    add_ok(&archive, vec![bytes_entry("a/b/c", b"deep")]);
+    let original = fs::read(&archive).unwrap();
+    let err = add(&archive, &key(), vec![bytes_entry("a", b"flat")], &WriteHooks::none()).unwrap_err();
+    assert_file_is_parent(err, "a", "a/b/c");
+    assert_eq!(fs::read(&archive).unwrap(), original);
+}
+
+#[test]
+fn write_refuses_a_file_and_its_child_in_one_batch() {
+    let fx = Fixture::new();
+    let archive = fx.archive();
+    let spec = WriteSpec {
+        remove: BTreeSet::new(),
+        add: vec![bytes_entry("a", b"1"), bytes_entry("a/b", b"2")],
+    };
+    assert_file_is_parent(
+        write(&archive, &key(), spec, &WriteHooks::none()).unwrap_err(),
+        "a",
+        "a/b",
+    );
+    assert!(!archive.exists());
+}
+
+#[test]
+fn write_allows_replacing_a_file_by_a_subtree() {
+    let fx = Fixture::new();
+    let archive = fx.archive();
+    add_ok(&archive, vec![bytes_entry("a", b"one")]);
+    let spec = WriteSpec {
+        remove: ["a".to_string()].into(),
+        add: vec![bytes_entry("a/b", b"two")],
+    };
+    write(&archive, &key(), spec, &WriteHooks::none()).unwrap();
+    assert_eq!(contents(&archive), file_contents(&[("a/b", b"two")]));
+}
+
 #[test]
 fn hash_entries_decodes_only_needed_blocks() {
     let fx = Fixture::new();

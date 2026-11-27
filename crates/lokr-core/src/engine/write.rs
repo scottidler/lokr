@@ -246,6 +246,37 @@ fn validate_spec(archive: &Path, existing: Option<&OpenArchive>, spec: &WriteSpe
             return Err(problem(SpecProblem::NameExists(name.to_string())));
         }
     }
+    check_tree_extractable(existing, spec).map_err(problem)
+}
+
+/// Refuse a resulting tree where a file is the parent of another entry (file `a` beside `a/b`).
+/// The inventory gate proves bytes, not that the tree can be extracted, so this is checked on the
+/// whole tree every writer (add, checkout write-back, merge) would publish, implicit parents
+/// included.
+fn check_tree_extractable(existing: Option<&OpenArchive>, spec: &WriteSpec) -> Result<(), SpecProblem> {
+    let kept = existing
+        .map(|open| open.entries())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| !spec.remove.contains(&entry.name))
+        .map(|entry| (entry.name, entry.kind != EntryKind::Dir));
+    let added = spec
+        .add
+        .iter()
+        .map(|entry| (entry.name().to_string(), matches!(entry, NewEntry::File { .. })));
+    let tree: BTreeMap<String, bool> = kept.chain(added).collect();
+    for name in tree.keys() {
+        let mut parent = name.as_str();
+        while let Some((up, _)) = parent.rsplit_once('/') {
+            if tree.get(up) == Some(&true) {
+                return Err(SpecProblem::FileIsParent {
+                    file: up.to_string(),
+                    entry: name.clone(),
+                });
+            }
+            parent = up;
+        }
+    }
     Ok(())
 }
 

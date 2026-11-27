@@ -289,6 +289,36 @@ fn add_keeps_sources_when_publish_uncertain() {
     drop(daemon);
 }
 
+/// Audit round 3, probe P-A: archive the file `a`, then the file `a/b`. The second add would make
+/// an archive no checkout can extract (file `a` and file `a/b`); it is refused with its source kept,
+/// and the archive still checks out.
+#[test]
+fn add_refuses_an_entry_under_an_archived_file() {
+    let env = Env::new();
+    let work = env.work();
+    let daemon = env.start_daemon();
+
+    write(&work.join("a"), b"one\n");
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a"], &stdin());
+    assert!(out.status.success(), "first add: {}", text(&out.stderr));
+    assert!(!work.join("a").exists());
+
+    write(&work.join("a/b"), b"two\n");
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a/b"], &stdin());
+    assert_eq!(out.status.code(), Some(1), "stdout: {}", text(&out.stdout));
+    let err = text(&out.stderr);
+    assert!(err.contains(r#"entry "a/b" needs "a" to be a directory"#), "{err}");
+    assert_eq!(fs::read(work.join("a/b")).expect("source kept"), b"two\n");
+
+    let archive = work.join("box.7z");
+    assert_eq!(archived(&archive).keys().collect::<Vec<_>>(), ["a"]);
+    let out = env.lokr(&["--password-stdin", "checkout", "box.7z", "--for", "5m"], &stdin());
+    assert!(out.status.success(), "checkout: {}", text(&out.stderr));
+    let dir = PathBuf::from(text(&out.stdout).trim());
+    assert_eq!(fs::read(dir.join("a")).expect("checked-out a"), b"one\n");
+    drop(daemon);
+}
+
 #[test]
 fn add_same_content_twice_has_one_entry() {
     let env = Env::new();

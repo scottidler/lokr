@@ -480,6 +480,27 @@ fn src_dir_over_a_dst_file_is_an_error_before_writing() {
 }
 
 #[test]
+fn src_entry_under_a_dst_file_is_an_error_before_writing() {
+    let fx = Fixture::new();
+    fx.make(&fx.dst(), &dst_key(), vec![file("a", b"a file named a")]);
+    // SRC holds only `a/b`: no explicit `a` directory record, so `a` is an implicit parent.
+    fx.make(&fx.src(), &src_key(), vec![file("a/b", b"under a")]);
+    let before = fs::read(fx.dst()).unwrap();
+    let err = fx.merge().unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            EngineError::InvalidSpec {
+                problem: SpecProblem::FileIsParent { file, entry },
+                ..
+            } if file == "a" && entry == "a/b"
+        ),
+        "{err}"
+    );
+    assert_eq!(fs::read(fx.dst()).unwrap(), before);
+}
+
+#[test]
 fn src_entry_with_a_dotdot_name_is_refused_before_staging() {
     let fx = Fixture::new();
     fx.make(&fx.dst(), &dst_key(), vec![file("a.txt", b"alpha")]);
