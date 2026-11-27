@@ -1,0 +1,27 @@
+[package]
+name = "lokr"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "lokr"
+path = "src/bin/lokr.rs"
+
+[[bin]]
+name = "lokr-daemon"
+path = "src/bin/lokr-daemon.rs"
+
+[dependencies]
+lokr-core.workspace = true
+lokr-daemon.workspace = true
+lokr-ipc.workspace = true
+clap.workspace = true
+eyre.workspace = true
+log.workspace = true
+
+[build-dependencies]
+build-version.workspace = true

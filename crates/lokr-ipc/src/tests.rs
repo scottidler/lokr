@@ -1,0 +1,153 @@
+use super::*;
+
+fn roundtrip_request(request: Request) {
+    let line = encode_line(request.clone()).unwrap();
+    assert!(line.ends_with('\n'));
+    assert_eq!(line.matches('\n').count(), 1);
+    assert_eq!(decode_line::<Request>(&line).unwrap(), request);
+}
+
+fn roundtrip_response(response: Response) {
+    let line = encode_line(response.clone()).unwrap();
+    assert_eq!(decode_line::<Response>(&line).unwrap(), response);
+}
+
+#[test]
+fn every_request_round_trips() {
+    roundtrip_request(Request::Unlock {
+        archive: "/a.7z".into(),
+        password: "pw".into(),
+    });
+    roundtrip_request(Request::Add {
+        archive: "/a.7z".into(),
+        paths: vec!["/x".into(), "/y".into()],
+        cwd: "/".into(),
+    });
+    roundtrip_request(Request::Checkout {
+        archive: "/a.7z".into(),
+        duration: Some("1h".into()),
+    });
+    roundtrip_request(Request::Checkout {
+        archive: "/a.7z".into(),
+        duration: None,
+    });
+    roundtrip_request(Request::Checkin { id: "a1b2c3".into() });
+    roundtrip_request(Request::Merge {
+        src: "/s.7z".into(),
+        dst: "/d.7z".into(),
+    });
+    roundtrip_request(Request::Status);
+}
+
+#[test]
+fn every_response_round_trips() {
+    roundtrip_response(Response::Ok {
+        result: OpResult::Unlocked,
+    });
+    roundtrip_response(Response::Ok {
+        result: OpResult::Added {
+            added: 1,
+            replaced: 2,
+            unchanged: 3,
+        },
+    });
+    roundtrip_response(Response::Ok {
+        result: OpResult::CheckedOut {
+            id: "a1b2c3".into(),
+            dir: "/run/x".into(),
+            expires_at: "2026-11-27T18:00:00Z".into(),
+        },
+    });
+    roundtrip_response(Response::Ok {
+        result: OpResult::CheckedIn { id: "a1b2c3".into() },
+    });
+    roundtrip_response(Response::Ok {
+        result: OpResult::Merged {
+            added: 1,
+            renamed: 0,
+            deduped: 4,
+        },
+    });
+    roundtrip_response(Response::Ok {
+        result: OpResult::Status(StatusReport {
+            unlocked: vec!["/a.7z".into()],
+            checkouts: vec![CheckoutInfo {
+                id: "a1b2c3".into(),
+                archive: "/a.7z".into(),
+                expires_at: "2026-11-27T18:00:00Z".into(),
+                unsaved_edits: true,
+            }],
+            watchers: vec![WatcherInfo {
+                path: "/w".into(),
+                archive: "s.7z".into(),
+                active: false,
+            }],
+        }),
+    });
+    roundtrip_response(Response::NeedPassword {
+        archive: "/a.7z".into(),
+        create: true,
+    });
+    roundtrip_response(Response::Error { message: "nope".into() });
+}
+
+#[test]
+fn wire_shape_is_tagged_and_versioned() {
+    let line = encode_line(Request::Status).unwrap();
+    assert_eq!(line, "{\"version\":1,\"type\":\"status\"}\n");
+    let line = encode_line(Request::Checkin { id: "q".into() }).unwrap();
+    assert_eq!(line, "{\"version\":1,\"type\":\"checkin\",\"id\":\"q\"}\n");
+}
+
+#[test]
+fn version_mismatch_names_both_versions() {
+    let err = decode_line::<Request>("{\"version\":99,\"type\":\"status\"}").unwrap_err();
+    assert_eq!(err, WireError::VersionMismatch { ours: 1, theirs: 99 });
+    let text = err.to_string();
+    assert!(text.contains('1') && text.contains("99"), "{text}");
+}
+
+#[test]
+fn missing_version_is_malformed() {
+    assert!(matches!(
+        decode_line::<Request>("{\"type\":\"status\"}"),
+        Err(WireError::Malformed(_))
+    ));
+}
+
+#[test]
+fn unknown_type_and_garbage_are_malformed() {
+    assert!(matches!(
+        decode_line::<Request>("{\"version\":1,\"type\":\"explode\"}"),
+        Err(WireError::Malformed(_))
+    ));
+    assert!(matches!(
+        decode_line::<Request>("not json"),
+        Err(WireError::Malformed(_))
+    ));
+}
+
+#[test]
+fn oversized_line_is_refused() {
+    let line = "x".repeat(MAX_LINE_BYTES + 1);
+    assert_eq!(
+        decode_line::<Request>(&line).unwrap_err(),
+        WireError::TooLong {
+            len: MAX_LINE_BYTES + 1
+        }
+    );
+}
+
+#[test]
+fn unlock_debug_is_redacted() {
+    let request = Request::Unlock {
+        archive: "/a.7z".into(),
+        password: "hunter2-secret".into(),
+    };
+    let shown = format!("{request:?}");
+    assert!(!shown.contains("hunter2-secret"), "{shown}");
+    assert!(shown.contains("password: <redacted>"), "{shown}");
+    assert!(shown.contains("/a.7z"));
+    let pretty = format!("{request:#?}");
+    assert!(!pretty.contains("hunter2-secret"), "{pretty}");
+}

@@ -1,0 +1,18 @@
+[package]
+name = "lokr-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "lokr archive engine and shared config; no sockets, no prompts"
+
+[dependencies]
+dirs.workspace = true
+env_logger.workspace = true
+eyre.workspace = true
+humantime.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

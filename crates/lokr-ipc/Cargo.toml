@@ -1,0 +1,10 @@
+[package]
+name = "lokr-ipc"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "lokr wire types: Request, Response, PROTOCOL_VERSION, MAX_LINE_BYTES"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

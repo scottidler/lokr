@@ -1,0 +1,17 @@
+# lokr.example.yml - annotated sample for ~/.config/lokr/lokr.yml
+# YAML keys use kebab-case. Unknown keys and malformed YAML are errors, never defaults.
+
+checkout:
+  # How long a checkout lives before the daemon deletes the plaintext.
+  # humantime syntax (30m, 1h, 2h 30m); `lokr checkout --for` overrides it.
+  default-duration: 1h
+
+# One watcher per entry. The daemon archives matching files found in `path`.
+watch:
+  - path: ~/Downloads/statements
+    # globset patterns, matched against the file name
+    patterns: ["*.pdf"]
+    # created in `path`
+    archive: statements.7z
+    # quiet period before a batch is archived
+    debounce: 5s

@@ -1,0 +1,12 @@
+[package]
+name = "lokr-daemon"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "lokr daemon library: socket server, key custody, checkouts, watchers"
+
+[dependencies]
+lokr-core.workspace = true
+lokr-ipc.workspace = true
+eyre.workspace = true
+log.workspace = true
