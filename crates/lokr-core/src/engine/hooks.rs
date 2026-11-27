@@ -19,6 +19,9 @@ pub struct WriteHooks {
     /// Runs on the published archive after the rename, before the directory fsync. An error is a
     /// failure after the rename: `PublishedUncertain`.
     pub after_rename: Option<PathHook>,
+    /// Runs on the archive before the fsync of a write that found nothing to write (every input
+    /// already held). An error is a failed fsync: `PublishedUncertain`.
+    pub before_unchanged_sync: Option<PathHook>,
     /// Maps a raw-copied entry's name to the name written for it. The production mapping is the
     /// identity; a test swaps names to prove the gate checks name-to-content binding.
     pub raw_entry_name: Option<NameHook>,
@@ -50,6 +53,7 @@ impl fmt::Debug for WriteHooks {
             .field("after_temp_written", &self.after_temp_written.is_some())
             .field("before_rename", &self.before_rename.is_some())
             .field("after_rename", &self.after_rename.is_some())
+            .field("before_unchanged_sync", &self.before_unchanged_sync.is_some())
             .field("raw_entry_name", &self.raw_entry_name.is_some())
             .finish()
     }

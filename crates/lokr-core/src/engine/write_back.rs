@@ -17,7 +17,7 @@ use super::hooks::WriteHooks;
 use super::inventory::InventoryMismatch;
 use super::lock::with_archive_lock;
 use super::source::EntryKind;
-use super::write::{EntrySource, NewEntry, Publish, WriteSpec, open_existing, write_locked};
+use super::write::{EntrySource, NewEntry, Publish, WriteSpec, confirm_unchanged_durable, open_existing, write_locked};
 use crate::collision::{Placement, Slot, SuffixForm, conflict_name, place_keep_both};
 use crate::digest::Sha256Digest;
 use crate::entry::validate_entry_name;
@@ -61,7 +61,8 @@ pub struct WriteBackItem {
 pub struct WriteBackReport {
     /// One per input file, in input order.
     pub items: Vec<WriteBackItem>,
-    /// `None` when every file was already there and nothing was written.
+    /// `None` when every file was already there, nothing was written, and the archive and its
+    /// directory were fsynced. `PublishedUncertain` when that fsync failed: the checkout is kept.
     pub publish: Option<Publish>,
 }
 
@@ -171,7 +172,7 @@ fn write_back_locked(
         log::debug!("write_back: {} already holds every file", archive.display());
         return Ok(WriteBackReport {
             items: planned,
-            publish: None,
+            publish: confirm_unchanged_durable(archive, hooks),
         });
     }
     let report = write_locked(archive, key, existing, spec, hooks)?;
@@ -257,6 +258,32 @@ mod tests {
 
     fn sha(data: &[u8]) -> Sha256Digest {
         Sha256Digest::of(data)
+    }
+
+    /// Audit round 3 finding 2: a write-back that finds every file already there (a retry after
+    /// `PublishedUncertain`) fsyncs the archive before reporting success, and reports
+    /// `PublishedUncertain` when that fsync fails, so the checkout is kept.
+    #[test]
+    fn already_there_confirms_durability_before_success() {
+        let fx = Fixture::new(vec![bytes("a.txt", b"alpha")]);
+        let failing = WriteHooks {
+            before_unchanged_sync: Some(Box::new(|_: &Path| Err(std::io::Error::other("injected fsync")))),
+            ..WriteHooks::none()
+        };
+        let files = vec![fx.file("a.txt", b"alpha", None)];
+        let report = write_back(&fx.archive(), &key(), files.clone(), &failing).unwrap();
+        assert_eq!(
+            report.items[0].action,
+            WriteBackAction::AlreadyThere { name: "a.txt".into() }
+        );
+        assert!(
+            matches!(report.publish, Some(Publish::PublishedUncertain { .. })),
+            "{:?}",
+            report.publish
+        );
+
+        let report = write_back(&fx.archive(), &key(), files, &WriteHooks::none()).unwrap();
+        assert!(report.publish.is_none(), "{:?}", report.publish);
     }
 
     #[test]

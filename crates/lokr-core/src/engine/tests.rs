@@ -393,6 +393,44 @@ fn dir_fsync_failure_is_published_uncertain() {
     assert_eq!(contents(&archive), file_contents(&[("a.txt", b"alpha")]));
 }
 
+/// Audit round 3 finding 2: the identical retry after a `PublishedUncertain` add finds every item
+/// unchanged and writes nothing. It must still fsync the archive and its directory before it
+/// reports success, and report `PublishedUncertain` when that fsync fails.
+#[test]
+fn unchanged_retry_after_uncertain_publish_confirms_durability() {
+    let fx = Fixture::new();
+    let archive = fx.archive();
+    let failing_fsync = || -> PathHook { Box::new(|_: &Path| Err(std::io::Error::other("injected fsync"))) };
+    let first = WriteHooks {
+        after_rename: Some(failing_fsync()),
+        ..WriteHooks::none()
+    };
+    let report = add(&archive, &key(), vec![bytes_entry("a.txt", b"alpha")], &first).unwrap();
+    assert!(matches!(report.publish, Some(Publish::PublishedUncertain { .. })));
+
+    let retry = WriteHooks {
+        before_unchanged_sync: Some(failing_fsync()),
+        ..WriteHooks::none()
+    };
+    let report = add(&archive, &key(), vec![bytes_entry("a.txt", b"alpha")], &retry).unwrap();
+    assert_eq!(report.items[0].action, AddAction::Unchanged);
+    assert!(
+        matches!(report.publish, Some(Publish::PublishedUncertain { .. })),
+        "{:?}",
+        report.publish
+    );
+
+    let report = add(
+        &archive,
+        &key(),
+        vec![bytes_entry("a.txt", b"alpha")],
+        &WriteHooks::none(),
+    )
+    .unwrap();
+    assert_eq!(report.items[0].action, AddAction::Unchanged);
+    assert!(report.publish.is_none(), "{:?}", report.publish);
+}
+
 #[test]
 fn new_archive_is_accepted_and_private() {
     let fx = Fixture::new();

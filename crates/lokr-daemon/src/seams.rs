@@ -153,8 +153,8 @@ pub fn checkout_seams_from_env() -> CheckoutSeams {
 #[cfg(feature = "test-seams")]
 impl AddSeams {
     /// Run the script named by `LOKR_TEST_SEAM_HOOK` as `<script> <point> <path>...` at
-    /// `before-rename`, `after-rename`, `before-stage` and `after-stage`. A non-zero exit is the
-    /// hook's error.
+    /// `before-rename`, `after-rename`, `unchanged-sync`, `before-stage` and `after-stage`. A
+    /// non-zero exit is the hook's error.
     pub fn from_env() -> Self {
         let Some(script) = std::env::var_os(SEAM_HOOK_ENV) else {
             return Self::none();
@@ -171,9 +171,10 @@ impl AddSeams {
                 }
             }
         };
-        let (before_rename, after_rename, before_stage, after_stage) = (
+        let (before_rename, after_rename, unchanged_sync, before_stage, after_stage) = (
             run("before-rename"),
             run("after-rename"),
+            run("unchanged-sync"),
             run("before-stage"),
             run("after-stage"),
         );
@@ -181,6 +182,7 @@ impl AddSeams {
             engine: WriteHooks {
                 before_rename: Some(Box::new(move |temp| before_rename(&[temp]))),
                 after_rename: Some(Box::new(move |archive| after_rename(&[archive]))),
+                before_unchanged_sync: Some(Box::new(move |archive| unchanged_sync(&[archive]))),
                 ..WriteHooks::none()
             },
             before_stage: Some(Box::new(move |source| before_stage(&[source]))),

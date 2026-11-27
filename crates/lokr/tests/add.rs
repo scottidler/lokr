@@ -289,6 +289,53 @@ fn add_keeps_sources_when_publish_uncertain() {
     drop(daemon);
 }
 
+/// Audit round 3 finding 2: after a `PublishedUncertain` add, the identical retry finds every item
+/// unchanged and writes nothing. While the archive's fsync keeps failing, the retry keeps every
+/// source and exits 1; once the fsync succeeds, the retry deletes them.
+#[test]
+fn add_retry_after_uncertain_publish_deletes_only_after_fsync() {
+    let env = Env::new();
+    let work = env.work();
+    write(&work.join("docs/a.txt"), b"alpha");
+    write(&work.join("b.txt"), b"bravo");
+    let failing = env.root().join("fsync-fails");
+    write(&failing, b"");
+    let daemon = daemon_with_seam(
+        &env,
+        &format!(
+            r#"case "$1" in after-rename|unchanged-sync) if [ -e {} ]; then exit 1; fi ;; esac"#,
+            sh_quote(&failing)
+        ),
+    );
+    let args = ["--password-stdin", "add", "box.7z", "docs", "b.txt"];
+    let assert_kept = |out: &std::process::Output| {
+        assert_eq!(out.status.code(), Some(1), "stdout: {}", text(&out.stdout));
+        let err = text(&out.stderr);
+        assert!(err.contains("durability not confirmed"), "{err}");
+        assert!(err.contains("kept every source"), "{err}");
+        assert_eq!(fs::read(work.join("docs/a.txt")).expect("kept"), b"alpha");
+        assert_eq!(fs::read(work.join("b.txt")).expect("kept"), b"bravo");
+    };
+
+    assert_kept(&env.lokr(&args, &stdin()));
+    // The identical retry: nothing to write, and the fsync still fails.
+    assert_kept(&env.lokr(&args, &stdin()));
+
+    fs::remove_file(&failing).expect("clear the fsync failure");
+    let out = env.lokr(&args, &stdin());
+    assert!(out.status.success(), "retry: {}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).ends_with("added 0, replaced 0, unchanged 3\n"),
+        "{}",
+        text(&out.stdout)
+    );
+    assert!(!work.join("docs").exists());
+    assert!(!work.join("b.txt").exists());
+    assert!(holds(&work.join("box.7z"), "docs/a.txt", b"alpha"));
+    assert!(leftovers(&env.root()).is_empty());
+    drop(daemon);
+}
+
 /// Audit round 3, probe P-A: archive the file `a`, then the file `a/b`. The second add would make
 /// an archive no checkout can extract (file `a` and file `a/b`); it is refused with its source kept,
 /// and the archive still checks out.

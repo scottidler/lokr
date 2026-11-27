@@ -11,7 +11,7 @@ use super::error::{EngineError, SpecProblem};
 use super::hooks::WriteHooks;
 use super::lock::with_archive_lock;
 use super::source::EntryKind;
-use super::write::{EntrySource, NewEntry, Publish, WriteSpec, open_existing, write_locked};
+use super::write::{EntrySource, NewEntry, Publish, WriteSpec, confirm_unchanged_durable, open_existing, write_locked};
 use crate::digest::Sha256Digest;
 use crate::entry::validate_entry_name;
 use crate::identity::archive_identity;
@@ -39,7 +39,9 @@ pub struct AddedItem {
 pub struct AddReport {
     /// One per input, in input order.
     pub items: Vec<AddedItem>,
-    /// `None` when every input was unchanged and nothing was written.
+    /// `None` when every input was unchanged, nothing was written, and the archive and its
+    /// directory were fsynced. `PublishedUncertain` when that fsync failed: callers keep every
+    /// source, as for a write whose directory fsync failed.
     pub publish: Option<Publish>,
     /// Existing blocks decoded, to hash colliding names and to re-encode survivors of a replace.
     pub source_blocks_decoded: usize,
@@ -144,7 +146,7 @@ fn add_locked(
             log::debug!("add: {} unchanged, nothing to write", archive.display());
             return Ok(AddReport {
                 items: planned,
-                publish: None,
+                publish: confirm_unchanged_durable(&archive, hooks),
                 source_blocks_decoded: hash_decodes,
                 raw_copied_blocks: 0,
             });

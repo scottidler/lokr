@@ -596,3 +596,26 @@ fn sync_parent_dir(archive: &Path) -> io::Result<()> {
     let parent = archive.parent().unwrap_or(Path::new("/"));
     File::open(parent)?.sync_all()
 }
+
+/// The durability check of a write that found nothing to write (every input already held). An
+/// earlier write may have renamed this archive into place and then failed its directory fsync
+/// (`PublishedUncertain`); a caller that deletes sources on the strength of the archive needs the
+/// archive and its directory fsynced first. `None` when both fsyncs succeed; otherwise
+/// [`Publish::PublishedUncertain`], and callers keep every source.
+pub(crate) fn confirm_unchanged_durable(archive: &Path, hooks: &WriteHooks) -> Option<Publish> {
+    let synced = WriteHooks::run(&hooks.before_unchanged_sync, archive)
+        .and_then(|()| File::open(archive)?.sync_all())
+        .and_then(|()| sync_parent_dir(archive));
+    match synced {
+        Ok(()) => {
+            log::debug!("write: {} unchanged, archive and directory fsynced", archive.display());
+            None
+        }
+        Err(e) => {
+            log::error!("write: {} unchanged, durability not confirmed: {e}", archive.display());
+            Some(Publish::PublishedUncertain {
+                error: io::Error::new(e.kind(), format!("cannot fsync the unchanged archive: {e}")),
+            })
+        }
+    }
+}
