@@ -407,12 +407,13 @@ fn for_overrides_the_configured_default() {
     };
     let default = expires(&checkout(&env, &["box.7z"]));
     let short = expires(&checkout(&env, &["box.7z", "--for", "5m"]));
+    // The deadline is rounded up to whole seconds: never earlier than asked, at most 1s later.
     assert!(
-        default > Duration::from_secs(7100) && default <= Duration::from_secs(7200),
+        default > Duration::from_secs(7100) && default <= Duration::from_secs(7201),
         "{default:?}"
     );
     assert!(
-        short > Duration::from_secs(200) && short <= Duration::from_secs(300),
+        short > Duration::from_secs(200) && short <= Duration::from_secs(301),
         "{short:?}"
     );
 
