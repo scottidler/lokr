@@ -2,7 +2,8 @@
 //!
 //! Existing blocks are copied raw (their compressed, encrypted bytes are not decoded), except a
 //! block holding an entry being removed or replaced: that block is decoded and its surviving
-//! entries are re-encoded. Survivors and added files with data become one new solid block.
+//! entries are re-encoded; a block whose every entry is removed is dropped without a decode.
+//! Survivors and added files with data become one new solid block.
 //! Empty files and directories belong to no block and are pushed on their own.
 //!
 //! A failure before the rename leaves the original untouched, removes the temp file, and returns
@@ -22,7 +23,7 @@ use super::error::{EngineError, SpecProblem};
 use super::hooks::WriteHooks;
 use super::inventory::{self, ExpectedContent, ExpectedEntry, ExpectedInventory, InventoryMismatch};
 use super::lock::with_archive_lock;
-use super::source::{self, BlockDecodes, EntryKind, OpenArchive};
+use super::source::{self, BlockDecodes, EntryInfo, EntryKind, OpenArchive};
 use crate::digest::{DigestSlot, HashingReader, Sha256Digest};
 use crate::entry::validate_entry_name;
 use crate::identity::archive_identity;
@@ -136,6 +137,8 @@ pub struct WriteReport {
     pub source_blocks_decoded: usize,
     /// Existing blocks copied without a decode.
     pub raw_copied_blocks: usize,
+    /// Existing blocks whose every entry was removed: neither decoded nor copied.
+    pub dropped_blocks: usize,
     /// Blocks of the new archive decoded by the inventory gate.
     pub verify_blocks_decoded: usize,
 }
@@ -331,17 +334,16 @@ fn build_verified(
     let mut pending: Vec<Pending> = Vec::new();
     let mut no_data: Vec<ArchiveEntry> = Vec::new();
     let mut written = BTreeMap::new();
+    let mut dropped_blocks = 0;
 
     if let Some(open) = existing.as_deref_mut() {
         let (source_archive, source_file, password) = open.parts_mut();
         let inventory = source::header_inventory(source_archive);
-        let decoded_blocks: BTreeSet<usize> = inventory
-            .iter()
-            .filter(|entry| spec.remove.contains(&entry.name))
-            .filter_map(|entry| entry.block)
-            .collect();
+        let plan = BlockPlan::of(&inventory, &spec.remove);
+        dropped_blocks = plan.dropped.len();
+        let decoded_blocks = plan.decoded;
         let mut raw_block_of = BTreeMap::new();
-        for block in (0..source_archive.blocks.len()).filter(|b| !decoded_blocks.contains(b)) {
+        for block in (0..source_archive.blocks.len()).filter(|b| !plan.touched.contains(b)) {
             raw_block_of.insert(block, expected.push_raw_block(block));
         }
         for entry in inventory.iter().filter(|entry| !spec.remove.contains(&entry.name)) {
@@ -364,6 +366,10 @@ fn build_verified(
 
         let mut survivors: BTreeMap<String, (ArchiveEntry, Vec<u8>)> = BTreeMap::new();
         for block in 0..source_archive.blocks.len() {
+            if plan.dropped.contains(&block) {
+                log::debug!("write: block {block} has no survivors, dropped without a decode");
+                continue;
+            }
             if !decoded_blocks.contains(&block) {
                 writer
                     .push_raw_block(source_archive, block, source_file, |entry| hooks.raw_name(entry.name()))
@@ -409,9 +415,10 @@ fn build_verified(
         }
     }
     log::debug!(
-        "write: {} raw-copied blocks, {} source blocks decoded",
+        "write: {} raw-copied blocks, {} source blocks decoded, {} dropped",
         expected.raw_block_count(),
-        source_decodes.count()
+        source_decodes.count(),
+        dropped_blocks
     );
 
     // Added files are hashed while they feed the encoder; the slot stays empty for one that was
@@ -482,8 +489,44 @@ fn build_verified(
         written,
         source_blocks_decoded: source_decodes.count(),
         raw_copied_blocks: expected.raw_block_count(),
+        dropped_blocks,
         verify_blocks_decoded,
     })
+}
+
+/// What a write does with each existing block. A block holding no removed entry is raw-copied. A
+/// block holding a removed entry beside a survivor is decoded and its survivors re-encoded. A
+/// block whose every entry is removed is dropped: neither decoded nor copied, and the blocks
+/// after it move down one index.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BlockPlan {
+    /// Blocks holding at least one removed entry: every block not raw-copied.
+    touched: BTreeSet<usize>,
+    /// Touched blocks with a survivor.
+    decoded: BTreeSet<usize>,
+    /// Touched blocks without a survivor.
+    dropped: BTreeSet<usize>,
+}
+
+impl BlockPlan {
+    fn of(inventory: &[EntryInfo], remove: &BTreeSet<String>) -> Self {
+        let mut touched = BTreeSet::new();
+        let mut with_survivor = BTreeSet::new();
+        for entry in inventory {
+            let Some(block) = entry.block else { continue };
+            if remove.contains(&entry.name) {
+                touched.insert(block);
+            } else {
+                with_survivor.insert(block);
+            }
+        }
+        let (decoded, dropped) = touched.iter().partition(|block| with_survivor.contains(*block));
+        Self {
+            touched,
+            decoded,
+            dropped,
+        }
+    }
 }
 
 enum Opened {
@@ -653,5 +696,35 @@ mod tests {
         let big = vec![7u8; SOURCE_PREFIX_BYTES + 5];
         assert_eq!(read_prefix(&mut Cursor::new(big)).unwrap().len(), SOURCE_PREFIX_BYTES);
         assert!(read_prefix(&mut io::empty()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn block_plan_sorts_blocks_into_raw_decoded_and_dropped() {
+        let entry = |name: &str, block: Option<usize>| EntryInfo {
+            name: name.to_string(),
+            kind: if block.is_some() {
+                EntryKind::File
+            } else {
+                EntryKind::EmptyFile
+            },
+            size: 1,
+            crc32: None,
+            block,
+        };
+        let inventory = [
+            entry("drop1", Some(0)),
+            entry("drop2", Some(0)),
+            entry("raw", Some(1)),
+            entry("gone", Some(2)),
+            entry("kept", Some(2)),
+            entry("empty", None),
+        ];
+        let plan = BlockPlan::of(
+            &inventory,
+            &["drop1", "drop2", "gone", "empty"].map(String::from).into(),
+        );
+        assert_eq!(plan.touched, [0, 2].into());
+        assert_eq!(plan.decoded, [2].into());
+        assert_eq!(plan.dropped, [0].into());
     }
 }

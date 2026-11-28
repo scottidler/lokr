@@ -53,6 +53,10 @@ pub enum EngineError {
     )]
     ArchiveNameTooLong { archive: PathBuf, len: usize, limit: usize },
 
+    /// A write that only changes an existing archive (remove) found none at the path.
+    #[error("no archive at {archive}")]
+    NoArchive { archive: PathBuf },
+
     #[error("{archive} holds entry {name:?} more than once")]
     DuplicateEntry { archive: PathBuf, name: String },
 
@@ -142,4 +146,7 @@ pub enum SpecProblem {
     /// can create both, so the archive could never be extracted again.
     #[error("entry {entry:?} needs {file:?} to be a directory, but the archive would hold {file:?} as a file")]
     FileIsParent { file: String, entry: String },
+    /// A remove whose selector chose no entry: nothing is written.
+    #[error("no entry is selected for removal")]
+    NothingSelected,
 }
