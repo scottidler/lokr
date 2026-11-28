@@ -288,3 +288,8 @@ Negative controls, first sizes (history). Same method at the then-default `L` = 
 ### Open questions
 - Re-encode memory at the realistic default was not measured: tests 2-7 ran at 256 (ruling "its been hours"). The realistic 256 rows above show re-encode growth of about 1x the survivors. At 3584 the rm test's step 1 would hold the 3.5 GiB video in daemon memory (the parked streaming re-encode). Does that need a measurement or a revisit before release?
 - The watcher's event channel is still unbounded (`watch.rs`, `mpsc::channel`). The temp-file buffer removed the measured cause. Should a bounded channel, or ignoring events for lokr's own internal names before they are queued, follow as hardening?
+
+## Orchestrator decisions (after Phase 5)
+
+- Phase 5 open question 1 (re-encode memory at 3584 not measured): no measurement before release. Streaming re-encode stays parked under its revisit condition (design doc Non-Goals). The 256 MiB rows show about 1x survivors, under the 2x threshold. README now states the cost: a partial-block checkin, replace or rm holds the block's survivors in daemon memory, so removing a photo beside a 3.5 GiB video costs about 3.5 GiB.
+- Phase 5 open question 2 (unbounded watcher channel): not in this build. The 1 MiB `BufWriter` on the temp archive removed the measured cause (538,266 -> 71 events per 64 MiB batch). A bounded channel or filtering lokr's own names before queueing is follow-up hardening.
