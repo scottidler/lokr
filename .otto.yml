@@ -286,7 +286,7 @@ tasks:
 
   # The stress suite: every command at LOKR_STRESS_MIB-sized files, in release (NOT part of ci)
   stress:
-    help: "Run every command on LOKR_STRESS_MIB-sized files (default 256, min 64) and 5,000 files, measuring daemon memory per step (NOT part of ci)"
+    help: "Run every command on LOKR_STRESS_MIB-sized files (default 3584, min 64) and 5,000 files, measuring daemon memory per step (NOT part of ci)"
     bash: |
       set -o pipefail
       log=$(mktemp)

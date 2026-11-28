@@ -560,6 +560,7 @@ fn add_absolute_path_under_cwd_is_stored_tar_style() {
 
 /// Panel round 2: a 255-byte file name (the ext4 limit) is added and its source deleted. The
 /// delete staging name `.` + name + `.lokr-del-<pid>` would exceed the limit, so it is shortened.
+/// The daemon starts at systemd's open-file limits (soft 1024, hard 524288), as installed.
 #[test]
 fn add_255_byte_name_deletes_the_source() {
     let env = Env::new();
@@ -567,7 +568,7 @@ fn add_255_byte_name_deletes_the_source() {
     let name = "a".repeat(names::NAME_MAX);
     let bytes = testdata::incompressible(&name, 70_000);
     write(&work.join(&name), &bytes);
-    let daemon = env.start_daemon();
+    let daemon = env.start_daemon_with_nofile(1024, 524_288);
 
     let out = env.lokr(&["--password-stdin", "add", "long.7z", &name], &stdin());
     assert!(out.status.success(), "add: {}{}", text(&out.stdout), text(&out.stderr));

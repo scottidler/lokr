@@ -201,18 +201,20 @@ impl Checkouts {
     }
 
     /// Decrypt `archive` (an archive identity) into a new checkout that expires after
-    /// `duration`. The deadline is computed and checked first, so a duration out of range fails
-    /// before any plaintext exists. The archive lock is held from before the extract until the
-    /// checkout is registered.
+    /// `duration`. The duration is checked first, so one out of range fails before any plaintext
+    /// exists. The archive lock is held from before the extract until the checkout is registered,
+    /// and the deadline counts from when the lock is held, so time spent waiting behind another
+    /// write is not taken from the checkout.
     pub fn create(&self, archive: &Path, key: &ArchiveKey, duration: Duration) -> Result<Manifest> {
         log::debug!("create: {} for {duration:?}", archive.display());
-        let expires_at = deadline(self.clock.now(), duration)?;
+        deadline(self.clock.now(), duration)?;
         self.ensure_root()?;
-        engine::with_archive_lock(archive, || Ok(self.create_locked(archive, key, expires_at)))?
+        engine::with_archive_lock(archive, || Ok(self.create_locked(archive, key, duration)))?
     }
 
     /// [`Checkouts::create`] while holding the archive lock.
-    fn create_locked(&self, archive: &Path, key: &ArchiveKey, expires_at: SystemTime) -> Result<Manifest> {
+    fn create_locked(&self, archive: &Path, key: &ArchiveKey, duration: Duration) -> Result<Manifest> {
+        let expires_at = deadline(self.clock.now(), duration)?;
         let (id, dir) = self.make_dir()?;
         let made = (|| -> Result<Manifest> {
             let extracted = engine::extract(archive, key, &dir, &self.seams.extract)?;

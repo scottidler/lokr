@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 
 use eyre::{Context, Result, eyre};
 use lokr_core::digest::Sha256Digest;
+use lokr_core::engine;
 use lokr_core::entry::validate_entry_name;
-use lokr_core::regular_file;
+use lokr_core::{names, regular_file};
 
 use crate::add::delete_verified;
 use crate::seams::AddSeams;
@@ -24,7 +25,9 @@ pub struct CheckoutFile {
 }
 
 /// Every regular file under `dir`, sorted by name. Symlinks, FIFOs, sockets and devices are not
-/// archive content: they are logged and skipped (never followed). A name that cannot be an entry
+/// archive content: they are logged and skipped (never followed). lokr's own helper files
+/// ([`names::is_lokr_internal`]: the lock, temp archive and delete staging files a write to an
+/// archive inside the checkout leaves beside it) are skipped too. A name that cannot be an entry
 /// name (not UTF-8, a backslash) is an error, so it is never silently dropped.
 pub fn scan(dir: &Path) -> Result<Vec<CheckoutFile>> {
     let mut files = Vec::new();
@@ -42,6 +45,8 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<CheckoutFile>) -> Result<()> {
             .with_context(|| format!("cannot stat {}", path.display()))?;
         if file_type.is_dir() {
             walk(root, &path, files)?;
+        } else if names::is_lokr_internal(&path) {
+            log::debug!("scan: {} is a lokr helper file; it is not written back", path.display());
         } else if file_type.is_file() {
             let name = entry_name(root, &path)?;
             match hash(&path) {
@@ -102,8 +107,9 @@ pub fn unlink_saved(dir: &Path, saved: &BTreeMap<String, Sha256Digest>) -> Resul
 }
 
 /// Remove `dir` bottom-up when no regular file is left in it: directories with `rmdir` (which
-/// fails on anything that appeared meanwhile), other non-files (symlinks, FIFOs) with a warning.
-/// Returns whether `dir` is gone.
+/// fails on anything that appeared meanwhile), other non-files (symlinks, FIFOs) with a warning,
+/// and the lock file of an archive that is no longer there (see [`remove_orphan_lock`]). Returns
+/// whether `dir` is gone.
 pub fn remove_if_settled(dir: &Path) -> Result<bool> {
     let settled = remove_below(dir)?;
     if !settled {
@@ -136,13 +142,44 @@ fn remove_below(dir: &Path) -> Result<bool> {
                 settled = false;
             }
         } else if file_type.is_file() {
-            settled = false;
+            if !remove_orphan_lock(&path)? {
+                settled = false;
+            }
         } else {
             log::warn!("remove_if_settled: removing non-file {}", path.display());
             fs::remove_file(&path).with_context(|| format!("cannot remove {}", path.display()))?;
         }
     }
     Ok(settled)
+}
+
+/// Unlink `path` when it is the lock file of an archive that no longer exists, holding that lock
+/// while it unlinks, so no write to the archive is in flight. Returns whether it was removed. A
+/// lock file is otherwise never deleted (`engine::lock`); a checkout dir that is being removed is
+/// the one place its archive is gone for good.
+fn remove_orphan_lock(path: &Path) -> Result<bool> {
+    let Some(archive) = names::archive_of_lock(path) else {
+        return Ok(false);
+    };
+    if fs::symlink_metadata(&archive).is_ok() {
+        return Ok(false);
+    }
+    let removed = engine::with_archive_lock(&archive, || {
+        if fs::symlink_metadata(&archive).is_ok() {
+            return Ok(Ok(false));
+        }
+        Ok(match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e),
+        })
+    })
+    .with_context(|| format!("cannot lock {}", archive.display()))?
+    .with_context(|| format!("cannot remove the orphan lock file {}", path.display()))?;
+    if removed {
+        log::debug!("remove_if_settled: removed orphan lock file {}", path.display());
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -183,6 +220,38 @@ mod tests {
         fs::write(root.join("back\\slash"), b"x").unwrap();
         let err = scan(&root).unwrap_err();
         assert!(format!("{err:#}").contains("cannot be written back"), "{err:#}");
+        drop(dir);
+    }
+
+    #[test]
+    fn scan_skips_lokr_helper_files() {
+        let (dir, root) = tree();
+        for helper in ["inner.7z.lokr-lock", ".inner.7z.lokr-tmp-42", "d/.b.txt.lokr-del-7"] {
+            fs::write(root.join(helper), b"").unwrap();
+        }
+        let names: Vec<_> = scan(&root).unwrap().into_iter().map(|f| f.name).collect();
+        assert_eq!(names, vec!["a.txt", "d/b.txt"]);
+        drop(dir);
+    }
+
+    #[test]
+    fn remove_if_settled_removes_an_orphan_lock_but_not_a_live_one() {
+        let (dir, root) = tree();
+        fs::remove_file(root.join("a.txt")).unwrap();
+        fs::remove_file(root.join("d/b.txt")).unwrap();
+        fs::write(root.join("kept.7z"), b"archive").unwrap();
+        fs::write(root.join("kept.7z.lokr-lock"), b"").unwrap();
+        fs::write(root.join("d/gone.7z.lokr-lock"), b"").unwrap();
+        assert!(!remove_if_settled(&root).unwrap(), "kept.7z is still there");
+        assert!(
+            root.join("kept.7z.lokr-lock").exists(),
+            "its archive exists, so its lock stays"
+        );
+        assert!(!root.join("d/gone.7z.lokr-lock").exists(), "orphan lock removed");
+
+        fs::remove_file(root.join("kept.7z")).unwrap();
+        assert!(remove_if_settled(&root).unwrap());
+        assert!(!root.exists());
         drop(dir);
     }
 

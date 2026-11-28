@@ -204,6 +204,43 @@ fn create_holds_the_archive_lock_until_the_checkout_is_registered() {
     locker.join().unwrap();
 }
 
+/// Implementation audit round 3: a checkout queued behind a long write gets its full lifetime from
+/// when it holds the lock, not from when it asked.
+#[test]
+fn a_checkout_waiting_for_the_lock_gets_its_full_duration() {
+    use std::sync::mpsc;
+    let fx = Fixture::new();
+    let checkouts = Arc::new(fx.checkouts());
+    let (locked_tx, locked_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let holder = {
+        let archive = fx.archive();
+        std::thread::spawn(move || {
+            engine::with_archive_lock(&archive, || {
+                locked_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        })
+    };
+    locked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let creator = {
+        let (checkouts, archive) = (Arc::clone(&checkouts), fx.archive());
+        std::thread::spawn(move || checkouts.create(&archive, &key(), Duration::from_secs(60)).unwrap())
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    fx.clock.advance(Duration::from_secs(600));
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    let manifest = creator.join().unwrap();
+    assert_eq!(
+        manifest.expires_at,
+        deadline(fx.clock.now(), Duration::from_secs(60)).unwrap(),
+        "the 600 s spent waiting for the lock is not taken from the 60 s checkout"
+    );
+}
+
 #[test]
 fn a_failing_before_track_seam_leaves_no_checkout() {
     let fx = Fixture::new();
@@ -295,6 +332,60 @@ fn a_sub_second_duration_is_not_due_at_once() {
         .unwrap();
     assert!(manifest.expires_at > fx.clock.now());
     assert!(checkouts.take_due().unwrap().0.is_empty());
+}
+
+/// Implementation audit round 3: checking out an archive held inside another checkout creates its
+/// `.lokr-lock` sidecar in the outer checkout dir. The outer checkin must neither archive that
+/// sidecar nor be kept by it.
+#[test]
+fn checkin_skips_the_lock_file_of_a_nested_checkout() {
+    let fx = Fixture::new();
+    let inner = fx.root().join("inner.7z");
+    add(
+        &inner,
+        &key(),
+        vec![NewEntry::File {
+            name: "secret.txt".into(),
+            source: EntrySource::Bytes(b"inner".to_vec()),
+        }],
+        &WriteHooks::none(),
+    )
+    .unwrap();
+    add(
+        &fx.archive(),
+        &key(),
+        vec![NewEntry::File {
+            name: "inner.7z".into(),
+            source: EntrySource::Bytes(fs::read(&inner).unwrap()),
+        }],
+        &WriteHooks::none(),
+    )
+    .unwrap();
+    let before = fx.contents();
+    let checkouts = fx.checkouts();
+    let outer = checkouts
+        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let dir = checkouts.dir_of(&outer.id);
+    let nested = checkouts
+        .create(&dir.join("inner.7z"), &key(), Duration::from_secs(60))
+        .unwrap();
+    assert!(
+        dir.join("inner.7z.lokr-lock").exists(),
+        "the nested checkout locked inner.7z"
+    );
+
+    let settled = checkouts.settle(&outer.id, Some(&key()), SettleMode::Finish).unwrap();
+    assert_eq!(
+        settled,
+        Settled::CheckedIn {
+            written: 0,
+            saved_as: Vec::new()
+        }
+    );
+    assert_eq!(fx.contents(), before, "the lock file is not archived");
+    assert!(!dir.exists(), "the outer checkout dir is gone");
+    drop(nested);
 }
 
 #[test]

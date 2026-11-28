@@ -3,8 +3,8 @@
 //! the filter cannot drift apart.
 //!
 //! Every name built here fits the 255-byte file name limit (`NAME_MAX` on ext4 and tmpfs). A
-//! staging name that would not fit keeps a prefix of the file name plus `~` and 16 hex digits of
-//! the full name's SHA-256. The lock name is the archive name plus a suffix and cannot be shortened
+//! staging name that would not fit, or whose file name already ends in `~` and 16 hex digits,
+//! keeps a prefix of the file name plus `~` and 16 hex digits of the full name's SHA-256. The lock name is the archive name plus a suffix and cannot be shortened
 //! (a second spelling would be a second lock), so an archive whose lock name does not fit is
 //! refused by [`lock_name_fits`]'s caller before any write.
 
@@ -41,6 +41,16 @@ pub fn lock_path(archive: &Path) -> PathBuf {
     PathBuf::from(OsString::from_vec(name))
 }
 
+/// The archive a lock file at `lock` belongs to, or `None` when `lock` is not a lock file name.
+pub fn archive_of_lock(lock: &Path) -> Option<PathBuf> {
+    let name = lock.file_name()?.as_bytes();
+    if !(name.ends_with(LOCK_SUFFIX) && name.len() > LOCK_SUFFIX.len()) {
+        return None;
+    }
+    let archive = OsStr::from_bytes(&name[..name.len() - LOCK_SUFFIX.len()]);
+    Some(lock.with_file_name(archive))
+}
+
 /// Whether the lock file name of `archive` fits [`NAME_MAX`].
 pub fn lock_name_fits(archive: &Path) -> bool {
     lock_name_len(archive) <= NAME_MAX
@@ -61,16 +71,19 @@ pub fn delete_staging_path_for_pid(file: &Path, pid: u32) -> PathBuf {
     hidden_sibling(file, DELETE_MARKER, pid)
 }
 
-/// `.<file name><marker><pid>`, or, when that would exceed [`NAME_MAX`],
-/// `.<prefix of the file name>~<16 hex of its SHA-256><marker><pid>`. Distinct file names give
-/// distinct staging names either way, and both forms match [`is_lokr_internal`].
+/// `.<file name><marker><pid>`, or the shortened form
+/// `.<prefix of the file name>~<16 hex of its SHA-256><marker><pid>` when the verbatim form would
+/// exceed [`NAME_MAX`] or the file name itself ends in `~<16 hex>`. The second condition keeps the
+/// two forms disjoint: a verbatim staging name never ends in `~<16 hex>` before the marker, and a
+/// shortened one always does, so distinct file names give distinct staging names (short of a
+/// 64-bit hash collision between two shortened names). Both forms match [`is_lokr_internal`].
 fn hidden_sibling(path: &Path, marker: &[u8], pid: u32) -> PathBuf {
     let file_name = path.file_name().unwrap_or(path.as_os_str()).as_bytes();
     let pid = pid.to_string();
     let tail = marker.len() + pid.len();
     let mut name = Vec::with_capacity(NAME_MAX);
     name.push(b'.');
-    if 1 + file_name.len() + tail <= NAME_MAX {
+    if 1 + file_name.len() + tail <= NAME_MAX && !ends_like_shortened(file_name) {
         name.extend_from_slice(file_name);
     } else {
         let hash = Sha256Digest::of(file_name).to_hex();
@@ -86,6 +99,15 @@ fn hidden_sibling(path: &Path, marker: &[u8], pid: u32) -> PathBuf {
         Some(parent) => parent.join(name),
         None => PathBuf::from(name),
     }
+}
+
+/// Whether `name` ends in `~` and [`SHORTENED_HASH_HEX`] hex digits, the shape of a shortened
+/// staging name's stem.
+fn ends_like_shortened(name: &[u8]) -> bool {
+    let Some(at) = name.len().checked_sub(SHORTENED_HASH_HEX + 1) else {
+        return false;
+    };
+    name[at] == b'~' && name[at + 1..].iter().all(u8::is_ascii_hexdigit)
 }
 
 /// At most `max` bytes of `name`; a UTF-8 name is never cut inside a character, so the shortened
@@ -190,6 +212,35 @@ mod tests {
     }
 
     #[test]
+    fn a_short_name_spelled_like_a_shortened_one_stages_apart_from_it() {
+        // The audit's pair: at pid 42, X is shortened to `.{a*225}~<16 hex of X>`, and Y is that
+        // exact spelling, which fits verbatim.
+        let long = "a".repeat(245);
+        let hash = Sha256Digest::of(long.as_bytes()).to_hex();
+        let lookalike = format!("{}~{}", "a".repeat(225), &hash[..SHORTENED_HASH_HEX]);
+        for pid in [1, 42, u32::MAX] {
+            for stage in [delete_staging_path_for_pid, temp_path_for_pid] {
+                let x = stage(&PathBuf::from("/d").join(&long), pid);
+                let y = stage(&PathBuf::from("/d").join(&lookalike), pid);
+                assert_ne!(x, y, "pid {pid}: {}", x.display());
+                assert!(y.file_name().unwrap().len() <= NAME_MAX);
+                assert!(is_lokr_internal(&y));
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_name_ending_like_a_shortened_one_is_hashed() {
+        let name = format!("report~{}", "0123456789abcdef");
+        let staged = delete_staging_path_for_pid(&PathBuf::from("/d").join(&name), 7);
+        let hash = Sha256Digest::of(name.as_bytes()).to_hex();
+        assert_eq!(
+            staged.file_name().unwrap().as_bytes(),
+            format!(".{name}~{}.lokr-del-7", &hash[..SHORTENED_HASH_HEX]).as_bytes()
+        );
+    }
+
+    #[test]
     fn a_name_that_fits_is_not_shortened() {
         // `.` + 233 + `.lokr-del-` (10) + 10 pid digits = 254.
         let name = "b".repeat(233);
@@ -208,6 +259,14 @@ mod tests {
         let name = staged.file_name().unwrap();
         assert!(name.len() <= NAME_MAX);
         assert!(name.to_str().is_some(), "still UTF-8: {}", staged.display());
+    }
+
+    #[test]
+    fn archive_of_lock_inverts_lock_path() {
+        let archive = Path::new("/d/inner.7z");
+        assert_eq!(archive_of_lock(&lock_path(archive)).as_deref(), Some(archive));
+        assert_eq!(archive_of_lock(Path::new("/d/.lokr-lock")), None);
+        assert_eq!(archive_of_lock(Path::new("/d/inner.7z")), None);
     }
 
     #[test]

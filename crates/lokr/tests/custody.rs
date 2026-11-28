@@ -12,6 +12,8 @@ use std::path::Path;
 use common::{Env, STARTUP, contains, text, wait_exit};
 
 const PASSWORD: &str = "Zebra-Quartz-9931-custody";
+/// `rm.7z`'s own password, never cached before its `rm`, so that `rm` has to prompt.
+const RM_PASSWORD: &str = "Walrus-Ember-4417-remove";
 const NO_DAEMON: &str = "lokr-daemon is not running: systemctl --user start lokr-daemon";
 
 /// Audit round 3 finding 4: the systemd unit sets no `RUST_LOG`, so the daemon's default filter
@@ -60,9 +62,10 @@ fn password_never_logged() {
     let added = env.work().join("added.7z");
 
     // `rm` on an archive with no key: the daemon asks, the CLI prompts (stdin), unlocks, resends.
-    let rm_archive = env.make_archive("rm.7z", PASSWORD);
+    // Its password differs from every cached one, so no cached key opens it by probing.
+    let rm_archive = env.make_archive("rm.7z", RM_PASSWORD);
     let rm_args = ["--password-stdin", "rm", "rm.7z", "statement.pdf"];
-    let out = env.lokr(&rm_args, &format!("{PASSWORD}\n"));
+    let out = env.lokr(&rm_args, &format!("{RM_PASSWORD}\n"));
     assert!(out.status.success(), "rm: {}", text(&out.stderr));
     assert_eq!(
         text(&out.stdout),
@@ -70,7 +73,7 @@ fn password_never_logged() {
     );
     // A refused rm, and a refused unlock that carried the password: each `Response::Error` is
     // logged at warn, the password never.
-    let out = env.lokr(&rm_args, &format!("{PASSWORD}\n"));
+    let out = env.lokr(&rm_args, &format!("{RM_PASSWORD}\n"));
     assert_eq!(out.status.code(), Some(1), "second rm: {}", text(&out.stdout));
     let nowhere = env.work().join("no-such-dir").join("box.7z");
     let out = env.lokr(
@@ -85,15 +88,23 @@ fn password_never_logged() {
     assert!(shown.contains(&existing.display().to_string()), "{shown}");
     assert!(shown.contains(&fresh.display().to_string()), "{shown}");
     assert!(shown.contains(&added.display().to_string()), "{shown}");
-    assert!(!shown.contains(PASSWORD), "{shown}");
+    assert!(shown.contains(&rm_archive.display().to_string()), "{shown}");
+    assert!(!shown.contains(PASSWORD) && !shown.contains(RM_PASSWORD), "{shown}");
 
     assert!(daemon.terminate().success());
 
     let utf16: Vec<u8> = PASSWORD.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let logs = env.all_logs();
+    let rm_utf16: Vec<u8> = RM_PASSWORD.encode_utf16().flat_map(u16::to_le_bytes).collect();
     for (path, bytes) in &logs {
         assert!(!contains(bytes, PASSWORD.as_bytes()), "password in {}", path.display());
         assert!(!contains(bytes, &utf16), "UTF-16 password in {}", path.display());
+        assert!(
+            !contains(bytes, RM_PASSWORD.as_bytes()),
+            "rm password in {}",
+            path.display()
+        );
+        assert!(!contains(bytes, &rm_utf16), "UTF-16 rm password in {}", path.display());
     }
     // The redacted request lines are in both logs, so logging really ran at this level.
     for (name, line) in [("lokr-daemon.log", "request: Unlock"), ("lokr.log", "send: Unlock")] {
@@ -113,8 +124,18 @@ fn password_never_logged() {
         .find(|(path, _)| path.ends_with("lokr-daemon.log"))
         .expect("no lokr-daemon.log");
     let rm_shown = rm_archive.display().to_string();
+    // The rm prompted: its key came from the unlock the CLI sent, not from probing a cached key.
+    assert!(
+        !contains(
+            daemon_log,
+            format!("resolve_key: a cached key opens {rm_shown}").as_bytes()
+        ),
+        "rm.7z was opened by a cached key, so rm never prompted:\n{}",
+        text(daemon_log)
+    );
     for line in [
         "request: Remove".to_string(),
+        format!("unlock: {rm_shown} unlocked"),
         format!("rm {rm_shown} failed: statement.pdf matches no entry in {rm_shown}"),
         format!("unlock {} failed: cannot resolve archive", nowhere.display()),
     ] {
