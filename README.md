@@ -5,6 +5,7 @@ An encrypted 7z locker. A CLI plus a user daemon over AES-256 7z archives.
 - `add` moves files into an archive and deletes the sources once the archive is proven to hold them.
 - `checkout` decrypts an archive to tmpfs for a set time. The daemon deletes the plaintext at expiry.
 - `merge` dedupes one archive into another.
+- `rm` removes entries from an archive.
 - The daemon watches folders and archives new files.
 - You type the password once. The daemon holds it, ssh-agent style, and later steps reuse it.
 
@@ -31,6 +32,7 @@ lokr add <ARCHIVE> <PATH|GLOB>...
 lokr checkout <ARCHIVE> [--for <DURATION>]
 lokr checkin <ID>
 lokr merge <SRC> <DST>
+lokr rm [--glob] <ARCHIVE> <NAME|PATTERN>...
 lokr unlock <ARCHIVE>
 lokr status
 global: --password-stdin, --config <FILE>
@@ -48,9 +50,9 @@ global: --password-stdin, --config <FILE>
 - lokr writes only to archives it accepts: an encrypted header and AES with a key-derivation cost of 2^19 or more on every block. Anything else is refused by name.
 - Each archive gets a `<archive>.lokr-lock` file beside it, the per-archive write lock. It is empty and permanent; leave it.
 
-**checkout.** Extracts to `$XDG_RUNTIME_DIR/lokr/checkouts/<id>/` (tmpfs). It prints only the directory on stdout, so `cd "$(lokr checkout x.7z)"` works. The id, the expiry and the durability line go to stderr. `--for` takes a humantime duration (`30m`, `2h 30m`); the default comes from the config. A failed extract removes the partial directory and exits 1.
+**checkout.** Needs a writable archive directory: it takes the archive lock, so it writes `<archive>.lokr-lock` beside the archive (checkin and every write already need that). Extracts to `$XDG_RUNTIME_DIR/lokr/checkouts/<id>/` (tmpfs). It prints only the directory on stdout, so `cd "$(lokr checkout x.7z)"` works. The id, the expiry and the durability line go to stderr. `--for` takes a humantime duration (`30m`, `2h 30m`); the default comes from the config. A failed extract removes the partial directory and exits 1.
 
-**checkin.** Runs the expiry action now: unchanged files are unlinked, edited and new files are written back, then the directory is removed. Files you deleted from the checkout never shrink the archive. If the archive entry also changed since checkout, both are kept and the checked-out version is renamed `<stem>.lokr-<first 8 hex of sha256><.ext>`.
+**checkin.** Runs the expiry action now: unchanged files are unlinked, edited and new files are written back, then the directory is removed. Files you deleted from the checkout never shrink the archive; `lokr rm` is the way to remove entries. If the archive entry also changed since checkout, both are kept and the checked-out version is renamed `<stem>.lokr-<first 8 hex of sha256><.ext>`.
 
 **merge.** Decrypts SRC with its own password and merges it into DST under DST's key. The dedupe key is path plus SHA-256 of contents. Same name and same content is one entry. Same name and different content keeps both, the incoming entry renamed `<stem>.lokr-<first 8 hex><.ext>`; if that name is also taken by other content, the full 64-hex hash is used. A re-merge is a no-op. Details:
 
@@ -59,6 +61,18 @@ global: --password-stdin, --config <FILE>
 - SRC and DST being the same archive is an error.
 - With two different passwords you are prompted at most twice, once per archive.
 - Decrypted SRC entries are staged under `$XDG_RUNTIME_DIR/lokr/merge/` (tmpfs) and removed when the merge ends.
+
+**rm.** Removes entries from an archive through the same write path and verify-after-write gate as `add`. Details:
+
+- Operands are classified by syntax alone. Without `--glob`, each operand is a literal entry name, and `*`, `?` and `[` are ordinary characters: `report[1].pdf` removes only itself. With `--glob`, each operand is a pattern. Names are normalized like `add`'s (leading `/` stripped, `.` segments dropped); a `..` segment is refused.
+- Selecting a path removes its subtree: the entry itself and everything under `<path>/`, whether or not the archive holds a dir entry for it. `docs` never takes `docs2/x`.
+- `--glob` syntax: `*`, `?` and `[...]` stay within one path segment, `**` crosses segments. `dir/**` removes everything under `dir` but not a `dir` entry itself; use the literal `dir` for the whole subtree. A hidden segment (leading `.`) is matched only by a pattern segment with a literal leading `.`, `**` included, so `--glob '*.pdf'` keeps `.hidden.pdf` and `--glob '.*.pdf'` removes it.
+- An operand that matches no entry is an error naming it, and nothing is written, even if other operands matched. A retry of a finished `rm` therefore fails with `matches no entry`.
+- Refused while the archive has a live checkout (`lokr checkin` it first): otherwise the removed entry would come back at checkin. Also refused: a missing archive and a plaintext-header archive (both before any password prompt).
+- The archive name may not exceed 245 bytes (`ArchiveNameTooLong`): the lock file name must fit in 255.
+- Prints `<archive>: removed N` and the removed names, up to 64 KiB of them, then `... and M more`.
+- Removing the last entry leaves a valid empty archive; the archive file is never deleted.
+- No secure erase. The old archive's encrypted bytes stay in free space until overwritten, same as deleted sources.
 
 **unlock.** Hands the daemon a key without doing an operation. This is how a watch archive gets its key. It also works for an archive that does not exist yet: the key is cached and used when the archive is created. With `--password-stdin` that is one unconfirmed line, so a typo becomes the new archive's password.
 
@@ -123,11 +137,11 @@ Run `lokr checkin <id>` when you are done editing.
 
 ## Claude Code plugin
 
-`plugin/` is a Claude Code plugin with four skills that drive this CLI: `lokr:add`, `lokr:checkout`, `lokr:merge` and `lokr:status`. Its one hard rule: the agent never handles a lokr password. When the daemon lacks a key, the agent asks you to run `lokr unlock <archive>` in your own terminal. See `plugin/README.md`.
+`plugin/` is a Claude Code plugin with five skills that drive this CLI: `lokr:add`, `lokr:checkout`, `lokr:merge`, `lokr:rm` and `lokr:status`. Its one hard rule: the agent never handles a lokr password. When the daemon lacks a key, the agent asks you to run `lokr unlock <archive>` in your own terminal. See `plugin/README.md`.
 
 ## Build and test
 
-- `otto ci` runs lint, check and test. `otto interop` runs the `#[ignore]` tests that shell out to `7z` (26.00) and check that `7z t` passes, `7z l -slt` shows `7zAES:19`, and a listing with no password shows no entry names. `7z` is a test oracle only; lokr does not call it.
+- `otto ci` runs lint, check and test. `otto interop` runs the `#[ignore]` tests that shell out to `7z` (26.00) and check that `7z t` passes, `7z l -slt` shows `7zAES:19`, a listing with no password shows no entry names, `7z x` extracts every entry byte-identical, and `7z t` passes after a remove and on an emptied archive. `7z` is a test oracle only; lokr does not call it.
 - End-to-end tests spawn `lokr-daemon` against a temp `XDG_RUNTIME_DIR` and drive it with `lokr --password-stdin`. They run with `--test-threads=1`.
 - The test-only seams (`LOKR_TEST_*`) compile only under the `test-seams` feature, which only the tests enable. A release build does not contain them.
 

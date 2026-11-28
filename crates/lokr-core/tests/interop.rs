@@ -4,13 +4,14 @@
 
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use lokr_core::engine::{ArchiveKey, EntrySource, NewEntry, WriteHooks, add};
+use lokr_core::engine::{ArchiveKey, EngineError, EntrySource, NewEntry, WriteHooks, add, remove};
 use lokr_core::testdata::{self, ModelEntry};
 use tempfile::TempDir;
 
@@ -169,13 +170,9 @@ fn seven_zip_without_password_lists_no_entry_names() {
     }
 }
 
-/// The default corpus (boundary sizes up to 8 MiB, odd names, a 255-byte name, a 32-level path),
-/// written by lokr in two batches, extracted by 7-Zip and compared to the model byte for byte.
-#[test]
-#[ignore = "needs system 7z; run with `otto interop`"]
-fn seven_zip_extracts_every_entry_byte_identical() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+/// The default corpus written by lokr in two batches (the 8 MiB file alone in the second, so it
+/// has a block of its own), at `root/corpus.7z`.
+fn corpus_archive(root: &Path) -> (PathBuf, testdata::Model) {
     let archive = root.join("corpus.7z");
     let key = ArchiveKey::new(PASSWORD).unwrap();
     let model = testdata::default_corpus();
@@ -193,6 +190,23 @@ fn seven_zip_extracts_every_entry_byte_identical() {
     add(&archive, &key, early, &WriteHooks::none()).unwrap();
     let report = add(&archive, &key, late, &WriteHooks::none()).unwrap();
     assert_eq!(report.raw_copied_blocks, 1);
+    (archive, model)
+}
+
+/// Remove `names` from `archive` through the engine, as `lokr rm` does.
+fn remove_names(archive: &Path, names: BTreeSet<String>) -> lokr_core::engine::RemoveReport {
+    let key = ArchiveKey::new(PASSWORD).unwrap();
+    remove(archive, &key, |_| Ok::<_, EngineError>(names), &WriteHooks::none()).unwrap()
+}
+
+/// The default corpus (boundary sizes up to 8 MiB, odd names, a 255-byte name, a 32-level path),
+/// written by lokr in two batches, extracted by 7-Zip and compared to the model byte for byte.
+#[test]
+#[ignore = "needs system 7z; run with `otto interop`"]
+fn seven_zip_extracts_every_entry_byte_identical() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (archive, model) = corpus_archive(&root);
 
     let out = root.join("extracted");
     fs::create_dir(&out).unwrap();
@@ -204,4 +218,85 @@ fn seven_zip_extracts_every_entry_byte_identical() {
     if let Some(difference) = model.first_difference(&found) {
         panic!("7z x of {} differs from the model: {difference}", archive.display());
     }
+}
+
+/// After a remove that drops a whole block (the 8 MiB file), re-encodes a shared block (a 64 KiB
+/// file beside survivors), 7-Zip tests the archive clean
+/// and extracts exactly the surviving model.
+#[test]
+#[ignore = "needs system 7z; run with `otto interop`"]
+fn seven_zip_tests_archive_after_remove() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (archive, mut model) = corpus_archive(&root);
+
+    let doomed: BTreeSet<String> = model
+        .entries()
+        .keys()
+        .filter(|name| {
+            *name == "corpus/small/level2"
+                || name.starts_with("corpus/small/level2/")
+                || *name == "corpus/sizes/8mib-plus-3.bin"
+                || *name == "corpus/sizes/65536.bin"
+        })
+        .cloned()
+        .collect();
+    assert!(doomed.len() > 20, "{doomed:?}");
+    for name in &doomed {
+        model.remove(name);
+    }
+    let report = remove_names(&archive, doomed.clone());
+    assert_eq!(report.removed, doomed);
+    assert_eq!(report.dropped_blocks, 1, "the 8 MiB file's block is dropped");
+    assert_eq!(report.source_blocks_decoded, 1, "the shared block is re-encoded");
+
+    let output = seven_zip(&["t"], &archive, Some(PASSWORD));
+    let shown = text(&output);
+    assert!(output.status.success(), "7z t failed:\n{shown}");
+    assert!(shown.contains("Everything is Ok"), "{shown}");
+
+    let out = root.join("extracted");
+    fs::create_dir(&out).unwrap();
+    let output = seven_zip(&["x", &format!("-o{}", out.display())], &archive, Some(PASSWORD));
+    let shown = text(&output);
+    assert!(output.status.success(), "7z x failed:\n{shown}");
+    assert!(shown.contains("Everything is Ok"), "{shown}");
+    let found = testdata::read_tree(&out).unwrap();
+    if let Some(difference) = model.first_difference(&found) {
+        panic!(
+            "7z x of {} after remove differs from the model: {difference}",
+            archive.display()
+        );
+    }
+}
+
+/// Removing every entry leaves an archive 7-Zip tests clean, with no files in it.
+#[test]
+#[ignore = "needs system 7z; run with `otto interop`"]
+fn seven_zip_tests_emptied_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (archive, model) = corpus_archive(&root);
+
+    let everything: BTreeSet<String> = model.entries().keys().cloned().collect();
+    let report = remove_names(&archive, everything.clone());
+    assert_eq!(report.removed, everything);
+
+    let output = seven_zip(&["t"], &archive, Some(PASSWORD));
+    let shown = text(&output);
+    assert!(output.status.success(), "7z t failed:\n{shown}");
+    assert!(shown.contains("Everything is Ok"), "{shown}");
+    assert!(shown.contains("Files: 0"), "{shown}");
+
+    let output = seven_zip(&["l", "-slt"], &archive, Some(PASSWORD));
+    let listed = text(&output);
+    assert!(output.status.success(), "7z l -slt failed:\n{listed}");
+    let leftovers: Vec<&str> = listed
+        .lines()
+        .filter(|line| line.starts_with("Path = corpus"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "entries left in the emptied archive: {leftovers:?}"
+    );
 }

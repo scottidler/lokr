@@ -1,6 +1,6 @@
 //! Real data end to end: the seeded default corpus (boundary sizes up to 8 MiB, incompressible and
 //! compressible bytes, odd names, a 255-byte name, a 32-level path) through add, checkout,
-//! checkin, replace and merge against a real `lokr-daemon`. After every step the archive, and
+//! checkin, replace, merge and rm against a real `lokr-daemon`. After every step the archive, and
 //! every checkout tree, is compared to an in-memory model, both ways, by kind and bytes; the
 //! archive is decoded with sevenz-rust2 directly. Every daemon is reaped on drop.
 
@@ -278,5 +278,95 @@ fn lifecycle_round_trip_is_byte_identical() {
         assert!(out.contains(": 0 files written back"), "{out}");
         corpus::assert_archive_eq(archive, password, model);
     }
+
+    // 8. Remove from both archives, a literal subtree and a `--glob` pattern each, and compare
+    // again: the archives, then a fresh checkout of each. The expected model is computed here from
+    // the rules (a selected path takes its subtree; a glob's `*` stays in one segment and skips
+    // hidden names), not read back from lokr.
+    let first_rm = [
+        // The literal subtree: `corpus/small/level2`, its dir entry and everything under it.
+        Rm::Literal("corpus/small/level2"),
+        // `*.pdf` in `corpus/names`: every name but the hidden `.hidden.pdf`.
+        Rm::Glob("corpus/names/*.pdf"),
+    ];
+    let second_rm = [Rm::Literal("corpus/only-second"), Rm::Glob("corpus/small/note-0?.txt")];
+    for (archive, password, model, steps) in [
+        (&first_archive, FIRST_PW, &mut first, &first_rm),
+        (&second_archive, SECOND_PW, &mut second, &second_rm),
+    ] {
+        for step in steps {
+            let (stdout, expected_removed) = step.apply(&env, archive, password, model);
+            assert!(
+                stdout.starts_with(&format!("{}: removed {expected_removed}\n", archive.display())),
+                "{step:?}: {stdout}"
+            );
+            corpus::assert_archive_eq(archive, password, model);
+        }
+        let dir = checkout(&env, archive, password);
+        corpus::assert_tree_eq(&dir, model);
+        let out = checkin(&env, &dir, password);
+        assert!(out.contains(": 0 files written back"), "{out}");
+        corpus::assert_archive_eq(archive, password, model);
+    }
+    assert!(first.get("corpus/small/level2").is_none());
+    assert!(
+        first.get("corpus/names/.hidden.pdf").is_some(),
+        "a glob skips hidden names"
+    );
+    assert!(first.get("corpus/small/note-00.txt").is_some());
+    assert!(second.get("corpus/only-second/notes.txt").is_none());
+    assert!(second.get("corpus/small/note-07.txt").is_none());
+    assert!(second.get("corpus/small/note-10.txt").is_some(), "`?` is one character");
     drop(daemon);
+}
+
+#[derive(Debug)]
+enum Rm {
+    Literal(&'static str),
+    Glob(&'static str),
+}
+
+impl Rm {
+    /// Run `lokr rm` on `archive`; update `model` by the rules. Returns stdout and the number of
+    /// entries the model says were removed (which must be more than none).
+    fn apply(&self, env: &Env, archive: &Path, password: &str, model: &mut Model) -> (String, usize) {
+        let doomed: Vec<String> = model
+            .entries()
+            .keys()
+            .filter(|name| match self {
+                Rm::Literal(subtree) => name.as_str() == *subtree || name.starts_with(&format!("{subtree}/")),
+                Rm::Glob(pattern) => glob_selects_with_subtree(pattern, name),
+            })
+            .cloned()
+            .collect();
+        assert!(!doomed.is_empty(), "{self:?} selects nothing in the model");
+        for name in &doomed {
+            model.remove(name);
+        }
+        let archive = archive.display().to_string();
+        let args: Vec<&str> = match self {
+            Rm::Literal(name) => vec!["rm", &archive, name],
+            Rm::Glob(pattern) => vec!["rm", "--glob", &archive, pattern],
+        };
+        (lokr_ok(env, &args, &line(password)), doomed.len())
+    }
+}
+
+/// Whether `dir/<file pattern>` selects `name`: same directory, visible, and the file part fits
+/// (`*` any run of characters, `?` one). Only the shapes this test uses: one wildcard in the file
+/// part. No pattern here matches a directory, so no subtree pulls in more than the name itself.
+fn glob_selects_with_subtree(pattern: &str, name: &str) -> bool {
+    let (dir, file) = pattern.rsplit_once('/').expect("a dir and a file part");
+    let Some((name_dir, name_file)) = name.rsplit_once('/') else {
+        return false;
+    };
+    if name_dir != dir || name_file.starts_with('.') {
+        return false;
+    }
+    let (head, tail) = file.split_once(['*', '?']).expect("a wildcard");
+    if file.contains('*') {
+        name_file.starts_with(head) && name_file.ends_with(tail) && name_file.len() >= head.len() + tail.len()
+    } else {
+        name_file.len() == head.len() + 1 + tail.len() && name_file.starts_with(head) && name_file.ends_with(tail)
+    }
 }

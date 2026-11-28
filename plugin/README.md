@@ -7,6 +7,7 @@ Skills:
 - `lokr:add` - move files into an archive; the sources are deleted after verification
 - `lokr:checkout` - decrypt an archive to tmpfs to read or edit it, then check it back in
 - `lokr:merge` - dedupe-merge one archive into another
+- `lokr:rm` - remove entries from an archive; confirm the names first, and never retry blindly after `durability not confirmed`
 - `lokr:status` - show unlocked archives, checkouts and watchers, and hand off a password the daemon lacks
 
 ## Password rule (every skill)
