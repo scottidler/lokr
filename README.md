@@ -46,6 +46,7 @@ global: --password-stdin, --config <FILE>
 - If the archive was written but the directory fsync failed, every source is kept and `lokr add` exits 1 with `archive written, durability not confirmed`.
 - Deletes are direct unlinks. They are not `rkvr`, and there is no secure overwrite: it does not work on SSD or journaled ext4.
 - lokr writes only to archives it accepts: an encrypted header and AES with a key-derivation cost of 2^19 or more on every block. Anything else is refused by name.
+- Each archive gets a `<archive>.lokr-lock` file beside it, the per-archive write lock. It is empty and permanent; leave it.
 
 **checkout.** Extracts to `$XDG_RUNTIME_DIR/lokr/checkouts/<id>/` (tmpfs). It prints only the directory on stdout, so `cd "$(lokr checkout x.7z)"` works. The id, the expiry and the durability line go to stderr. `--for` takes a humantime duration (`30m`, `2h 30m`); the default comes from the config. A failed extract removes the partial directory and exits 1.
 
@@ -59,7 +60,7 @@ global: --password-stdin, --config <FILE>
 - With two different passwords you are prompted at most twice, once per archive.
 - Decrypted SRC entries are staged under `$XDG_RUNTIME_DIR/lokr/merge/` (tmpfs) and removed when the merge ends.
 
-**unlock.** Hands the daemon a key without doing an operation. This is how a watch archive gets its key.
+**unlock.** Hands the daemon a key without doing an operation. This is how a watch archive gets its key. It also works for an archive that does not exist yet: the key is cached and used when the archive is created. With `--password-stdin` that is one unconfirmed line, so a typo becomes the new archive's password.
 
 **status.** Lists unlocked archives (names only), checkouts with expiry and an `(unsaved edits)` flag, and watchers with an active or inactive state.
 
@@ -119,6 +120,10 @@ Expiry is not a guarantee either:
 - If the archive was deleted or moved while checked out, write-back recreates it at the old path holding only the edited and new files.
 
 Run `lokr checkin <id>` when you are done editing.
+
+## Claude Code plugin
+
+`plugin/` is a Claude Code plugin with four skills that drive this CLI: `lokr:add`, `lokr:checkout`, `lokr:merge` and `lokr:status`. Its one hard rule: the agent never handles a lokr password. When the daemon lacks a key, the agent asks you to run `lokr unlock <archive>` in your own terminal. See `plugin/README.md`.
 
 ## Build and test
 

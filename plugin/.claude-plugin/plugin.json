@@ -1,0 +1,18 @@
+{
+  "name": "lokr",
+  "description": "Drive the lokr encrypted 7z locker: archive files into AES-256 7z archives (sources deleted after verification), check an archive out to tmpfs to read or edit it, merge archives, and inspect the daemon's keys, checkouts and watchers",
+  "author": {
+    "name": "Scott Idler"
+  },
+  "keywords": [
+    "lokr",
+    "7z",
+    "encrypt",
+    "archive",
+    "checkout",
+    "checkin",
+    "merge",
+    "vault",
+    "secrets"
+  ]
+}
