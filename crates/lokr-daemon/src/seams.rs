@@ -1,5 +1,6 @@
 //! Failure-injection seams for `add` (the engine's write hooks plus two points in the source
-//! delete) and `checkout` (a point after each extracted file), and the clock checkouts expire by.
+//! delete) and `checkout` (a point after each extracted file and one before the checkout is
+//! registered), and the clock checkouts expire by.
 //! Production passes [`AddSeams::none`], [`CheckoutSeams::none`] and the system clock. The
 //! `test-seams` cargo feature, enabled only by the `lokr` package's dev-dependency, compiles in
 //! the env readers: the end-to-end tests point `LOKR_TEST_SEAM_HOOK` at a script the daemon runs
@@ -127,26 +128,29 @@ pub const SEAM_HOOK_ENV: &str = "LOKR_TEST_SEAM_HOOK";
 pub const CLOCK_ENV: &str = "LOKR_TEST_CLOCK";
 
 /// Run the script named by `LOKR_TEST_SEAM_HOOK` as `<script> extract-entry <file>` after each
-/// file a checkout extracts. A non-zero exit fails the extract.
+/// file a checkout extracts, and as `<script> before-track <dir>` after the extract, with the
+/// archive lock held, before the checkout is registered. A non-zero exit fails the create.
 #[cfg(feature = "test-seams")]
 pub fn checkout_seams_from_env() -> CheckoutSeams {
     let Some(script) = std::env::var_os(SEAM_HOOK_ENV) else {
         return CheckoutSeams::none();
     };
+    let run = move |point: &'static str| {
+        let script = script.clone();
+        move |path: &Path| -> io::Result<()> {
+            let status = std::process::Command::new(&script).arg(point).arg(path).status()?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!("seam {point} exited {status}")))
+            }
+        }
+    };
     CheckoutSeams {
         extract: lokr_core::engine::ExtractHooks {
-            after_entry: Some(Box::new(move |file| {
-                let status = std::process::Command::new(&script)
-                    .arg("extract-entry")
-                    .arg(file)
-                    .status()?;
-                if status.success() {
-                    Ok(())
-                } else {
-                    Err(io::Error::other(format!("seam extract-entry exited {status}")))
-                }
-            })),
+            after_entry: Some(Box::new(run("extract-entry"))),
         },
+        before_track: Some(Box::new(run("before-track"))),
     }
 }
 

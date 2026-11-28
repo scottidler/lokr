@@ -3,7 +3,9 @@
 //!
 //! - Create: extract into a fresh 0700 dir, then write the manifest. A failed extract (a full
 //!   tmpfs, say) removes the partial dir; the id is handed out only once the manifest exists, so a
-//!   half checkout never exists.
+//!   half checkout never exists. The archive lock is held from before the extract until the
+//!   checkout is registered, so `rm`'s live-checkout check (under the same lock) sees either a
+//!   registered checkout or none that has started.
 //! - Settle (expiry and `checkin`): edited and new files are written back under the checkout
 //!   collision rule; files the archive holds are unlinked; deleted files never shrink the archive;
 //!   then the dir and the manifest are removed. With no key, only the unchanged files go.
@@ -18,6 +20,7 @@ pub mod manifest;
 pub mod tree;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::{self, DirBuilder};
 use std::io::{self, Read};
 use std::os::unix::fs::DirBuilderExt;
@@ -26,7 +29,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use eyre::{Context, Result, bail, eyre};
-use lokr_core::engine::{self, ArchiveKey, ExtractHooks, Publish, WriteBackAction, WriteBackFile, WriteHooks};
+use lokr_core::engine::{
+    self, ArchiveKey, ExtractHooks, PathHook, Publish, WriteBackAction, WriteBackFile, WriteHooks,
+};
 use lokr_ipc::{CheckoutInfo, SavedAs};
 use tokio::sync::Notify;
 
@@ -110,9 +115,22 @@ struct State {
 }
 
 /// Test-only failure injection for checkouts. Production passes [`CheckoutSeams::none`].
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct CheckoutSeams {
     pub extract: ExtractHooks,
+    /// Runs on the checkout dir after the extract, before the manifest is written and the
+    /// checkout registered, with the archive lock held. A test pauses here; an error fails the
+    /// create.
+    pub before_track: Option<PathHook>,
+}
+
+impl fmt::Debug for CheckoutSeams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CheckoutSeams")
+            .field("extract", &self.extract)
+            .field("before_track", &self.before_track.is_some())
+            .finish()
+    }
 }
 
 impl CheckoutSeams {
@@ -182,15 +200,25 @@ impl Checkouts {
         prepare_runtime_dir(&self.root, self.own_uid)
     }
 
-    /// Decrypt `archive` into a new checkout that expires after `duration`. The deadline is
-    /// computed and checked first, so a duration out of range fails before any plaintext exists.
+    /// Decrypt `archive` (an archive identity) into a new checkout that expires after
+    /// `duration`. The deadline is computed and checked first, so a duration out of range fails
+    /// before any plaintext exists. The archive lock is held from before the extract until the
+    /// checkout is registered.
     pub fn create(&self, archive: &Path, key: &ArchiveKey, duration: Duration) -> Result<Manifest> {
         log::debug!("create: {} for {duration:?}", archive.display());
         let expires_at = deadline(self.clock.now(), duration)?;
         self.ensure_root()?;
+        engine::with_archive_lock(archive, || Ok(self.create_locked(archive, key, expires_at)))?
+    }
+
+    /// [`Checkouts::create`] while holding the archive lock.
+    fn create_locked(&self, archive: &Path, key: &ArchiveKey, expires_at: SystemTime) -> Result<Manifest> {
         let (id, dir) = self.make_dir()?;
         let made = (|| -> Result<Manifest> {
             let extracted = engine::extract(archive, key, &dir, &self.seams.extract)?;
+            if let Some(hook) = &self.seams.before_track {
+                hook(&dir).with_context(|| format!("checkout seam before-track on {}", dir.display()))?;
+            }
             let manifest = Manifest {
                 id: id.clone(),
                 archive: archive.to_path_buf(),
@@ -340,6 +368,17 @@ impl Checkouts {
                 true
             }
         })
+    }
+
+    /// Ids of the live checkouts of `archive` (an archive identity), sorted.
+    pub fn live_of(&self, archive: &Path) -> Result<Vec<String>> {
+        Ok(self
+            .state()?
+            .live
+            .values()
+            .filter(|t| t.manifest.archive == archive)
+            .map(|t| t.manifest.id.clone())
+            .collect())
     }
 
     /// One line per live checkout, for `lokr status`. Hashes the checkout files: run it on a

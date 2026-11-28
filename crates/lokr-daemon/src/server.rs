@@ -6,9 +6,12 @@
 //!   read into one zeroed, never-reallocated `Zeroizing` buffer, because an `Unlock` line holds a
 //!   password.
 //! - Every connection is its own task, and archive work (the KDF of `Unlock`, key probing, `add`,
-//!   `checkout`, `checkin`, `merge`, and hashing checkouts for `status`) runs on a blocking worker, so the
-//!   accept loop and `status` answer during a long operation.
+//!   `checkout`, `checkin`, `merge`, `rm`, and hashing checkouts for `status`) runs on a blocking
+//!   worker, so the accept loop and `status` answer during a long operation.
+//! - Every `Response::Error` is logged at warn with the request kind and its archive (or
+//!   checkout id), never a password: a failed operation leaves a line in the daemon log.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::os::fd::AsFd;
 use std::path::PathBuf;
@@ -31,6 +34,7 @@ use crate::custody::{self, KeyResolution, SourceKey, lock_keys};
 use crate::destination::check_archive_destination;
 use crate::keystore::KeyStore;
 use crate::peer::PeerCredentials;
+use crate::remove::{NAME_PREVIEW_BYTES, Operands, preview};
 use crate::seams::AddSeams;
 use crate::watch::Watchers;
 use crate::{add, merge};
@@ -206,6 +210,7 @@ async fn write_response(stream: &mut UnixStream, response: &Response, timeout: D
 
 async fn handle(daemon: &Arc<Daemon>, request: Request) -> Response {
     log::debug!("{}", request_log_line(&request));
+    let subject = request_subject(&request);
     let outcome = match request {
         Request::Status => on_worker(daemon, status).await,
         Request::Unlock { archive, password } => {
@@ -228,10 +233,34 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Response {
         }
         Request::Checkin { id } => on_worker(daemon, move |daemon| checkin(daemon, &id)).await,
         Request::Merge { src, dst } => on_worker(daemon, move |daemon| merge(daemon, &src, &dst)).await,
+        Request::Remove { archive, names, glob } => {
+            on_worker(daemon, move |daemon| remove(daemon, &archive, &names, glob)).await
+        }
     };
-    outcome.unwrap_or_else(|e| Response::Error {
-        message: format!("{e:#}"),
+    outcome.unwrap_or_else(|e| {
+        let message = format!("{e:#}");
+        log::warn!("{}", error_log_line(&subject, &message));
+        Response::Error { message }
     })
+}
+
+/// What a request acts on, for its error log line: the kind, and the archive (or checkout id). No
+/// request field that can hold a password is ever read here.
+pub fn request_subject(request: &Request) -> String {
+    match request {
+        Request::Unlock { archive, .. } => format!("unlock {archive}"),
+        Request::Add { archive, .. } => format!("add {archive}"),
+        Request::Checkout { archive, .. } => format!("checkout {archive}"),
+        Request::Checkin { id } => format!("checkin {id}"),
+        Request::Merge { src, dst } => format!("merge {src} into {dst}"),
+        Request::Remove { archive, .. } => format!("rm {archive}"),
+        Request::Status => "status".to_string(),
+    }
+}
+
+/// The warn line for a request that ended in `Response::Error`.
+pub fn error_log_line(subject: &str, message: &str) -> String {
+    format!("{subject} failed: {message}")
 }
 
 fn status(daemon: &Daemon) -> Result<Response> {
@@ -416,6 +445,65 @@ fn merge(daemon: &Daemon, src: &str, dst: &str) -> Result<Response> {
             added,
             deduped,
             renamed: saved_as,
+        },
+    })
+}
+
+/// Everything that can fail without a key fails first: a bad destination, a refused operand, a
+/// missing archive, a plaintext header. Then the key. Then, under the archive lock, the
+/// live-checkout check and the operand matching (the selector), then the write. A checkout either
+/// registered before the check, or starts after the write published.
+fn remove(daemon: &Daemon, archive: &str, names: &[String], glob: bool) -> Result<Response> {
+    let identity = custody::identity_of(archive)?;
+    check_archive_destination(&identity, &daemon.runtime_dir)?;
+    let operands = Operands::parse(names, glob)?;
+    if !identity.is_file() {
+        bail!("no archive at {}", identity.display());
+    }
+    if !engine::header_is_encrypted(&identity)? {
+        bail!(
+            "{} has a plaintext header; lokr does not write to it",
+            identity.display()
+        );
+    }
+    let key = match custody::resolve_key(&daemon.keys, &identity)? {
+        KeyResolution::Ready(key) => key,
+        KeyResolution::NeedPassword { create } => {
+            return Ok(Response::NeedPassword {
+                archive: identity.display().to_string(),
+                create,
+            });
+        }
+    };
+    let select = |entries: &[engine::EntryInfo]| -> Result<BTreeSet<String>> {
+        let live = daemon.checkouts.live_of(&identity)?;
+        if !live.is_empty() {
+            bail!(
+                "{} has a live checkout ({}); check it in first",
+                identity.display(),
+                live.join(", ")
+            );
+        }
+        Ok(operands.select(&identity, entries)?)
+    };
+    let report = engine::remove(&identity, &key, select, &WriteHooks::none())?;
+    if let Publish::PublishedUncertain { error } = &report.publish {
+        bail!("archive written, durability not confirmed: {error}");
+    }
+    let (listed, more) = preview(&report.removed, NAME_PREVIEW_BYTES);
+    log::info!(
+        "remove: {}: removed {} ({} decoded, {} raw-copied, {} dropped blocks)",
+        identity.display(),
+        report.removed.len(),
+        report.source_blocks_decoded,
+        report.raw_copied_blocks,
+        report.dropped_blocks
+    );
+    Ok(Response::Ok {
+        result: OpResult::Removed {
+            removed: u64::try_from(report.removed.len()).unwrap_or(u64::MAX),
+            names: listed,
+            more,
         },
     })
 }

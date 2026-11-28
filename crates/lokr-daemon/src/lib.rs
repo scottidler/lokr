@@ -1,5 +1,6 @@
 //! lokr-daemon: socket server, KeyStore, hardening (Phase 3), `add` (Phase 4), checkouts and
-//! their expiry (Phase 5), `merge` (Phase 6), and the folder watchers (Phase 7).
+//! their expiry (Phase 5), `merge` (Phase 6), the folder watchers (Phase 7), and `rm`'s operand
+//! matching.
 
 #![deny(clippy::unwrap_used)]
 
@@ -12,6 +13,7 @@ pub mod instance;
 pub mod keystore;
 pub mod merge;
 pub mod peer;
+pub mod remove;
 pub mod seams;
 pub mod server;
 pub mod watch;

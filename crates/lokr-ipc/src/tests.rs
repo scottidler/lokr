@@ -45,6 +45,16 @@ fn every_request_round_trips() {
         src: "/s.7z".into(),
         dst: "/d.7z".into(),
     });
+    roundtrip_request(Request::Remove {
+        archive: "/a.7z".into(),
+        names: vec!["docs".into(), "report[1].pdf".into()],
+        glob: false,
+    });
+    roundtrip_request(Request::Remove {
+        archive: "/a.7z".into(),
+        names: vec!["*.pdf".into()],
+        glob: true,
+    });
     roundtrip_request(Request::Status);
 }
 
@@ -90,6 +100,13 @@ fn every_response_round_trips() {
                 name: "a.pdf".into(),
                 saved_as: "a.lokr-0123abcd.pdf".into(),
             }],
+        },
+    });
+    roundtrip_response(Response::Ok {
+        result: OpResult::Removed {
+            removed: 3,
+            names: vec!["a.pdf".into(), "docs/b.pdf".into()],
+            more: 1,
         },
     });
     roundtrip_response(Response::Ok {
@@ -174,6 +191,31 @@ fn unlock_debug_is_redacted() {
     assert!(shown.contains("/a.7z"));
     let pretty = format!("{request:#?}");
     assert!(!pretty.contains("hunter2-secret"), "{pretty}");
+}
+
+#[test]
+fn remove_debug_shows_every_field() {
+    let request = Request::Remove {
+        archive: "/a.7z".into(),
+        names: vec!["docs".into()],
+        glob: true,
+    };
+    let shown = format!("{request:?}");
+    assert_eq!(shown, r#"Remove { archive: "/a.7z", names: ["docs"], glob: true }"#);
+}
+
+#[test]
+fn remove_wire_shape_is_tagged() {
+    let line = encode_line(Request::Remove {
+        archive: "/a.7z".into(),
+        names: vec!["x".into()],
+        glob: false,
+    })
+    .unwrap();
+    assert_eq!(
+        line,
+        "{\"version\":1,\"type\":\"remove\",\"archive\":\"/a.7z\",\"names\":[\"x\"],\"glob\":false}\n"
+    );
 }
 
 #[test]

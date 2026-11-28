@@ -103,6 +103,7 @@ fn failed_extract_removes_the_partial_dir() {
         extract: ExtractHooks {
             after_entry: Some(Box::new(|_| Err(io::Error::other("No space left on device")))),
         },
+        ..CheckoutSeams::none()
     });
     let err = checkouts
         .create(&fx.archive(), &key(), Duration::from_secs(60))
@@ -110,6 +111,117 @@ fn failed_extract_removes_the_partial_dir() {
     assert!(format!("{err:#}").contains("No space left on device"), "{err:#}");
     assert_eq!(fs::read_dir(checkouts.root()).unwrap().count(), 0);
     assert!(checkouts.is_empty().unwrap());
+}
+
+#[test]
+fn live_of_lists_only_that_archives_checkouts() {
+    let fx = Fixture::new();
+    let other = fx.root().join("other.7z");
+    add(
+        &other,
+        &key(),
+        vec![NewEntry::File {
+            name: "o.txt".to_string(),
+            source: EntrySource::Bytes(b"oscar".to_vec()),
+        }],
+        &WriteHooks::none(),
+    )
+    .unwrap();
+    let checkouts = fx.checkouts();
+    assert!(checkouts.live_of(&fx.archive()).unwrap().is_empty());
+    let first = checkouts
+        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let second = checkouts
+        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let elsewhere = checkouts.create(&other, &key(), Duration::from_secs(60)).unwrap();
+    let mut expected = vec![first.id.clone(), second.id];
+    expected.sort();
+    assert_eq!(checkouts.live_of(&fx.archive()).unwrap(), expected);
+    assert_eq!(checkouts.live_of(&other).unwrap(), [elsewhere.id]);
+    assert_eq!(
+        checkouts.settle(&first.id, Some(&key()), SettleMode::Finish).unwrap(),
+        Settled::CheckedIn {
+            written: 0,
+            saved_as: Vec::new()
+        }
+    );
+    assert_eq!(
+        checkouts.live_of(&fx.archive()).unwrap().len(),
+        1,
+        "a checked-in checkout is not live"
+    );
+}
+
+/// `rm`'s live-checkout check runs under the archive lock, so a checkout must hold that lock from
+/// before its extract until it is registered: a second locker waits through the whole window.
+#[test]
+fn create_holds_the_archive_lock_until_the_checkout_is_registered() {
+    use std::sync::mpsc;
+    let fx = Fixture::new();
+    let (paused_tx, paused_rx) = mpsc::channel::<()>();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let resume_rx = Mutex::new(resume_rx);
+    let checkouts = Arc::new(fx.checkouts().with_seams(CheckoutSeams {
+        before_track: Some(Box::new(move |_| {
+            paused_tx.send(()).unwrap();
+            resume_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(io::Error::other)
+        })),
+        ..CheckoutSeams::none()
+    }));
+    let creator = {
+        let (checkouts, archive) = (Arc::clone(&checkouts), fx.archive());
+        std::thread::spawn(move || checkouts.create(&archive, &key(), Duration::from_secs(60)).unwrap())
+    };
+    paused_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (locked_tx, locked_rx) = mpsc::channel::<Vec<String>>();
+    let locker = {
+        let (checkouts, archive) = (Arc::clone(&checkouts), fx.archive());
+        std::thread::spawn(move || {
+            engine::with_archive_lock(&archive, || {
+                locked_tx.send(checkouts.live_of(&archive).unwrap()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        })
+    };
+    assert!(
+        locked_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the archive lock was free while a checkout was between extract and registration"
+    );
+    resume_tx.send(()).unwrap();
+    let manifest = creator.join().unwrap();
+    assert_eq!(
+        locked_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+        [manifest.id],
+        "the waiting locker sees the checkout registered"
+    );
+    locker.join().unwrap();
+}
+
+#[test]
+fn a_failing_before_track_seam_leaves_no_checkout() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts().with_seams(CheckoutSeams {
+        before_track: Some(Box::new(|_| Err(io::Error::other("paused too long")))),
+        ..CheckoutSeams::none()
+    });
+    let err = checkouts
+        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("paused too long"), "{err:#}");
+    assert_eq!(
+        fs::read_dir(checkouts.root()).unwrap().count(),
+        0,
+        "no dir, no manifest"
+    );
+    assert!(checkouts.is_empty().unwrap());
+    engine::with_archive_lock(&fx.archive(), || Ok(())).unwrap();
 }
 
 /// Audit round 3 finding 8: when the partial dir cannot be removed, the error says so and names
@@ -129,6 +241,7 @@ fn failed_extract_reports_a_partial_dir_it_could_not_remove() {
                 Err(io::Error::other("No space left on device"))
             })),
         },
+        ..CheckoutSeams::none()
     });
     let err = checkouts
         .create(&fx.archive(), &key(), Duration::from_secs(60))

@@ -59,6 +59,26 @@ fn password_never_logged() {
     assert!(!doc.exists(), "add did not delete its source");
     let added = env.work().join("added.7z");
 
+    // `rm` on an archive with no key: the daemon asks, the CLI prompts (stdin), unlocks, resends.
+    let rm_archive = env.make_archive("rm.7z", PASSWORD);
+    let rm_args = ["--password-stdin", "rm", "rm.7z", "statement.pdf"];
+    let out = env.lokr(&rm_args, &format!("{PASSWORD}\n"));
+    assert!(out.status.success(), "rm: {}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        format!("{}: removed 1\n  statement.pdf\n", rm_archive.display())
+    );
+    // A refused rm, and a refused unlock that carried the password: each `Response::Error` is
+    // logged at warn, the password never.
+    let out = env.lokr(&rm_args, &format!("{PASSWORD}\n"));
+    assert_eq!(out.status.code(), Some(1), "second rm: {}", text(&out.stdout));
+    let nowhere = env.work().join("no-such-dir").join("box.7z");
+    let out = env.lokr(
+        &["--password-stdin", "unlock", &nowhere.display().to_string()],
+        &format!("{PASSWORD}\n"),
+    );
+    assert_eq!(out.status.code(), Some(1), "unlock nowhere: {}", text(&out.stdout));
+
     let status = env.lokr(&["status"], "");
     assert!(status.status.success(), "status: {}", text(&status.stderr));
     let shown = text(&status.stdout);
@@ -85,6 +105,23 @@ fn password_never_logged() {
             contains(bytes, line.as_bytes()) && contains(bytes, b"<redacted>"),
             "{name} has no redacted {line:?}:\n{}",
             text(bytes)
+        );
+    }
+    // The rm ran at this level too, and both refusals left a warn line naming kind and archive.
+    let (_, daemon_log) = logs
+        .iter()
+        .find(|(path, _)| path.ends_with("lokr-daemon.log"))
+        .expect("no lokr-daemon.log");
+    let rm_shown = rm_archive.display().to_string();
+    for line in [
+        "request: Remove".to_string(),
+        format!("rm {rm_shown} failed: statement.pdf matches no entry in {rm_shown}"),
+        format!("unlock {} failed: cannot resolve archive", nowhere.display()),
+    ] {
+        assert!(
+            contains(daemon_log, line.as_bytes()),
+            "lokr-daemon.log has no {line:?}:\n{}",
+            text(daemon_log)
         );
     }
     // The add ran at this level too: its request is in both logs.

@@ -466,3 +466,115 @@ async fn merge_into_itself_or_a_missing_archive_fails_before_a_password() {
     assert!(missing.contains("no archive at"), "{missing}");
     drop(dir);
 }
+
+fn make_archive(path: &std::path::Path, entries: &[&str]) {
+    let entries = entries
+        .iter()
+        .map(|name| lokr_core::engine::NewEntry::File {
+            name: name.to_string(),
+            source: lokr_core::engine::EntrySource::Bytes(name.as_bytes().to_vec()),
+        })
+        .collect();
+    lokr_core::engine::add(
+        path,
+        &lokr_core::engine::ArchiveKey::new(PW).unwrap(),
+        entries,
+        &WriteHooks::none(),
+    )
+    .unwrap();
+}
+
+fn remove_request(archive: &std::path::Path, names: &[&str], glob: bool) -> Request {
+    Request::Remove {
+        archive: archive.display().to_string(),
+        names: names.iter().map(|s| s.to_string()).collect(),
+        glob,
+    }
+}
+
+#[tokio::test]
+async fn remove_asks_for_a_password_then_removes_and_lists() {
+    let (dir, real) = scratch();
+    let archive = real.join("box.7z");
+    make_archive(&archive, &["docs/a.txt", "docs/b.txt", "keep.txt"]);
+    let d = daemon();
+    let rm = remove_request(&archive, &["docs"], false);
+    assert_eq!(
+        exchange(&d, rm.clone()).await,
+        Response::NeedPassword {
+            archive: archive.display().to_string(),
+            create: false
+        }
+    );
+    exchange(&d, unlock_request(&archive)).await;
+    assert_eq!(
+        exchange(&d, rm.clone()).await,
+        Response::Ok {
+            result: OpResult::Removed {
+                removed: 2,
+                names: vec!["docs/a.txt".into(), "docs/b.txt".into()],
+                more: 0,
+            }
+        }
+    );
+    let message = error_message(exchange(&d, rm).await);
+    assert_eq!(message, format!("docs matches no entry in {}", archive.display()));
+    drop(dir);
+}
+
+#[tokio::test]
+async fn remove_refusals_that_need_no_key_come_before_a_password() {
+    let (dir, real) = scratch();
+    let d = daemon();
+    let missing = real.join("none.7z");
+    let message = error_message(exchange(&d, remove_request(&missing, &["a"], false)).await);
+    assert_eq!(message, format!("no archive at {}", missing.display()));
+
+    let archive = real.join("box.7z");
+    make_archive(&archive, &["a.txt"]);
+    let message = error_message(exchange(&d, remove_request(&archive, &["a/../b"], false)).await);
+    assert_eq!(message, "a/../b is not a valid entry name: it has a `..` segment");
+
+    let plain = real.join("plain.7z");
+    let mut writer = sevenz_rust2::ArchiveWriter::create(&plain).unwrap();
+    writer
+        .push_archive_entry(sevenz_rust2::ArchiveEntry::new_file("a.txt"), Some(&b"alpha"[..]))
+        .unwrap();
+    writer.finish().unwrap();
+    let message = error_message(exchange(&d, remove_request(&plain, &["a.txt"], false)).await);
+    assert_eq!(
+        message,
+        format!("{} has a plaintext header; lokr does not write to it", plain.display())
+    );
+    assert!(unlocked(&d).is_empty(), "no refusal asked for a key");
+    drop(dir);
+}
+
+#[test]
+fn request_subject_names_kind_and_archive_never_a_password() {
+    let unlock = Request::Unlock {
+        archive: "/a.7z".into(),
+        password: Zeroizing::new("hunter2-secret".to_string()),
+    };
+    assert_eq!(request_subject(&unlock), "unlock /a.7z");
+    assert_eq!(
+        request_subject(&remove_request(std::path::Path::new("/b.7z"), &["x"], true)),
+        "rm /b.7z"
+    );
+    assert_eq!(
+        request_subject(&Request::Merge {
+            src: "/s.7z".into(),
+            dst: "/d.7z".into()
+        }),
+        "merge /s.7z into /d.7z"
+    );
+    assert_eq!(
+        request_subject(&Request::Checkin { id: "0123abcd".into() }),
+        "checkin 0123abcd"
+    );
+    assert_eq!(request_subject(&Request::Status), "status");
+    assert_eq!(
+        error_log_line("rm /b.7z", "x matches no entry in /b.7z"),
+        "rm /b.7z failed: x matches no entry in /b.7z"
+    );
+}

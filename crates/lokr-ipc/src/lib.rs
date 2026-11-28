@@ -44,6 +44,13 @@ pub enum Request {
         src: String,
         dst: String,
     },
+    Remove {
+        archive: String,
+        /// Operands as typed; the daemon normalizes and matches them.
+        names: Vec<String>,
+        /// Every operand is a glob pattern; otherwise every operand is a literal name.
+        glob: bool,
+    },
     Status,
 }
 
@@ -77,6 +84,12 @@ impl fmt::Debug for Request {
                 .finish(),
             Request::Checkin { id } => f.debug_struct("Checkin").field("id", id).finish(),
             Request::Merge { src, dst } => f.debug_struct("Merge").field("src", src).field("dst", dst).finish(),
+            Request::Remove { archive, names, glob } => f
+                .debug_struct("Remove")
+                .field("archive", archive)
+                .field("names", names)
+                .field("glob", glob)
+                .finish(),
             Request::Status => f.write_str("Status"),
         }
     }
@@ -122,6 +135,14 @@ pub enum OpResult {
         deduped: u32,
         /// SRC entries whose name holds other content in DST, added under the keep-both name.
         renamed: Vec<SavedAs>,
+    },
+    Removed {
+        /// Entries removed.
+        removed: u64,
+        /// The removed names, sorted, up to a cap on their encoded size.
+        names: Vec<String>,
+        /// Removed names past the cap, not listed.
+        more: u64,
     },
     Status(StatusReport),
 }

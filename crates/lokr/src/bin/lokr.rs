@@ -49,6 +49,17 @@ enum Command {
     Checkin { id: String },
     /// Dedupe-merge SRC into DST
     Merge { src: PathBuf, dst: PathBuf },
+    /// Remove entries from an archive; a directory takes its subtree
+    Rm {
+        archive: PathBuf,
+        /// Entry names, taken literally; with --glob, glob patterns
+        #[arg(required = true, value_name = "NAME|PATTERN")]
+        names: Vec<String>,
+        /// Treat every operand as a glob pattern (`*` and `?` stay within one path segment, `**`
+        /// spans segments; a hidden segment needs a literal `.`)
+        #[arg(long)]
+        glob: bool,
+    },
     /// Hand the daemon the password for an archive without doing an operation
     Unlock { archive: PathBuf },
     /// Show unlocked archives, checkouts and watchers
@@ -62,6 +73,7 @@ impl Command {
             Command::Checkout { .. } => "checkout",
             Command::Checkin { .. } => "checkin",
             Command::Merge { .. } => "merge",
+            Command::Rm { .. } => "rm",
             Command::Unlock { .. } => "unlock",
             Command::Status => "status",
         }
@@ -105,6 +117,11 @@ fn main() -> Result<()> {
             let mut transport = transport()?;
             let mut passwords = password_source(cli.password_stdin)?;
             cmd_merge(&mut transport, passwords.as_mut(), src, dst)
+        }
+        Command::Rm { archive, names, glob } => {
+            let mut transport = transport()?;
+            let mut passwords = password_source(cli.password_stdin)?;
+            cmd_rm(&mut transport, passwords.as_mut(), archive, names, *glob)
         }
     }
 }
@@ -261,6 +278,33 @@ fn cmd_merge(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource, 
             Ok(())
         }
         other => bail!("unexpected response to merge: {other:?}"),
+    }
+}
+
+/// Operands go out as typed: the CLI never expands them, and the daemon classifies them by
+/// `--glob` alone. The removed names are listed, control characters escaped.
+fn cmd_rm(
+    transport: &mut dyn Transport,
+    passwords: &mut dyn PasswordSource,
+    archive: &Path,
+    names: &[String],
+    glob: bool,
+) -> Result<()> {
+    let archive = std::path::absolute(archive).with_context(|| format!("cannot resolve {}", archive.display()))?;
+    let request = Request::Remove {
+        archive: utf8(&archive)?,
+        names: names.to_vec(),
+        glob,
+    };
+    match client::request_with_password(transport, passwords, &request)? {
+        OpResult::Removed { removed, names, more } => {
+            print!(
+                "{}",
+                lokr::removed::render(&archive.display().to_string(), removed, &names, more)
+            );
+            Ok(())
+        }
+        other => bail!("unexpected response to rm: {other:?}"),
     }
 }
 
