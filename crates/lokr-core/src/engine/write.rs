@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Cursor, Read};
+use std::io::{self, BufWriter, Cursor, Read};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -324,7 +324,7 @@ fn build_verified(
         }
         None => NEW_ARCHIVE_MODE,
     };
-    let file = create_temp(temp, mode)?;
+    let file = BufWriter::with_capacity(TEMP_WRITE_BUFFER, create_temp(temp, mode)?);
     let crypto = WriteCrypto::new(key);
     let mut writer = ArchiveWriter::new(file).map_err(encode)?;
     writer.set_content_methods(crypto.content_methods());
@@ -475,7 +475,9 @@ fn build_verified(
     writer.set_content_methods(crypto.content_methods());
     let file = writer
         .finish()
-        .map_err(|e| EngineError::io("cannot finish temp archive", temp, e))?;
+        .map_err(|e| EngineError::io("cannot finish temp archive", temp, e))?
+        .into_inner()
+        .map_err(|e| EngineError::io("cannot flush temp archive", temp, e.into_error()))?;
     file.sync_all()
         .map_err(|e| EngineError::io("cannot fsync temp archive", temp, e))?;
     drop(file);
@@ -618,6 +620,12 @@ fn empty_file_entry(mut entry: ArchiveEntry) -> ArchiveEntry {
     entry.is_directory = false;
     entry
 }
+
+/// The temp archive is written through this buffer. The encoder writes in pieces of about 125
+/// bytes; unbuffered, each piece is a syscall and an inotify modify event. A watch whose archive
+/// sits in its own watched dir queued every one of those events while its thread ran the add:
+/// 538,266 events and about 290 MiB of daemon memory for one 64 MiB batch (the stress suite).
+const TEMP_WRITE_BUFFER: usize = 1024 * 1024;
 
 /// Create the temp archive exclusively. A leftover temp of this pid is stale (the caller holds the
 /// archive lock), so it is removed first.

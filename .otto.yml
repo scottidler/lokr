@@ -284,6 +284,26 @@ tasks:
       7z i | head -n 3
       cargo test -p lokr-core --test interop -- --ignored --test-threads=1
 
+  # The stress suite: every command at LOKR_STRESS_MIB-sized files, in release (NOT part of ci)
+  stress:
+    help: "Run every command on LOKR_STRESS_MIB-sized files (default 256, min 64) and 5,000 files, measuring daemon memory per step (NOT part of ci)"
+    bash: |
+      set -o pipefail
+      log=$(mktemp)
+      trap 'rm -f "$log"' EXIT
+      if ! cargo test --release -p lokr --test stress -- --ignored --test-threads=1 --nocapture 2>&1 | tee "$log"; then
+        echo "stress: the suite failed" >&2
+        exit 1
+      fi
+      # The release build still has test-seams and CARGO_BIN_EXE_lokr-daemon; a filter or a
+      # renamed test must not pass for a full run.
+      passed=$(sed -nE 's/^test result: ok\. ([0-9]+) passed.*/\1/p' "$log" | tail -n 1)
+      if [ "${passed:-0}" -lt 7 ]; then
+        echo "stress: ${passed:-0} tests ran; the suite has 7" >&2
+        exit 1
+      fi
+      echo "stress: ${passed} passed"
+
   # Full CI pipeline
   ci:
     help: "Full CI pipeline (lint + bloat + check + test)"

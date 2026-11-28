@@ -185,6 +185,7 @@ fn corpus_archive(root: &Path) -> (PathBuf, testdata::Model) {
                 name: name.clone(),
                 source: EntrySource::Bytes(bytes.clone()),
             },
+            ModelEntry::Generated(generated) => panic!("the default corpus holds no generated file: {generated:?}"),
         })
         .partition(|entry| entry.name().starts_with("corpus/sizes/8mib"));
     add(&archive, &key, early, &WriteHooks::none()).unwrap();

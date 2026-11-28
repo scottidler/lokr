@@ -7,6 +7,7 @@ Encrypted 7z locker: a CLI (`lokr`) plus a user daemon (`lokr-daemon`) over AES-
 ```bash
 otto ci          # lint, check, test (the gate)
 otto interop     # #[ignore] tests that shell out to system 7z 26.00
+otto stress      # on demand only, runs for hours: #[ignore] stress suite in release, 30-min video (LOKR_STRESS_MIB=3584), daemon memory per step; never a routine or release step
 otto install     # cargo install --path crates/lokr (both bins)
 ```
 

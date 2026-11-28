@@ -73,8 +73,9 @@ fn merged(src: &Model, dst: &Model) -> (Model, usize, usize, usize) {
                     out.dir(name.clone());
                     added += 1;
                 }
-                Some(ModelEntry::File(_)) => panic!("the lifecycle corpus puts no dir over a file: {name}"),
+                Some(_) => panic!("the lifecycle corpus puts no dir over a file: {name}"),
             },
+            ModelEntry::Generated(generated) => panic!("the lifecycle corpus holds no generated file: {generated:?}"),
             ModelEntry::File(bytes) => {
                 let sha = Sha256Digest::of(bytes);
                 let candidates = [
