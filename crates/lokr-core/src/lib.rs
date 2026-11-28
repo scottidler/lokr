@@ -13,5 +13,7 @@ pub mod logging;
 pub mod names;
 pub mod regular_file;
 pub mod runtime;
+#[cfg(feature = "testdata")]
+pub mod testdata;
 
 pub use config::Config;

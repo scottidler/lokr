@@ -4,16 +4,20 @@
 // Each test binary uses a different subset of the harness.
 #![allow(dead_code)]
 
+pub mod corpus;
+
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use lokr_core::engine::{self, ArchiveKey, EntrySource, NewEntry, WriteHooks};
+use nix::sys::resource::{Resource, rlim_t, setrlimit};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use tempfile::TempDir;
@@ -68,11 +72,17 @@ impl Env {
 
     /// Spawn `lokr-daemon` with extra environment, e.g. a test seam.
     pub fn spawn_daemon_process_with(&self, envs: &[(&str, &OsStr)]) -> Child {
-        self.spawn_daemon_process_custom(envs, &[])
+        self.spawn_daemon_process_custom(envs, &[], None)
     }
 
-    /// Spawn `lokr-daemon` with extra environment and with the variables in `removed` unset.
-    fn spawn_daemon_process_custom(&self, envs: &[(&str, &OsStr)], removed: &[&str]) -> Child {
+    /// Spawn `lokr-daemon` with extra environment, with the variables in `removed` unset, and,
+    /// when `nofile` is `(soft, hard)`, with that `RLIMIT_NOFILE` set in the child before exec.
+    fn spawn_daemon_process_custom(
+        &self,
+        envs: &[(&str, &OsStr)],
+        removed: &[&str],
+        nofile: Option<(rlim_t, rlim_t)>,
+    ) -> Child {
         let stderr = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -81,6 +91,13 @@ impl Env {
         let mut command = self.command(env!("CARGO_BIN_EXE_lokr-daemon"));
         for name in removed {
             command.env_remove(name);
+        }
+        if let Some((soft, hard)) = nofile {
+            // SAFETY: the closure runs in the forked child before exec and calls only setrlimit(2),
+            // which is async-signal-safe; it touches no lock and allocates nothing.
+            unsafe {
+                command.pre_exec(move || setrlimit(Resource::RLIMIT_NOFILE, soft, hard).map_err(std::io::Error::from));
+            }
         }
         command
             .envs(envs.iter().copied())
@@ -98,17 +115,28 @@ impl Env {
 
     /// [`Env::start_daemon`] with extra environment for the daemon.
     pub fn start_daemon_with(&self, envs: &[(&str, &OsStr)]) -> Daemon {
-        self.start_daemon_custom(envs, &[])
+        self.start_daemon_custom(envs, &[], None)
     }
 
     /// [`Env::start_daemon`] with `RUST_LOG` unset, as the systemd unit runs it.
     pub fn start_daemon_without_log_filter(&self) -> Daemon {
-        self.start_daemon_custom(&[], &["RUST_LOG"])
+        self.start_daemon_custom(&[], &["RUST_LOG"], None)
     }
 
-    fn start_daemon_custom(&self, envs: &[(&str, &OsStr)], removed: &[&str]) -> Daemon {
+    /// [`Env::start_daemon`] under an open-file limit of `soft` and `hard`, e.g. the systemd user
+    /// manager's 1024 and 524288.
+    pub fn start_daemon_with_nofile(&self, soft: rlim_t, hard: rlim_t) -> Daemon {
+        self.start_daemon_custom(&[], &[], Some((soft, hard)))
+    }
+
+    fn start_daemon_custom(
+        &self,
+        envs: &[(&str, &OsStr)],
+        removed: &[&str],
+        nofile: Option<(rlim_t, rlim_t)>,
+    ) -> Daemon {
         let mut daemon = Daemon {
-            child: Some(self.spawn_daemon_process_custom(envs, removed)),
+            child: Some(self.spawn_daemon_process_custom(envs, removed, nofile)),
         };
         let deadline = Instant::now() + STARTUP;
         while UnixStream::connect(self.socket()).is_err() {

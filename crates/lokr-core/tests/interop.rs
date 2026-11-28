@@ -11,6 +11,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use lokr_core::engine::{ArchiveKey, EntrySource, NewEntry, WriteHooks, add};
+use lokr_core::testdata::{self, ModelEntry};
 use tempfile::TempDir;
 
 const PASSWORD: &str = "interop password";
@@ -165,5 +166,42 @@ fn seven_zip_without_password_lists_no_entry_names() {
     assert!(!output.status.success(), "7z l without a password must fail:\n{shown}");
     for name in ENTRY_NAMES {
         assert!(!shown.contains(name), "{name} leaked without a password:\n{shown}");
+    }
+}
+
+/// The default corpus (boundary sizes up to 8 MiB, odd names, a 255-byte name, a 32-level path),
+/// written by lokr in two batches, extracted by 7-Zip and compared to the model byte for byte.
+#[test]
+#[ignore = "needs system 7z; run with `otto interop`"]
+fn seven_zip_extracts_every_entry_byte_identical() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let archive = root.join("corpus.7z");
+    let key = ArchiveKey::new(PASSWORD).unwrap();
+    let model = testdata::default_corpus();
+    let (late, early): (Vec<NewEntry>, Vec<NewEntry>) = model
+        .entries()
+        .iter()
+        .map(|(name, entry)| match entry {
+            ModelEntry::Dir => NewEntry::Dir { name: name.clone() },
+            ModelEntry::File(bytes) => NewEntry::File {
+                name: name.clone(),
+                source: EntrySource::Bytes(bytes.clone()),
+            },
+        })
+        .partition(|entry| entry.name().starts_with("corpus/sizes/8mib"));
+    add(&archive, &key, early, &WriteHooks::none()).unwrap();
+    let report = add(&archive, &key, late, &WriteHooks::none()).unwrap();
+    assert_eq!(report.raw_copied_blocks, 1);
+
+    let out = root.join("extracted");
+    fs::create_dir(&out).unwrap();
+    let output = seven_zip(&["x", &format!("-o{}", out.display())], &archive, Some(PASSWORD));
+    let shown = text(&output);
+    assert!(output.status.success(), "7z x failed:\n{shown}");
+    assert!(shown.contains("Everything is Ok"), "{shown}");
+    let found = testdata::read_tree(&out).unwrap();
+    if let Some(difference) = model.first_difference(&found) {
+        panic!("7z x of {} differs from the model: {difference}", archive.display());
     }
 }

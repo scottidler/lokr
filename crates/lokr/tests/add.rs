@@ -11,10 +11,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use common::{Daemon, Env, text};
+use common::{Daemon, Env, corpus, text};
 use lokr_core::digest::Sha256Digest;
 use lokr_core::engine::{self, ArchiveKey, EntryKind};
 use lokr_core::names;
+use lokr_core::testdata::{self, Model};
 
 const PASSWORD: &str = "Harbor-Lantern-5521-add";
 const SEAM_HOOK_ENV: &str = "LOKR_TEST_SEAM_HOOK";
@@ -554,5 +555,69 @@ fn add_absolute_path_under_cwd_is_stored_tar_style() {
     assert_eq!(names, expected);
     assert!(holds(&work.join("x.7z"), &tar_style(&a), b"alpha"));
     assert!(!a.exists());
+    drop(daemon);
+}
+
+/// Panel round 2: a 255-byte file name (the ext4 limit) is added and its source deleted. The
+/// delete staging name `.` + name + `.lokr-del-<pid>` would exceed the limit, so it is shortened.
+#[test]
+fn add_255_byte_name_deletes_the_source() {
+    let env = Env::new();
+    let work = env.work();
+    let name = "a".repeat(names::NAME_MAX);
+    let bytes = testdata::incompressible(&name, 70_000);
+    write(&work.join(&name), &bytes);
+    let daemon = env.start_daemon();
+
+    let out = env.lokr(&["--password-stdin", "add", "long.7z", &name], &stdin());
+    assert!(out.status.success(), "add: {}{}", text(&out.stdout), text(&out.stderr));
+    let archive = work.join("long.7z");
+    assert_eq!(
+        text(&out.stdout),
+        format!("{}: added 1, replaced 0, unchanged 0\n", archive.display())
+    );
+    assert!(holds(&archive, &name, &bytes));
+    assert!(!work.join(&name).exists(), "the source is deleted");
+    assert!(leftovers(&env.root()).is_empty(), "{:?}", leftovers(&env.root()));
+    drop(daemon);
+}
+
+/// Panel round 2: add holds every source open until the encode, and systemd starts the daemon
+/// at a soft open-file limit of 1024. The daemon raises its soft limit to the hard one, so a
+/// 2,000-file batch adds and deletes every source.
+#[test]
+fn add_2000_files_under_a_1024_fd_soft_limit() {
+    let env = Env::new();
+    let work = env.work();
+    let mut model = Model::new();
+    for i in 0..2000 {
+        let name = format!("many/f{i:04}");
+        let bytes = testdata::incompressible(&name, 100 + i % 300);
+        model.file(name, bytes);
+    }
+    model.add_parent_dirs();
+    corpus::write_to(&work, &model);
+    let daemon = env.start_daemon_with_nofile(1024, 524_288);
+
+    let out = env.lokr(&["--password-stdin", "add", "many.7z", "many"], &stdin());
+    assert!(out.status.success(), "add: {}{}", text(&out.stdout), text(&out.stderr));
+    let archive = work.join("many.7z");
+    assert_eq!(
+        text(&out.stdout),
+        format!("{}: added 2001, replaced 0, unchanged 0\n", archive.display())
+    );
+    corpus::assert_archive_eq(&archive, PASSWORD, &model);
+    assert!(!work.join("many").exists(), "every source is deleted");
+    let limits =
+        fs::read_to_string(Path::new("/proc").join(daemon.pid().to_string()).join("limits")).expect("daemon limits");
+    let open_files = limits
+        .lines()
+        .find(|line| line.starts_with("Max open files"))
+        .expect("Max open files line");
+    assert_eq!(
+        open_files.split_whitespace().collect::<Vec<_>>(),
+        ["Max", "open", "files", "524288", "524288", "files"],
+        "the daemon raised its soft limit to the hard one"
+    );
     drop(daemon);
 }

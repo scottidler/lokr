@@ -513,21 +513,33 @@ fn open_file(path: &Path, entry_for: impl FnOnce(&Metadata) -> ArchiveEntry) -> 
     let metadata = file
         .metadata()
         .map_err(|e| EngineError::io("cannot stat source", path, e))?;
-    let mut prefix = vec![0u8; 64 * 1024];
-    let n = loop {
-        match file.read(&mut prefix) {
-            Ok(n) => break n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(EngineError::io("cannot read source", path, e)),
-        }
-    };
-    prefix.truncate(n);
+    let prefix = read_prefix(&mut file).map_err(|e| EngineError::io("cannot read source", path, e))?;
     let mut entry = entry_for(&metadata);
-    if n == 0 {
+    if prefix.is_empty() {
         return Ok(Opened::Empty(empty_file_entry(entry)));
     }
     entry.has_stream = true;
     Ok(Opened::Data(entry, Box::new(Cursor::new(prefix).chain(file))))
+}
+
+/// Size of the first read of a source, which decides emptiness.
+const SOURCE_PREFIX_BYTES: usize = 64 * 1024;
+
+/// The first read of up to [`SOURCE_PREFIX_BYTES`], in a buffer shrunk to the bytes read. A batch
+/// holds every source's prefix until the encode, so a full-capacity buffer per small file would
+/// cost 64 KiB each.
+fn read_prefix(file: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut prefix = vec![0u8; SOURCE_PREFIX_BYTES];
+    let n = loop {
+        match file.read(&mut prefix) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    prefix.truncate(n);
+    prefix.shrink_to_fit();
+    Ok(prefix)
 }
 
 /// A file entry with the times and Unix mode of the opened source, taken from the open file
@@ -617,5 +629,29 @@ pub(crate) fn confirm_unchanged_durable(archive: &Path, hooks: &WriteHooks) -> O
                 error: io::Error::new(e.kind(), format!("cannot fsync the unchanged archive: {e}")),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn read_prefix_shrinks_the_buffer_to_the_bytes_read() {
+        let prefix = read_prefix(&mut Cursor::new(b"ten bytes!".to_vec())).unwrap();
+        assert_eq!(prefix, b"ten bytes!");
+        assert!(
+            prefix.capacity() < SOURCE_PREFIX_BYTES,
+            "a 10-byte source keeps a {}-byte buffer",
+            prefix.capacity()
+        );
+    }
+
+    #[test]
+    fn read_prefix_stops_at_the_prefix_size_and_reads_empty_as_empty() {
+        let big = vec![7u8; SOURCE_PREFIX_BYTES + 5];
+        assert_eq!(read_prefix(&mut Cursor::new(big)).unwrap().len(), SOURCE_PREFIX_BYTES);
+        assert!(read_prefix(&mut io::empty()).unwrap().is_empty());
     }
 }

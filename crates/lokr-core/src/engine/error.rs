@@ -46,6 +46,13 @@ pub enum EngineError {
     #[error("cannot merge {archive} into itself")]
     SameArchive { archive: PathBuf },
 
+    /// The lock file `<archive name>.lokr-lock` would exceed the file name limit; refused before
+    /// the lock is taken or anything is written.
+    #[error(
+        "{archive}: its lock file name would be {len} bytes, over the {limit}-byte file name limit; use a shorter archive name"
+    )]
+    ArchiveNameTooLong { archive: PathBuf, len: usize, limit: usize },
+
     #[error("{archive} holds entry {name:?} more than once")]
     DuplicateEntry { archive: PathBuf, name: String },
 

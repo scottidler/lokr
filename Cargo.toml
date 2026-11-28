@@ -30,3 +30,21 @@ secrecy = "0.10.3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 zeroize = { version = "1.9.2", features = ["serde"] }
 build-version = { git = "https://github.com/tatari-tv/build-version-rs", tag = "v0.1.0", version = "0.1.0" }
+
+# The codec runs optimized in debug builds, so the real-data tests (an 8 MiB file through several
+# encodes) stay fast under `otto test`. lokr's own crates keep the debug opt-level: their checks
+# and overflow panics stay on.
+[profile.dev.package.sevenz-rust2]
+opt-level = 3
+
+[profile.dev.package.lzma-rust2]
+opt-level = 3
+
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3

@@ -1,14 +1,28 @@
 //! The one owner of lokr's on-disk helper names: the temp archive, the per-archive lock, and the
 //! delete staging name. The watch exclusion uses [`is_lokr_internal`] from here, so the writer and
 //! the filter cannot drift apart.
+//!
+//! Every name built here fits the 255-byte file name limit (`NAME_MAX` on ext4 and tmpfs). A
+//! staging name that would not fit keeps a prefix of the file name plus `~` and 16 hex digits of
+//! the full name's SHA-256. The lock name is the archive name plus a suffix and cannot be shortened
+//! (a second spelling would be a second lock), so an archive whose lock name does not fit is
+//! refused by [`lock_name_fits`]'s caller before any write.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
+use crate::digest::Sha256Digest;
+
 const TEMP_MARKER: &[u8] = b".lokr-tmp-";
 const DELETE_MARKER: &[u8] = b".lokr-del-";
 const LOCK_SUFFIX: &[u8] = b".lokr-lock";
+
+/// The longest file name, in bytes, that ext4 and tmpfs accept.
+pub const NAME_MAX: usize = 255;
+
+/// Hex digits of the full name's SHA-256 kept in a shortened staging name.
+const SHORTENED_HASH_HEX: usize = 16;
 
 /// `.<archive name>.lokr-tmp-<pid>`, in the archive's own directory (a rename across
 /// filesystems would fail).
@@ -27,6 +41,16 @@ pub fn lock_path(archive: &Path) -> PathBuf {
     PathBuf::from(OsString::from_vec(name))
 }
 
+/// Whether the lock file name of `archive` fits [`NAME_MAX`].
+pub fn lock_name_fits(archive: &Path) -> bool {
+    lock_name_len(archive) <= NAME_MAX
+}
+
+/// The length in bytes of the lock file name of `archive` (its last path segment).
+pub fn lock_name_len(archive: &Path) -> usize {
+    archive.file_name().map_or(0, |name| name.as_bytes().len()) + LOCK_SUFFIX.len()
+}
+
 /// `.<file name>.lokr-del-<pid>`, in the file's own directory: where a source is renamed before it
 /// is hashed and unlinked.
 pub fn delete_staging_path(file: &Path) -> PathBuf {
@@ -37,17 +61,45 @@ pub fn delete_staging_path_for_pid(file: &Path, pid: u32) -> PathBuf {
     hidden_sibling(file, DELETE_MARKER, pid)
 }
 
+/// `.<file name><marker><pid>`, or, when that would exceed [`NAME_MAX`],
+/// `.<prefix of the file name>~<16 hex of its SHA-256><marker><pid>`. Distinct file names give
+/// distinct staging names either way, and both forms match [`is_lokr_internal`].
 fn hidden_sibling(path: &Path, marker: &[u8], pid: u32) -> PathBuf {
     let file_name = path.file_name().unwrap_or(path.as_os_str()).as_bytes();
-    let mut name = Vec::with_capacity(file_name.len() + marker.len() + 12);
+    let pid = pid.to_string();
+    let tail = marker.len() + pid.len();
+    let mut name = Vec::with_capacity(NAME_MAX);
     name.push(b'.');
-    name.extend_from_slice(file_name);
+    if 1 + file_name.len() + tail <= NAME_MAX {
+        name.extend_from_slice(file_name);
+    } else {
+        let hash = Sha256Digest::of(file_name).to_hex();
+        let keep = NAME_MAX - 1 - 1 - SHORTENED_HASH_HEX - tail;
+        name.extend_from_slice(prefix_at_char_boundary(file_name, keep));
+        name.push(b'~');
+        name.extend_from_slice(&hash.as_bytes()[..SHORTENED_HASH_HEX]);
+    }
     name.extend_from_slice(marker);
-    name.extend_from_slice(pid.to_string().as_bytes());
+    name.extend_from_slice(pid.as_bytes());
     let name = OsString::from_vec(name);
     match path.parent() {
         Some(parent) => parent.join(name),
         None => PathBuf::from(name),
+    }
+}
+
+/// At most `max` bytes of `name`; a UTF-8 name is never cut inside a character, so the shortened
+/// name stays readable in logs. A name that is not UTF-8 is cut at `max`.
+fn prefix_at_char_boundary(name: &[u8], max: usize) -> &[u8] {
+    if name.len() <= max {
+        return name;
+    }
+    match std::str::from_utf8(name) {
+        Ok(text) => {
+            let end = (0..=max).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
+            &name[..end]
+        }
+        Err(_) => &name[..max],
     }
 }
 
@@ -85,6 +137,7 @@ fn find_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     #[test]
@@ -104,6 +157,66 @@ mod tests {
         assert!(is_lokr_internal(&temp_path(archive)));
         assert!(is_lokr_internal(&lock_path(archive)));
         assert!(is_lokr_internal(&delete_staging_path(Path::new("/d/a.pdf"))));
+    }
+
+    #[test]
+    fn a_255_byte_name_gives_a_staging_name_within_the_limit() {
+        let long = "a".repeat(NAME_MAX);
+        let source = PathBuf::from("/d").join(&long);
+        for pid in [1, 42, u32::MAX] {
+            for staged in [
+                delete_staging_path_for_pid(&source, pid),
+                temp_path_for_pid(&source, pid),
+            ] {
+                let name = staged.file_name().unwrap().as_bytes();
+                assert!(name.len() <= NAME_MAX, "{} bytes: {}", name.len(), staged.display());
+                assert!(is_lokr_internal(&staged), "{} is not internal", staged.display());
+                assert_eq!(staged.parent(), Some(Path::new("/d")));
+                assert!(name.starts_with(b".aaaa"), "keeps a prefix of the name");
+            }
+        }
+    }
+
+    #[test]
+    fn long_names_sharing_a_240_byte_prefix_stage_apart() {
+        let prefix = "p".repeat(240);
+        let first = PathBuf::from("/d").join(format!("{prefix}-first-file.pdf"));
+        let second = PathBuf::from("/d").join(format!("{prefix}-other-file.pdf"));
+        let a = delete_staging_path_for_pid(&first, u32::MAX);
+        let b = delete_staging_path_for_pid(&second, u32::MAX);
+        assert_ne!(a, b);
+        assert!(a.file_name().unwrap().len() <= NAME_MAX);
+        assert!(b.file_name().unwrap().len() <= NAME_MAX);
+    }
+
+    #[test]
+    fn a_name_that_fits_is_not_shortened() {
+        // `.` + 233 + `.lokr-del-` (10) + 10 pid digits = 254.
+        let name = "b".repeat(233);
+        let staged = delete_staging_path_for_pid(&PathBuf::from("/d").join(&name), u32::MAX);
+        assert_eq!(
+            staged.file_name().unwrap().as_bytes(),
+            format!(".{name}.lokr-del-{}", u32::MAX).as_bytes()
+        );
+    }
+
+    #[test]
+    fn a_shortened_utf8_name_is_cut_on_a_char_boundary() {
+        // 254 bytes; with a 2-digit pid the byte budget for the prefix is odd (225), mid-character.
+        let long = "é".repeat(127);
+        let staged = delete_staging_path_for_pid(&PathBuf::from("/d").join(&long), 42);
+        let name = staged.file_name().unwrap();
+        assert!(name.len() <= NAME_MAX);
+        assert!(name.to_str().is_some(), "still UTF-8: {}", staged.display());
+    }
+
+    #[test]
+    fn lock_name_fits_up_to_the_limit() {
+        let fits = "x".repeat(NAME_MAX - LOCK_SUFFIX.len());
+        let over = "x".repeat(NAME_MAX - LOCK_SUFFIX.len() + 1);
+        assert!(lock_name_fits(&Path::new("/d").join(&fits)));
+        assert!(!lock_name_fits(&Path::new("/d").join(&over)));
+        assert_eq!(lock_name_len(&Path::new("/d").join(&over)), NAME_MAX + 1);
     }
 
     #[test]

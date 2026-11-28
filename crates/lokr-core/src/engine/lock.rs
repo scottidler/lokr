@@ -10,8 +10,16 @@ use super::error::EngineError;
 use crate::names;
 
 /// Run `body` while holding the exclusive lock of `archive` (an archive identity). Blocks until
-/// the lock is free.
+/// the lock is free. An archive whose lock file name would exceed [`names::NAME_MAX`] is refused
+/// here, before any file is created: every write takes this lock first.
 pub fn with_archive_lock<T>(archive: &Path, body: impl FnOnce() -> Result<T, EngineError>) -> Result<T, EngineError> {
+    if !names::lock_name_fits(archive) {
+        return Err(EngineError::ArchiveNameTooLong {
+            archive: archive.to_path_buf(),
+            len: names::lock_name_len(archive),
+            limit: names::NAME_MAX,
+        });
+    }
     let path = names::lock_path(archive);
     let file = OpenOptions::new()
         .read(true)
@@ -67,6 +75,32 @@ mod tests {
         release_tx.send(()).unwrap();
         holder.join().unwrap();
         assert!(other.try_write().is_ok(), "the lock is free after the holder returns");
+    }
+
+    #[test]
+    fn an_archive_whose_lock_name_is_too_long_is_refused_before_any_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("x".repeat(names::NAME_MAX - 9));
+        let mut ran = false;
+        let err = with_archive_lock(&archive, || {
+            ran = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!ran, "the body must not run");
+        assert!(
+            matches!(
+                err,
+                EngineError::ArchiveNameTooLong {
+                    len: 256,
+                    limit: 255,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("255-byte file name limit"), "{err}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "nothing created");
     }
 
     #[test]
