@@ -281,3 +281,42 @@ fn a_glob_with_no_match_suggests_nothing() {
     let err = select(&["top.pd?x"], true, TREE).unwrap_err();
     assert_eq!(err.suggestion, None);
 }
+
+#[test]
+fn rm_hints_glob_for_an_unmatched_glob_shaped_literal() {
+    let typed = vec!["trip/*.png".to_string()];
+    let err = Operands::parse(&typed, false)
+        .unwrap()
+        .offering_glob()
+        .select_names(Path::new(ARCHIVE), TREE.iter().copied())
+        .unwrap_err();
+    assert!(err.glob_hint);
+    assert!(
+        err.to_string().ends_with("; pass --glob to match it as a pattern"),
+        "{err}"
+    );
+}
+
+#[test]
+fn glob_hint_is_absent_without_offering_for_plain_names_and_under_glob() {
+    // get: no --glob, so no hint
+    let err = select(&["trip/*.png"], false, TREE).unwrap_err();
+    assert!(!err.glob_hint);
+    assert!(!err.to_string().contains("--glob"), "{err}");
+    // rm of a plain name that misses
+    let typed = vec!["nothing-like-it".to_string()];
+    let err = Operands::parse(&typed, false)
+        .unwrap()
+        .offering_glob()
+        .select_names(Path::new(ARCHIVE), TREE.iter().copied())
+        .unwrap_err();
+    assert!(!err.glob_hint);
+    // rm already under --glob
+    let typed = vec!["*.zzz".to_string()];
+    let err = Operands::parse(&typed, true)
+        .unwrap()
+        .offering_glob()
+        .select_names(Path::new(ARCHIVE), TREE.iter().copied())
+        .unwrap_err();
+    assert!(!err.glob_hint);
+}

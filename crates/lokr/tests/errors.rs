@@ -128,3 +128,99 @@ fn no_match_suggests_the_entry_with_that_file_name() {
     assert!(err.contains("did you mean statement.pdf?"), "{err}");
     drop(daemon);
 }
+
+/// E2: an operand that is neither a file nor a checkout id is not an archive, and says so.
+#[test]
+fn checkin_of_a_missing_archive_says_no_archive() {
+    let env = Env::new();
+    let daemon = env.start_daemon();
+    let out = env.lokr(&["checkin", "bx.7z"], "");
+    let err = assert_house_error("checkin of a missing archive", &out);
+    assert!(err.contains("no archive at"), "{err}");
+    assert!(!err.contains("malformed"), "{err}");
+    drop(daemon);
+}
+
+/// E3: only `rm` has `--glob`, so only `rm` offers it.
+#[test]
+fn rm_of_an_unmatched_glob_shaped_operand_offers_glob_and_get_does_not() {
+    let env = Env::new();
+    let daemon = env.start_daemon();
+    env.make_archive("box.7z", PASSWORD);
+
+    let out = env.lokr(&["--password-stdin", "rm", "box.7z", "trip/*.png"], &stdin());
+    let err = assert_house_error("rm glob-shaped", &out);
+    assert!(err.contains("trip/*.png matches no entry in"), "{err}");
+    assert!(
+        err.trim_end().ends_with("pass --glob to match it as a pattern"),
+        "{err}"
+    );
+
+    std::fs::create_dir(env.work().join("out")).expect("mkdir out");
+    let out = env.lokr(
+        &["--password-stdin", "get", "-o", "out", "box.7z", "trip/*.png"],
+        &stdin(),
+    );
+    let err = assert_house_error("get glob-shaped", &out);
+    assert!(err.contains("trip/*.png matches no entry in"), "{err}");
+    assert!(!err.contains("--glob"), "{err}");
+
+    let out = env.lokr(&["--password-stdin", "rm", "box.7z", "nothing-like-it"], &stdin());
+    let err = assert_house_error("rm plain name", &out);
+    assert!(!err.contains("--glob"), "{err}");
+    drop(daemon);
+}
+
+/// A runtime dir whose `lokr/daemon.sock` socket path is `len` bytes.
+fn runtime_dir_for_socket_len(env: &Env, name: &str, len: usize) -> std::path::PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let tail = "/lokr/daemon.sock".len();
+    let base = env.root().join(name);
+    let pad = len - tail - base.as_os_str().len() - 1;
+    let dir = base.join("x".repeat(pad));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .expect("mkdir long runtime dir");
+    assert_eq!(dir.join("lokr").join("daemon.sock").as_os_str().len(), len);
+    dir
+}
+
+/// E6: 107 bytes is the longest socket path both bins take; 108 is refused in words.
+#[test]
+fn a_socket_path_of_107_bytes_works_and_108_is_refused_by_both_bins() {
+    let env = Env::new();
+    let ok = runtime_dir_for_socket_len(&env, "r107", 107);
+    let mut daemon = common::Daemon::adopt(env.spawn_daemon_process_with(&[("XDG_RUNTIME_DIR", ok.as_os_str())]));
+    let socket = ok.join("lokr").join("daemon.sock");
+    let deadline = std::time::Instant::now() + common::STARTUP;
+    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+        assert!(daemon.try_wait().is_none(), "daemon exited at 107 bytes");
+        assert!(std::time::Instant::now() < deadline, "no socket at 107 bytes");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let out = env.lokr_env(&["status"], "", &[("XDG_RUNTIME_DIR", ok.to_str().expect("utf8"))]);
+    assert!(out.status.success(), "107: {}", text(&out.stderr));
+    drop(daemon);
+
+    let too_long = runtime_dir_for_socket_len(&env, "r108", 108);
+    let out = env.lokr_env(
+        &["status"],
+        "",
+        &[("XDG_RUNTIME_DIR", too_long.to_str().expect("utf8"))],
+    );
+    let err = assert_house_error("lokr at 108", &out);
+    assert!(err.contains("too long for a unix socket"), "{err}");
+    assert!(!err.contains("SUN_LEN"), "{err}");
+
+    let mut child = env.spawn_daemon_process_with(&[("XDG_RUNTIME_DIR", too_long.as_os_str())]);
+    let status = common::wait_exit(&mut child, common::STARTUP);
+    assert!(!status.success());
+    let daemon_err = std::fs::read_to_string(env.daemon_stderr()).unwrap_or_default();
+    assert!(daemon_err.contains("too long for a unix socket"), "{daemon_err}");
+    assert!(
+        !too_long.join("lokr").exists(),
+        "a refused daemon touches nothing: no lokr dir, so no checkouts dir"
+    );
+}

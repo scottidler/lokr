@@ -585,11 +585,7 @@ fn checkin_by_archive_with_no_checkout_is_a_named_error() {
     );
     let out = env.lokr(&["checkin", "nothere.7z"], "");
     assert_eq!(out.status.code(), Some(1));
-    assert!(
-        text(&out.stderr).contains("malformed checkout id \"nothere.7z\""),
-        "{}",
-        text(&out.stderr)
-    );
+    assert!(text(&out.stderr).contains("no archive at"), "{}", text(&out.stderr));
     drop(daemon);
 }
 
@@ -606,11 +602,7 @@ fn checkin_of_an_unknown_or_malformed_id_is_an_error() {
     );
     let out = env.lokr(&["checkin", "../../etc"], "");
     assert_eq!(out.status.code(), Some(1));
-    assert!(
-        text(&out.stderr).contains("malformed checkout id"),
-        "{}",
-        text(&out.stderr)
-    );
+    assert!(text(&out.stderr).contains("no archive at"), "{}", text(&out.stderr));
     drop(daemon);
 }
 

@@ -43,6 +43,8 @@ pub struct NoMatch {
     pub operand: String,
     pub archive: PathBuf,
     pub suggestion: Option<String>,
+    /// The operand is a literal that looks like a pattern, and the command has `--glob`.
+    pub glob_hint: bool,
 }
 
 impl std::fmt::Display for NoMatch {
@@ -50,6 +52,9 @@ impl std::fmt::Display for NoMatch {
         write!(f, "{} matches no entry in {}", self.operand, self.archive.display())?;
         if let Some(name) = &self.suggestion {
             write!(f, "; did you mean {name}?")?;
+        }
+        if self.glob_hint {
+            write!(f, "; pass --glob to match it as a pattern")?;
         }
         Ok(())
     }
@@ -104,6 +109,9 @@ struct Operand {
 #[derive(Debug, Clone)]
 pub struct Operands {
     operands: Vec<Operand>,
+    /// Set by `rm`, the one command with `--glob`: an unmatched literal that looks like a pattern
+    /// gets told so.
+    offer_glob: bool,
 }
 
 impl Operands {
@@ -127,7 +135,17 @@ impl Operands {
                 matcher,
             });
         }
-        Ok(Self { operands })
+        Ok(Self {
+            operands,
+            offer_glob: false,
+        })
+    }
+
+    /// For a command that has `--glob`: an unmatched literal operand holding `*`, `?` or `[` is
+    /// answered with the hint to pass it.
+    pub fn offering_glob(mut self) -> Self {
+        self.offer_glob = true;
+        self
     }
 
     /// The entry names of `entries` the operands remove: the union of every selected path's
@@ -158,10 +176,14 @@ impl Operands {
                     Matcher::Literal(name) => suggest(name, paths.iter().copied()),
                     Matcher::Glob(_) => None,
                 };
+                let glob_hint = self.offer_glob
+                    && matches!(operand.matcher, Matcher::Literal(_))
+                    && operand.typed.contains(['*', '?', '[']);
                 return Err(NoMatch {
                     operand: operand.typed.clone(),
                     archive: archive.to_path_buf(),
                     suggestion,
+                    glob_hint,
                 });
             }
             for path in selected {

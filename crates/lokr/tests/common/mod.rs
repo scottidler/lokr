@@ -226,6 +226,11 @@ pub struct Daemon {
 }
 
 impl Daemon {
+    /// Own a daemon spawned directly, so it is killed and reaped on drop.
+    pub fn adopt(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
     pub fn pid(&self) -> Pid {
         Pid::from_raw(i32::try_from(self.child.as_ref().expect("child").id()).expect("pid"))
     }

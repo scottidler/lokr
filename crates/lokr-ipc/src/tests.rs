@@ -363,3 +363,11 @@ fn get_round_trips_and_its_wire_shape_is_tagged() {
         },
     });
 }
+
+#[test]
+fn checkout_ids_are_eight_lowercase_hex_digits() {
+    assert!(is_checkout_id("0123abcd"));
+    for bad in ["0123abc", "0123abcde", "0123ABCD", "../../x1", "a1b2c3d/", "bx.7z", ""] {
+        assert!(!is_checkout_id(bad), "{bad}");
+    }
+}

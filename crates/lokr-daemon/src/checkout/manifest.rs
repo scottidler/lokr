@@ -20,10 +20,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eyre::{Context, Result, bail, eyre};
 use lokr_core::digest::Sha256Digest;
+use lokr_ipc::is_checkout_id;
 use serde::{Deserialize, Serialize};
-
-/// Checkout ids are 8 lowercase hex digits: safe as a file name, never a path.
-pub const ID_LEN: usize = 8;
 
 const MANIFEST_SUFFIX: &str = ".json";
 
@@ -44,11 +42,6 @@ struct ManifestFile {
     entries: BTreeMap<String, String>,
 }
 
-/// Whether `id` is a well-formed checkout id. Anything else is refused before it touches a path.
-pub fn is_valid_id(id: &str) -> bool {
-    id.len() == ID_LEN && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 /// `<root>/<id>.json`.
 pub fn manifest_path(root: &Path, id: &str) -> PathBuf {
     root.join(format!("{id}{MANIFEST_SUFFIX}"))
@@ -61,14 +54,14 @@ pub fn manifest_temp_path(root: &Path, id: &str) -> PathBuf {
 
 /// The checkout id a manifest file name stands for.
 pub fn id_of_manifest_name(name: &str) -> Option<&str> {
-    name.strip_suffix(MANIFEST_SUFFIX).filter(|id| is_valid_id(id))
+    name.strip_suffix(MANIFEST_SUFFIX).filter(|id| is_checkout_id(id))
 }
 
 /// The checkout id a manifest temp file name stands for.
 pub fn id_of_temp_name(name: &str) -> Option<&str> {
     name.strip_prefix('.')
         .and_then(|rest| rest.strip_suffix(".json.tmp"))
-        .filter(|id| is_valid_id(id))
+        .filter(|id| is_checkout_id(id))
 }
 
 /// The deadline of a checkout made at `now` for `duration`: rounded up to whole seconds (what the
@@ -126,7 +119,7 @@ impl Manifest {
 
     pub fn from_json(text: &str) -> Result<Self> {
         let file: ManifestFile = serde_json::from_str(text).context("malformed checkout manifest")?;
-        if !is_valid_id(&file.id) {
+        if !is_checkout_id(&file.id) {
             bail!("checkout manifest has a malformed id {:?}", file.id);
         }
         let archive = PathBuf::from(&file.archive);
@@ -242,11 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn ids_are_eight_lowercase_hex_digits() {
-        assert!(is_valid_id("0123abcd"));
-        for bad in ["0123abc", "0123abcde", "0123ABCD", "../../x1", "a1b2c3d/"] {
-            assert!(!is_valid_id(bad), "{bad}");
-        }
+    fn manifest_names_carry_the_id() {
         assert_eq!(id_of_manifest_name("0123abcd.json"), Some("0123abcd"));
         assert_eq!(id_of_manifest_name("0123abcd.jso"), None);
         assert_eq!(id_of_temp_name(".0123abcd.json.tmp"), Some("0123abcd"));

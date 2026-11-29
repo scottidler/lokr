@@ -97,7 +97,7 @@ entries:
 
 An archive has at most one live checkout. A second `lokr checkout` of the same archive returns the same directory, edits included, and moves its expiry to the later of the current one and now plus `--for`; it never shortens it. A checkout that has expired, or is waiting for a key, is not reused.
 
-**checkin.** Takes a checkout id, or the archive path: an argument that names an existing file is the archive, anything else is an id. An archive with no checkout, or with more than one (an expired one still waiting for its key beside a new one), is an error that says what to run. It runs the expiry action now: unchanged files are unlinked, edited and new files are written back, then the directory is removed. Files you deleted from the checkout never shrink the archive; `lokr rm` is the way to remove entries. If the archive entry also changed since checkout, both are kept and the checked-out version is renamed `<stem>.lokr-<first 8 hex of sha256><.ext>`.
+**checkin.** Takes a checkout id, or the archive path: an argument that names an existing file is the archive, an 8-hex-digit argument is an id, and anything else is `no archive at <path>`. An archive with no checkout, or with more than one (an expired one still waiting for its key beside a new one), is an error that says what to run. It runs the expiry action now: unchanged files are unlinked, edited and new files are written back, then the directory is removed. Files you deleted from the checkout never shrink the archive; `lokr rm` is the way to remove entries. If the archive entry also changed since checkout, both are kept and the checked-out version is renamed `<stem>.lokr-<first 8 hex of sha256><.ext>`.
 
 **merge.** Decrypts SRC with its own password and merges it into DST under DST's key. The dedupe key is path plus SHA-256 of contents. Same name and same content is one entry. Same name and different content keeps both, the incoming entry renamed `<stem>.lokr-<first 8 hex><.ext>`; if that name is also taken by other content, the full 64-hex hash is used. A re-merge is a no-op. Details:
 
@@ -112,7 +112,7 @@ An archive has at most one live checkout. A second `lokr checkout` of the same a
 - Operands are classified by syntax alone. Without `--glob`, each operand is a literal entry name, and `*`, `?` and `[` are ordinary characters: `report[1].pdf` removes only itself. With `--glob`, each operand is a pattern. Names are normalized (leading `/` and `.` segments dropped); a `..` segment is refused.
 - Selecting a path removes its subtree: the entry itself and everything under `<path>/`, whether or not the archive holds a dir entry for it. `docs` never takes `docs2/x`.
 - `--glob` syntax: `*`, `?` and `[...]` stay within one path segment, `**` crosses segments. `dir/**` removes everything under `dir` except a hidden name (leading `.`) directly under it and that name's subtree, and not a `dir` entry itself: it keeps `dir/.private` but removes `dir/visible/.private`, because `dir/visible` is selected and takes its whole subtree. Use the literal `dir` for the whole subtree, hidden names included. A hidden segment (leading `.`) is matched only by a pattern segment with a literal leading `.`, `**` included, so `--glob '*.pdf'` keeps `.hidden.pdf` and `--glob '.*.pdf'` removes it.
-- An operand that matches no entry is an error naming it, and nothing is written, even if other operands matched. A retry of a finished `rm` therefore fails with `matches no entry`. A literal operand gets a hint: `; did you mean <name>?`, an entry with the same file name first (this finds an entry stored under a long path by an older build), else the closest name. `get` gives the same hint.
+- An operand that matches no entry is an error naming it, and nothing is written, even if other operands matched. A retry of a finished `rm` therefore fails with `matches no entry`. A literal operand that looks like a pattern (`*`, `?` or `[`) also gets `; pass --glob to match it as a pattern`; `get` has no `--glob` and never says so. A literal operand gets a hint: `; did you mean <name>?`, an entry with the same file name first (this finds an entry stored under a long path by an older build), else the closest name. `get` gives the same hint.
 - Refused while the archive has a live checkout (`lokr checkin` it first): otherwise the removed entry would come back at checkin. Also refused: a missing archive and a plaintext-header archive (both before any password prompt).
 - Prints `<archive>: removed N` and the removed names, up to 64 KiB of them, then `... and M more`.
 - Removing the last entry leaves a valid empty archive; the archive file is never deleted.
@@ -120,14 +120,14 @@ An archive has at most one live checkout. A second `lokr checkout` of the same a
 
 **unlock.** Hands the daemon a key without doing an operation. This is how a watch archive gets its key. It also works for an archive that does not exist yet: the key is cached and used when the archive is created. With `--password-stdin` that is one unconfirmed line, so a typo becomes the new archive's password.
 
-**status.** Lists unlocked archives (names only), checkouts (id, archive, expiry in local time, `unsaved-edits`), and watchers. Same format rule as `ls`: YAML on a terminal, JSON when piped, `--format yaml|json` overrides. Each watcher has a `state`, a `pending` count of files waiting to be archived, and a `fix` line when one applies:
+**status.** Lists unlocked archives (names only), checkouts (id, archive, expiry in local time, `unsaved-edits`), and watchers. Same format rule as `ls`: YAML on a terminal, JSON when piped, `--format yaml|json` overrides. Each watcher has a `state`, a `pending` count of files waiting to be archived, and a `reason` line when it is `key error` or `inactive`, and a `fix` line when one applies:
 
 | state | means | fix |
 |---|---|---|
 | `watching` | the daemon has the archive's key | none |
 | `waiting for key` | no key cached; files stay in place | `lokr unlock <archive>` |
-| `key error` | resolving the key failed | the error message |
-| `inactive` | the watch never started (missing path, bad entry) | the reason |
+| `key error` | resolving the key failed | fix the key error in `reason`, then `lokr unlock <archive>` |
+| `inactive` | the watch never started (missing path, bad entry) | fix that watch entry in the lokr config, then restart `lokr-daemon` |
 
 ```
 watchers:
@@ -168,7 +168,7 @@ Watch behavior:
 
 ## Custody model
 
-- The password goes from the tty or stdin into one message on a unix socket, `$XDG_RUNTIME_DIR/lokr/daemon.sock`. The directory is mode 0700, the socket is 0600, and the daemon checks the peer's uid with `SO_PEERCRED` before reading a byte.
+- The password goes from the tty or stdin into one message on a unix socket, `$XDG_RUNTIME_DIR/lokr/daemon.sock` (at most 107 bytes; a longer `XDG_RUNTIME_DIR` is refused by both bins with `too long for a unix socket`). The directory is mode 0700, the socket is 0600, and the daemon checks the peer's uid with `SO_PEERCRED` before reading a byte.
 - All crypto runs in `lokr-daemon`, never in the CLI. It holds one key per archive in `mlock`ed, zeroizing memory.
 - The daemon is non-dumpable (`PR_SET_DUMPABLE 0`) and sets `RLIMIT_CORE` to 0. If either call fails, it exits 1.
 - Only one daemon runs per user: it takes an exclusive lock on `daemon.lock` first.

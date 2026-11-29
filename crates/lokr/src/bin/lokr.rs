@@ -328,12 +328,17 @@ fn cmd_checkout(
 }
 
 /// An argument naming an existing file is an archive, sent as its identity so the daemon finds it
-/// whatever its own cwd; anything else goes out as typed, as an id.
+/// whatever its own cwd; a well-formed checkout id goes out as typed; anything else is neither.
 fn cmd_checkin(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource, id_or_archive: &str) -> Result<()> {
     let id_or_archive = if Path::new(id_or_archive).is_file() {
         utf8(&identity(Path::new(id_or_archive))?)?
-    } else {
+    } else if lokr_ipc::is_checkout_id(id_or_archive) {
         id_or_archive.to_string()
+    } else {
+        bail!(
+            "no archive at {}, and it is not a checkout id",
+            identity(Path::new(id_or_archive))?.display()
+        );
     };
     let request = Request::Checkin { id_or_archive };
     match client::request_with_password(transport, passwords, &request)? {
@@ -535,6 +540,7 @@ fn unit_dir() -> Result<PathBuf> {
 
 fn socket_path() -> Result<PathBuf> {
     let runtime_dir = lokr_core::runtime::runtime_dir()?;
+    lokr_core::runtime::check_socket_len(&runtime_dir)?;
     Ok(lokr_core::runtime::socket_path(&runtime_dir))
 }
 
@@ -576,6 +582,9 @@ struct WatcherView {
     /// `watching`, `waiting for key`, `key error` or `inactive`.
     state: &'static str,
     pending: u64,
+    /// Why the watcher is `key error` or `inactive`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
     /// What to do about the state, when something can be done.
     #[serde(skip_serializing_if = "Option::is_none")]
     fix: Option<String>,
@@ -583,21 +592,36 @@ struct WatcherView {
 
 impl WatcherView {
     fn of(info: &WatcherInfo) -> Self {
-        let (state, pending, fix) = match &info.state {
-            WatchState::Watching { pending } => ("watching", *pending, None),
+        let (state, pending, reason, fix) = match &info.state {
+            WatchState::Watching { pending } => ("watching", *pending, None, None),
             WatchState::WaitingForKey { pending } => (
                 "waiting for key",
                 *pending,
+                None,
                 Some(format!("lokr unlock {}", info.archive)),
             ),
-            WatchState::KeyError { pending, message } => ("key error", *pending, Some(message.clone())),
-            WatchState::Inactive { reason } => ("inactive", 0, Some(reason.clone())),
+            WatchState::KeyError { pending, message } => (
+                "key error",
+                *pending,
+                Some(message.clone()),
+                Some(format!(
+                    "fix the key error in reason, then run lokr unlock {}",
+                    info.archive
+                )),
+            ),
+            WatchState::Inactive { reason } => (
+                "inactive",
+                0,
+                Some(reason.clone()),
+                Some("fix that watch entry in the lokr config, then restart lokr-daemon".to_string()),
+            ),
         };
         Self {
             path: info.path.clone(),
             archive: info.archive.clone(),
             state,
             pending,
+            reason,
             fix,
         }
     }
@@ -654,13 +678,35 @@ mod tests {
                 pending: 3,
                 message: "cannot stat /w/w.7z".into()
             }),
-            r#"{"path":"/w","archive":"/w/w.7z","state":"key error","pending":3,"fix":"cannot stat /w/w.7z"}"#
+            r#"{"path":"/w","archive":"/w/w.7z","state":"key error","pending":3,"reason":"cannot stat /w/w.7z","fix":"fix the key error in reason, then run lokr unlock /w/w.7z"}"#
         );
         assert_eq!(
             json(WatchState::Inactive {
                 reason: "watch path /w does not exist".into()
             }),
-            r#"{"path":"/w","archive":"/w/w.7z","state":"inactive","pending":0,"fix":"watch path /w does not exist"}"#
+            r#"{"path":"/w","archive":"/w/w.7z","state":"inactive","pending":0,"reason":"watch path /w does not exist","fix":"fix that watch entry in the lokr config, then restart lokr-daemon"}"#
         );
+    }
+
+    /// C4: the fix follows the cause. A key error unrelated to the watch config points at the key.
+    #[test]
+    fn watcher_fix_matches_the_cause() {
+        let key_error = WatcherView::of(&info(WatchState::KeyError {
+            pending: 0,
+            message: "cannot stat /w/w.7z".into(),
+        }));
+        assert_eq!(key_error.reason.as_deref(), Some("cannot stat /w/w.7z"));
+        let fix = key_error.fix.expect("key error has a fix");
+        assert!(fix.contains("lokr unlock /w/w.7z"), "{fix}");
+        assert!(!fix.contains("config"), "{fix}");
+        let inactive = WatcherView::of(&info(WatchState::Inactive {
+            reason: "watch path /w does not exist".into(),
+        }));
+        assert_eq!(inactive.reason.as_deref(), Some("watch path /w does not exist"));
+        let fix = inactive.fix.expect("inactive has a fix");
+        assert!(fix.contains("config") && fix.contains("restart lokr-daemon"), "{fix}");
+        assert!(!fix.contains("unlock"), "{fix}");
+        let watching = WatcherView::of(&info(WatchState::Watching { pending: 0 }));
+        assert!(watching.reason.is_none() && watching.fix.is_none());
     }
 }

@@ -12,6 +12,15 @@ use zeroize::Zeroizing;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Checkout ids are 8 lowercase hex digits: safe as a file name, never a path.
+pub const CHECKOUT_ID_LEN: usize = 8;
+
+/// Whether `id` is a well-formed checkout id. The CLI uses it to tell an id from an archive path,
+/// and the daemon refuses anything else before it touches a path.
+pub fn is_checkout_id(id: &str) -> bool {
+    id.len() == CHECKOUT_ID_LEN && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Longest accepted line, newline excluded. The daemon refuses anything longer.
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 

@@ -38,8 +38,9 @@ use lokr_ipc::{CheckoutInfo, SavedAs};
 use tokio::sync::Notify;
 
 use self::clock::Clock;
-use self::manifest::{Manifest, deadline, format_time, is_valid_id, manifest_path};
+use self::manifest::{Manifest, deadline, format_time, manifest_path};
 use crate::instance::{prepare_lock_dir, prepare_runtime_dir};
+use lokr_ipc::{CHECKOUT_ID_LEN, is_checkout_id};
 
 /// How many write-back rounds a settle runs while files keep changing under it before it gives
 /// up and keeps the checkout.
@@ -473,7 +474,7 @@ impl Checkouts {
                     }
                     Err(e) => log::error!("recover: checkout {id} is left in place: {e:#}"),
                 }
-            } else if is_valid_id(name) {
+            } else if is_checkout_id(name) {
                 if !manifest_path(&self.root, name).exists() {
                     log::warn!(
                         "recover: checkout dir {name} has no manifest (an extract that never finished); removing it"
@@ -738,7 +739,7 @@ fn is_reusable(tracked: &Tracked, now: SystemTime) -> bool {
 
 /// 8 hex digits from the kernel's CSPRNG.
 fn random_id() -> Result<String> {
-    let mut bytes = [0u8; manifest::ID_LEN / 2];
+    let mut bytes = [0u8; CHECKOUT_ID_LEN / 2];
     fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
         .context("cannot read /dev/urandom")?;

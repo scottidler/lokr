@@ -46,6 +46,7 @@ pub fn run(config: &Config) -> Result<()> {
     log::debug!("run: {} watch entries", config.watch.len());
     harden::harden()?;
     let runtime_dir = lokr_core::runtime::runtime_dir()?;
+    lokr_core::runtime::check_socket_len(&runtime_dir)?;
     let uid = nix::unistd::getuid().as_raw();
     instance::prepare_runtime_dir(&runtime_dir, uid)?;
     let instance = InstanceLock::acquire(&runtime_dir)?;

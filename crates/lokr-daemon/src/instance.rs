@@ -92,6 +92,7 @@ impl InstanceLock {
     /// Remove a stale socket left by a dead daemon, then bind a fresh one, mode 0600. Only the
     /// lock holder can call this. A non-socket at the socket path is an error, never deleted.
     pub fn bind_socket(&self) -> Result<UnixListener> {
+        lokr_core::runtime::check_socket_len(&self.runtime_dir)?;
         let path = self.socket_path();
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_socket() => {

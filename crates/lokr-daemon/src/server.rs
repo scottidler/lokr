@@ -31,7 +31,7 @@ use tokio::net::{UnixListener, UnixStream};
 use zeroize::Zeroizing;
 
 use crate::checkout::clock::SystemClock;
-use crate::checkout::manifest::{format_time, is_valid_id};
+use crate::checkout::manifest::format_time;
 use crate::checkout::{Checkouts, Lookup, SettleMode, Settled};
 use crate::custody::{self, KeyResolution, SourceKey, lock_keys};
 use crate::destination::check_archive_destination;
@@ -358,7 +358,7 @@ fn checkin_target(daemon: &Daemon, id_or_archive: &str) -> Result<String> {
 fn checkin(daemon: &Daemon, id_or_archive: &str) -> Result<Response> {
     let id = checkin_target(daemon, id_or_archive)?;
     let id = id.as_str();
-    if !is_valid_id(id) {
+    if !lokr_ipc::is_checkout_id(id) {
         bail!("malformed checkout id {id:?}");
     }
     let checked_in = |written, saved_as| Response::Ok {
@@ -529,7 +529,7 @@ fn merge(daemon: &Daemon, src: &str, dst: &str) -> Result<Response> {
 fn remove(daemon: &Daemon, archive: &str, names: &[String], glob: bool) -> Result<Response> {
     let identity = custody::identity_of(archive)?;
     check_archive_destination(&identity, &daemon.runtime_dir)?;
-    let operands = Operands::parse(names, glob)?;
+    let operands = Operands::parse(names, glob)?.offering_glob();
     if !identity.is_file() {
         bail!("no archive at {}", identity.display());
     }
