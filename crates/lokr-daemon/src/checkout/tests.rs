@@ -320,6 +320,132 @@ fn a_checkout_waits_behind_a_settle_and_does_not_reuse_what_it_removed() {
     assert_eq!(checkouts.live_ids().unwrap(), [second.id]);
 }
 
+/// Implementation audit round 1, M1 (a): two checkouts that wait on the same candidate's op lock
+/// while it settles end on one new checkout, not two. The second re-searches after its candidate
+/// is gone and reuses what the first created.
+#[test]
+fn two_checkouts_waiting_behind_a_settle_end_on_one_new_checkout() {
+    use std::sync::mpsc;
+    let fx = Fixture::new();
+    let checkouts = Arc::new(fx.checkouts());
+    let first = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let op = Arc::clone(&checkouts.state().unwrap().live[&first.id].op);
+    let held = op.lock().unwrap();
+    let (done_tx, done_rx) = mpsc::channel::<Manifest>();
+    let askers: Vec<_> = (0..2)
+        .map(|_| {
+            let (checkouts, archive, done_tx) = (Arc::clone(&checkouts), fx.archive(), done_tx.clone());
+            std::thread::spawn(move || {
+                done_tx
+                    .send(checkouts.checkout(&archive, &key(), Duration::from_secs(60)).unwrap())
+                    .unwrap();
+            })
+        })
+        .collect();
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the checkouts did not wait for the op lock"
+    );
+    assert!(matches!(
+        checkouts
+            .settle_locked(&first.id, Some(&key()), SettleMode::Finish)
+            .unwrap(),
+        Settled::CheckedIn { .. }
+    ));
+    drop(held);
+    let a = done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let b = done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    for asker in askers {
+        asker.join().unwrap();
+    }
+    assert_ne!(a.id, first.id);
+    assert_eq!(a.id, b.id, "two waiters made two checkouts of one archive");
+    assert_eq!(checkouts.live_ids().unwrap(), [a.id]);
+}
+
+/// Implementation audit round 1, M1 (b): a checkout that finds a live checkout only under the
+/// archive lock, with that checkout's op lock held elsewhere (another request that waits for this
+/// archive lock), does not create a second one. It releases the archive lock, waits on the op
+/// lock, and reuses the live one.
+#[test]
+fn a_checkout_finding_a_held_candidate_under_the_archive_lock_waits_and_reuses_it() {
+    use std::sync::mpsc;
+    let fx = Fixture::new();
+    let checkouts = Arc::new(fx.checkouts());
+    let first = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    // Hidden from the lock-free search, so the asker takes the no-candidate path.
+    checkouts.state().unwrap().live.get_mut(&first.id).unwrap().in_flight = true;
+    let (locked_tx, locked_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let holder = {
+        let (archive, locks) = (fx.archive(), fx.locks());
+        std::thread::spawn(move || {
+            engine::with_archive_lock(&locks, &archive, || {
+                locked_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        })
+    };
+    locked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (done_tx, done_rx) = mpsc::channel::<Manifest>();
+    let asker = {
+        let (checkouts, archive) = (Arc::clone(&checkouts), fx.archive());
+        std::thread::spawn(move || {
+            done_tx
+                .send(checkouts.checkout(&archive, &key(), Duration::from_secs(60)).unwrap())
+                .unwrap();
+        })
+    };
+    // The asker searched, found nothing, and waits for the archive lock.
+    std::thread::sleep(Duration::from_millis(300));
+    let op = Arc::clone(&checkouts.state().unwrap().live[&first.id].op);
+    let held = op.lock().unwrap();
+    checkouts.state().unwrap().live.get_mut(&first.id).unwrap().in_flight = false;
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the checkout created beside a live checkout whose op lock was held"
+    );
+    drop(held);
+    let second = done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    asker.join().unwrap();
+    assert_eq!(second.id, first.id);
+    assert_eq!(checkouts.live_ids().unwrap(), [first.id]);
+}
+
+/// Implementation audit round 1, M2 (probe P-1): a checkout whose dir was moved away, or whose
+/// manifest is gone, is not live. The next checkout makes a fresh dir instead of naming the
+/// missing one.
+#[test]
+fn a_checkout_whose_dir_or_manifest_is_gone_is_not_reused() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    let first = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(3600))
+        .unwrap();
+    let dir = checkouts.dir_of(&first.id);
+    fs::rename(&dir, fx.root().join("saved")).unwrap();
+    let second = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    assert_ne!(second.id, first.id, "a checkout whose dir is gone was handed out");
+    assert_eq!(fs::read(checkouts.dir_of(&second.id).join("a.txt")).unwrap(), b"alpha");
+
+    fs::remove_file(manifest_path(checkouts.root(), &second.id)).unwrap();
+    let third = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    assert_ne!(third.id, second.id, "a checkout whose manifest is gone was handed out");
+    assert!(checkouts.dir_of(&third.id).join("a.txt").is_file());
+}
+
 /// `rm`'s live-checkout check runs under the archive lock, so a checkout must hold that lock from
 /// before its extract until it is registered: a second locker waits through the whole window.
 #[test]

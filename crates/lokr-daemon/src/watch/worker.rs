@@ -30,8 +30,9 @@ pub(super) enum Msg {
 pub(super) struct Worker {
     spec: WatchSpec,
     pub(super) pending: Pending,
-    /// The batch last held for want of a key. It is not retried, nor warned about again, until a
-    /// new file joins it or the archive is unlocked.
+    /// The batch last held for want of a key, or whose `add` failed. Its files stay pending, so
+    /// `lokr status` counts them. It is not retried, nor warned about again, until a new file
+    /// joins it or the archive is unlocked, so a failing batch never retries in a loop.
     pub(super) held: BTreeSet<PathBuf>,
     /// Why the last key resolution failed, when it failed for a reason other than a missing key.
     /// Cleared by the next resolution that gets a key or finds none, and by an unlock.
@@ -261,9 +262,6 @@ impl Worker {
             }
         };
         self.held.clear();
-        for path in &batch {
-            self.pending.forget(path);
-        }
         let names: Vec<String> = batch.iter().map(|p| file_name(p)).collect();
         log::info!(
             "watch {}: batch of {} into {}: {}",
@@ -274,6 +272,9 @@ impl Worker {
         );
         match self.add(&batch, &key) {
             Ok(outcome) => {
+                for path in &batch {
+                    self.pending.forget(path);
+                }
                 log::info!(
                     "watch {}: batch into {} done: added {}, replaced {}, unchanged {}, kept {}",
                     self.dir(),
@@ -303,11 +304,15 @@ impl Worker {
                     );
                 }
             }
-            Err(e) => log::error!(
-                "watch {}: batch into {} failed: {e:#}; its files stay where they are",
-                self.dir(),
-                archive.display()
-            ),
+            Err(e) => {
+                log::error!(
+                    "watch {}: batch into {} failed: {e:#}; its {} files stay where they are, pending, until a new file or an unlock",
+                    self.dir(),
+                    archive.display(),
+                    batch.len()
+                );
+                self.held = batch;
+            }
         }
     }
 

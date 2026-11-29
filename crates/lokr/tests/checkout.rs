@@ -501,6 +501,24 @@ fn second_checkout_returns_the_same_dir() {
     drop(daemon);
 }
 
+/// Implementation audit round 1, M2 (probe P-1): after the checkout dir is moved away, a second
+/// checkout makes a fresh dir that exists, instead of printing the missing one.
+#[test]
+fn a_checkout_whose_dir_was_moved_away_is_not_reused() {
+    let env = Env::new();
+    make_box(&env);
+    let daemon = start(&env);
+    let dir = checkout(&env, &["--for", "1h", "box.7z"]);
+    let saved = dir.with_file_name(format!("{}.saved", id_of(&dir)));
+    fs::rename(&dir, &saved).expect("move the checkout dir away");
+
+    let again = checkout(&env, &["--for", "1m", "box.7z"]);
+    assert_ne!(again, dir, "the moved-away checkout was handed out");
+    assert!(again.is_dir(), "{} does not exist", again.display());
+    assert_eq!(fs::read(again.join("a.txt")).expect("a.txt"), b"alpha");
+    drop(daemon);
+}
+
 /// G5: `lokr checkin <archive>` checks in the archive's one checkout, from any spelling of its
 /// path.
 #[test]

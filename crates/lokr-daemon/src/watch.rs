@@ -265,7 +265,7 @@ impl Watchers {
                     log::error!("watch {}: {e:#}; this watcher is inactive", config.path.display());
                     watchers.entries.push(Entry {
                         path: config.path.display().to_string(),
-                        archive: config.path.join(&config.archive).display().to_string(),
+                        archive: shown_archive(config).display().to_string(),
                         state: Arc::new(Mutex::new(WatchState::Inactive {
                             reason: format!("{e:#}"),
                         })),
@@ -326,6 +326,17 @@ impl Watchers {
             }
         }
     }
+}
+
+/// The archive `lokr status` shows for an entry that did not resolve: its identity when its
+/// directory resolves, else the configured path with `~` expanded (a missing directory has no
+/// canonical form).
+fn shown_archive(config: &WatchConfig) -> PathBuf {
+    configured_archive(config).unwrap_or_else(|| {
+        expand_home(&config.path)
+            .unwrap_or_else(|_| config.path.clone())
+            .join(&config.archive)
+    })
 }
 
 /// Best effort: the identity a config entry's archive would have, for an entry that did not

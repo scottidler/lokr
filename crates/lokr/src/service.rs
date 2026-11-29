@@ -136,9 +136,15 @@ fn exec_word(path: &Path) -> Result<String> {
     }
 }
 
-/// The unit text. No `Environment` line: the unit holds nothing secret. `TimeoutStopSec` widens the
-/// window the daemon has to write back edits at stop; it does not close it.
-pub fn render_unit(daemon: &Path) -> Result<String> {
+/// The unit text. `config`, when given, is passed to the daemon as `--config <config>`, so the
+/// service reads the same config file as the `lokr --config` that installed it. No `Environment`
+/// line: the unit holds nothing secret. `TimeoutStopSec` widens the window the daemon has to write
+/// back edits at stop; it does not close it.
+pub fn render_unit(daemon: &Path, config: Option<&Path>) -> Result<String> {
+    let exec = match config {
+        Some(config) => format!("{} --config {}", exec_word(daemon)?, exec_word(config)?),
+        None => exec_word(daemon)?,
+    };
     Ok(format!(
         "[Unit]\n\
          Description=lokr encrypted locker daemon\n\
@@ -152,7 +158,7 @@ pub fn render_unit(daemon: &Path) -> Result<String> {
          \n\
          [Install]\n\
          WantedBy=default.target\n",
-        exec_word(daemon)?
+        exec
     ))
 }
 
@@ -183,18 +189,26 @@ fn write_atomic(dest: &Path, contents: &str) -> Result<()> {
 }
 
 /// Write the unit for the daemon beside `lokr_exe` into `unit_dir`, reload, `enable --now`.
-/// Re-running overwrites whatever unit is there. Returns the unit path.
-pub fn install(unit_dir: &Path, lokr_exe: &Path, manager: &dyn UserManager) -> Result<PathBuf> {
+/// `config` is the `--config` the user gave `lokr`, forwarded to the daemon; it must be absolute,
+/// since the service runs from another directory. Re-running overwrites whatever unit is there.
+/// Returns the unit path.
+pub fn install(unit_dir: &Path, lokr_exe: &Path, config: Option<&Path>, manager: &dyn UserManager) -> Result<PathBuf> {
     log::debug!(
-        "install: unit_dir={} lokr_exe={}",
+        "install: unit_dir={} lokr_exe={} config={:?}",
         unit_dir.display(),
-        lokr_exe.display()
+        lokr_exe.display(),
+        config
     );
+    if let Some(config) = config
+        && !config.is_absolute()
+    {
+        bail!("config path {} is not absolute", config.display());
+    }
     refuse_build_dir(lokr_exe)?;
     let daemon = sibling_daemon(lokr_exe)?;
     refuse_build_dir(&daemon)?;
     let unit = unit_dir.join(UNIT_NAME);
-    write_atomic(&unit, &render_unit(&daemon)?)?;
+    write_atomic(&unit, &render_unit(&daemon, config)?)?;
     manager.systemctl(&["daemon-reload"])?;
     manager.systemctl(&["enable", "--now", UNIT_NAME])?;
     Ok(unit)

@@ -102,7 +102,7 @@ fn rendered_unit_execs_the_sibling_daemon() {
     let units = root.path().join("units");
     let recorder = Recorder::default();
 
-    let path = service::install(&units, &lokr, &recorder).unwrap();
+    let path = service::install(&units, &lokr, None, &recorder).unwrap();
     assert_eq!(path, units.join("lokr-daemon.service"));
 
     let unit = parse(&fs::read_to_string(&path).unwrap());
@@ -128,6 +128,36 @@ fn rendered_unit_execs_the_sibling_daemon() {
     );
 }
 
+/// Implementation audit round 1, W4: `lokr --config X daemon install` forwards X to the daemon, so
+/// a watch defined only in X runs under the service. A relative X is refused: the service runs
+/// from another directory.
+#[test]
+fn install_forwards_the_config_path_into_exec_start() {
+    let root = tempfile::tempdir().unwrap();
+    let lokr = fake_install(root.path());
+    let units = root.path().join("units");
+    let config = root.path().join("my config/lokr.yml");
+    let recorder = Recorder::default();
+
+    let path = service::install(&units, &lokr, Some(&config), &recorder).unwrap();
+    let unit = parse(&fs::read_to_string(&path).unwrap());
+    assert_eq!(
+        one(&unit, "Service", "ExecStart"),
+        format!(
+            "{} --config \"{}\"",
+            root.path().join("bin/lokr-daemon").display(),
+            config.display()
+        )
+    );
+
+    let recorder = Recorder::default();
+    let err = service::install(&units, &lokr, Some(Path::new("lokr.yml")), &recorder)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("config path lokr.yml is not absolute"), "{err}");
+    assert!(recorder.calls.borrow().is_empty());
+}
+
 #[test]
 fn install_overwrites_a_hand_copied_unit() {
     let root = tempfile::tempdir().unwrap();
@@ -141,8 +171,8 @@ fn install_overwrites_a_hand_copied_unit() {
     .unwrap();
 
     let recorder = Recorder::default();
-    service::install(&units, &lokr, &recorder).unwrap();
-    service::install(&units, &lokr, &recorder).unwrap();
+    service::install(&units, &lokr, None, &recorder).unwrap();
+    service::install(&units, &lokr, None, &recorder).unwrap();
 
     let text = fs::read_to_string(units.join("lokr-daemon.service")).unwrap();
     assert!(!text.contains("%h"), "{text}");
@@ -161,7 +191,9 @@ fn install_refuses_a_binary_under_target() {
     let units = root.path().join("units");
     let recorder = Recorder::default();
 
-    let err = service::install(&units, &lokr, &recorder).unwrap_err().to_string();
+    let err = service::install(&units, &lokr, None, &recorder)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("`target/` build directory"), "{err}");
     assert!(!units.exists(), "nothing is written");
     assert!(recorder.calls.borrow().is_empty(), "the user manager is not touched");
@@ -173,9 +205,14 @@ fn install_with_no_sibling_daemon_is_a_named_error() {
     fs::create_dir_all(root.path().join("bin")).unwrap();
     fs::write(root.path().join("bin/lokr"), b"").unwrap();
     let recorder = Recorder::default();
-    let err = service::install(&root.path().join("units"), &root.path().join("bin/lokr"), &recorder)
-        .unwrap_err()
-        .to_string();
+    let err = service::install(
+        &root.path().join("units"),
+        &root.path().join("bin/lokr"),
+        None,
+        &recorder,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("no lokr-daemon beside"), "{err}");
     assert!(recorder.calls.borrow().is_empty());
 }
@@ -186,7 +223,7 @@ fn uninstall_disables_stops_and_removes() {
     let lokr = fake_install(root.path());
     let units = root.path().join("units");
     let recorder = Recorder::default();
-    service::install(&units, &lokr, &recorder).unwrap();
+    service::install(&units, &lokr, None, &recorder).unwrap();
     recorder.calls.borrow_mut().clear();
 
     assert!(service::uninstall(&units, &recorder).unwrap());

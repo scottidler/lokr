@@ -458,8 +458,11 @@ fn a_failed_key_resolution_is_a_key_error_until_a_flush() {
     assert_eq!(worker.current_state(), WatchState::WaitingForKey { pending: 1 });
 }
 
+/// Inverted by implementation audit round 1, W3 (was `a_rejected_batch_is_logged_and_dropped`): a
+/// rejected batch stays pending and held, not dropped at once. A file that is no longer eligible
+/// (here, a symlink) leaves on the next refresh.
 #[test]
-fn a_rejected_batch_is_logged_and_dropped() {
+fn a_rejected_batch_stays_pending_until_its_file_is_no_longer_eligible() {
     let fx = Fixture::new();
     let keys = unlocked_keys(&fx.dir().join("box.7z"));
     let mut worker = fx.worker(&["*.pdf"], &keys);
@@ -470,10 +473,46 @@ fn a_rejected_batch_is_logged_and_dropped() {
     fs::remove_file(&a).unwrap();
     symlink(fx.root(), &a).unwrap();
     let batch = BTreeSet::from([a.clone()]);
-    worker.archive_batch(batch);
-    assert!(worker.pending.is_empty());
+    worker.archive_batch(batch.clone());
+    assert_eq!(worker.pending.len(), 1, "the failed batch is still counted");
+    assert_eq!(worker.held, batch);
     assert!(fs::symlink_metadata(&a).unwrap().file_type().is_symlink());
     assert!(!fx.dir().join("box.7z").exists());
+    worker.tick(later());
+    assert!(worker.pending.is_empty(), "the refresh drops an ineligible file");
+}
+
+/// Implementation audit round 1, W3: a batch whose `add` fails keeps its files counted in
+/// `pending`, so `lokr status` does not say `pending: 0` with a source on disk. It is not retried
+/// on every tick, only when a new file joins it.
+#[test]
+fn a_failed_batch_stays_counted_and_retries_only_with_a_new_file() {
+    let fx = Fixture::new();
+    let box_7z = fx.dir().join("box.7z");
+    let keys = unlocked_keys(&box_7z);
+    let mut worker = fx.worker(&["*.pdf"], &keys);
+    fs::write(&box_7z, b"not a 7z archive").unwrap();
+    let a = fx.write("a.pdf", b"alpha");
+    worker.on_event(closed(&a));
+    worker.tick(later());
+    assert!(a.exists(), "a failed batch leaves its file in place");
+    assert_eq!(worker.current_state(), WatchState::Watching { pending: 1 });
+
+    // With the archive fixed, a retry would succeed; none runs on a plain tick.
+    fs::remove_file(&box_7z).unwrap();
+    worker.tick(later() + DEBOUNCE);
+    assert!(a.exists(), "the failed batch retried without a new file");
+    assert_eq!(worker.current_state(), WatchState::Watching { pending: 1 });
+
+    let b = fx.write("b.pdf", b"bravo");
+    worker.on_event(closed(&b));
+    worker.tick(later() + DEBOUNCE * 6);
+    assert!(
+        !a.exists() && !b.exists(),
+        "the new file's batch carries the failed one"
+    );
+    assert_eq!(fx.archived().len(), 2);
+    assert_eq!(worker.current_state(), WatchState::Watching { pending: 0 });
 }
 
 #[test]
@@ -503,6 +542,31 @@ fn start_keeps_the_others_when_one_path_is_missing() {
     );
     watchers.flush(&fx.dir().join("box.7z")).unwrap();
     watchers.shutdown();
+    watchers.shutdown();
+}
+
+/// Implementation audit round 1, W5: an inactive watcher shows its archive by identity, like a
+/// running one, so a configured `..` never reaches `lokr status`.
+#[test]
+fn an_inactive_watcher_shows_its_archive_by_identity() {
+    let fx = Fixture::new();
+    let roundabout = WatchConfig {
+        path: fx.root().join("inbox/../inbox"),
+        ..fx.config(&[])
+    };
+    let context = WatchContext {
+        keys: Arc::new(Mutex::new(KeyStore::default())),
+        runtime_dir: fx.runtime_dir(),
+        add_seams: Arc::new(AddSeams::none()),
+        seams: WatchSeams::none(),
+    };
+    let watchers = Watchers::start(&[roundabout], &context);
+    let status = watchers.status();
+    assert!(
+        matches!(&status[0].state, WatchState::Inactive { reason } if reason.contains("no patterns")),
+        "{status:?}"
+    );
+    assert_eq!(status[0].archive, fx.dir().join("box.7z").display().to_string());
     watchers.shutdown();
 }
 

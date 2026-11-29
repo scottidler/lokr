@@ -597,6 +597,38 @@ async fn remove_refusals_that_need_no_key_come_before_a_password() {
     drop(dir);
 }
 
+/// Implementation audit round 1, W2: `ls` and `get` refuse a plaintext-header archive before the
+/// key, as `rm` does, so a cold cache never asks for a password for an archive that is then
+/// refused.
+#[tokio::test]
+async fn list_and_get_refuse_a_plaintext_header_before_a_password() {
+    let (dir, real) = scratch();
+    let d = daemon();
+    let plain = real.join("plain.7z");
+    let mut writer = sevenz_rust2::ArchiveWriter::create(&plain).unwrap();
+    writer
+        .push_archive_entry(sevenz_rust2::ArchiveEntry::new_file("a.txt"), Some(&b"alpha"[..]))
+        .unwrap();
+    writer.finish().unwrap();
+    let refused = format!(
+        "{} is refused by the archive policy: its header is not encrypted",
+        plain.display()
+    );
+    let list = Request::List {
+        archive: plain.display().to_string(),
+    };
+    assert_eq!(error_message(exchange(&d, list).await), refused);
+    let get = Request::Get {
+        archive: plain.display().to_string(),
+        names: vec!["a.txt".into()],
+        dir: real.display().to_string(),
+    };
+    assert_eq!(error_message(exchange(&d, get).await), refused);
+    assert!(!real.join("a.txt").exists());
+    assert!(unlocked(&d).is_empty(), "no refusal asked for a key");
+    drop(dir);
+}
+
 #[test]
 fn request_subject_names_kind_and_archive_never_a_password() {
     let unlock = Request::Unlock {

@@ -166,7 +166,7 @@ fn run() -> Result<()> {
             cmd_unlock(&mut transport, passwords.as_mut(), archive)
         }
         Command::Status { format } => cmd_status(&mut transport()?, *format),
-        Command::Daemon { action } => cmd_daemon(action),
+        Command::Daemon { action } => cmd_daemon(action, cli.config.as_deref()),
         Command::Ls { archive, format } => {
             let mut transport = transport()?;
             let mut passwords = password_source(cli.password_stdin)?;
@@ -490,12 +490,19 @@ fn cmd_get(
     }
 }
 
-fn cmd_daemon(action: &DaemonAction) -> Result<()> {
+/// `config` is `lokr --config`: `install` forwards it, canonical, into the unit's `ExecStart`.
+fn cmd_daemon(action: &DaemonAction, config: Option<&Path>) -> Result<()> {
     let manager = service::SystemctlUser;
     match action {
         DaemonAction::Install => {
             let lokr_exe = std::env::current_exe().context("cannot find the running lokr binary")?;
-            let unit = service::install(&unit_dir()?, &lokr_exe, &manager)?;
+            let config = config
+                .map(|path| {
+                    path.canonicalize()
+                        .with_context(|| format!("cannot resolve config path {}", path.display()))
+                })
+                .transpose()?;
+            let unit = service::install(&unit_dir()?, &lokr_exe, config.as_deref(), &manager)?;
             println!("installed {} and started lokr-daemon", unit.display());
             Ok(())
         }

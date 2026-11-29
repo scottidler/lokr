@@ -13,7 +13,9 @@
 //! - No archive lock: the archive is read through one open fd, so a concurrent publish (a rename)
 //!   leaves this read on the archive it opened.
 //! - A failure after the first write removes what this `get` created, so a retry is not refused
-//!   by its own leftovers.
+//!   by its own leftovers. Each path is removed only while it is still the file or directory this
+//!   `get` made (same device and inode): one replaced since, by an editor's atomic save say, is
+//!   the user's and stays.
 
 mod anchor;
 
@@ -28,7 +30,7 @@ use super::error::{EngineError, SpecProblem};
 use super::hooks::ExtractHooks;
 use super::source::{BlockDecodes, EntryInfo, EntryKind, open_accepted};
 use crate::entry::validate_entry_name;
-use anchor::{Anchor, Made, create_at, mkdir_at};
+use anchor::{Anchor, Ident, Made, Removal, create_at, mkdir_at};
 
 /// What [`get`] wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,9 +166,12 @@ fn write_chosen(
             .parent_of(&entry.name, made)
             .map_err(|e| EngineError::io("cannot create directory", out.join(&entry.name), e))?;
         mkdir_at(parent.as_fd(), leaf).map_err(|e| target_error(out, &entry.name, e, "cannot create directory"))?;
+        let ident = Ident::at(parent.as_fd(), leaf)
+            .map_err(|e| EngineError::io("cannot stat created directory", out.join(&entry.name), e))?;
         made.push(Made {
             name: entry.name.clone(),
             dir: true,
+            ident,
         });
         written.insert(entry.name.clone());
         dirs += 1;
@@ -244,9 +249,11 @@ fn create_file(anchor: &Anchor, out: &Path, name: &str, made: &mut Vec<Made>) ->
         .parent_of(name, made)
         .map_err(|e| EngineError::io("cannot create directory for", out.join(name), e))?;
     let file = create_at(parent.as_fd(), leaf).map_err(|e| target_error(out, name, e, "cannot create"))?;
+    let ident = Ident::of(file.as_fd()).map_err(|e| EngineError::io("cannot stat created file", out.join(name), e))?;
     made.push(Made {
         name: name.to_string(),
         dir: false,
+        ident,
     });
     Ok(file)
 }
@@ -268,18 +275,24 @@ fn run_hook(hooks: &ExtractHooks, path: &Path) -> Result<(), EngineError> {
     }
 }
 
-/// Remove what a failed `get` created, last first. A failure here is logged: the original error is
-/// what the caller sees.
+/// Remove what a failed `get` created, last first, skipping a path replaced since. A failure here
+/// is logged: the original error is what the caller sees.
 fn remove_made(anchor: &Anchor, out: &Path, made: &[Made]) {
+    let mut removed = 0;
     for item in made.iter().rev() {
-        if let Err(e) = anchor.remove(&item.name, item.dir) {
-            log::warn!(
+        match anchor.remove(item) {
+            Ok(Removal::Removed) => removed += 1,
+            Ok(Removal::Replaced) => log::warn!(
+                "get: {} was replaced after this get created it; left in place",
+                out.join(&item.name).display()
+            ),
+            Err(e) => log::warn!(
                 "get: cannot remove {} after a failed get: {e}",
                 out.join(&item.name).display()
-            );
+            ),
         }
     }
-    log::debug!("get: removed {} paths after a failure", made.len());
+    log::debug!("get: removed {removed} of {} paths after a failure", made.len());
 }
 
 #[cfg(test)]

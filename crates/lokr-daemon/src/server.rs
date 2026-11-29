@@ -581,6 +581,20 @@ fn remove(daemon: &Daemon, archive: &str, names: &[String], glob: bool) -> Resul
     })
 }
 
+/// A read of an archive with a plaintext header is refused before the key, as `rm` refuses a write:
+/// the archive policy refuses it once opened, so asking for a password first would only prompt
+/// for an archive that is then refused. The error is the policy's own.
+fn refuse_plaintext_header(identity: &Path) -> Result<()> {
+    if !engine::header_is_encrypted(identity)? {
+        return Err(engine::EngineError::Policy {
+            archive: identity.to_path_buf(),
+            violation: engine::PolicyViolation::HeaderNotEncrypted,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// `ls`: the same checks as `rm` up to the key, then the header inventory. No archive lock and no
 /// block decode: `open_accepted` reads the header through one open fd, so a concurrent publish
 /// (a rename) leaves this read on the archive it opened.
@@ -590,6 +604,7 @@ fn list(daemon: &Daemon, archive: &str) -> Result<Response> {
     if !identity.is_file() {
         bail!("no archive at {}", identity.display());
     }
+    refuse_plaintext_header(&identity)?;
     let key = match custody::resolve_key(&daemon.keys, &identity)? {
         KeyResolution::Ready(key) => key,
         KeyResolution::NeedPassword { create } => {
@@ -613,7 +628,7 @@ fn list(daemon: &Daemon, archive: &str) -> Result<Response> {
 }
 
 /// `get`: everything that can fail without a key fails first (a refused operand, an output dir
-/// that is not an absolute directory, a missing archive), then the key. Then the engine opens the
+/// that is not an absolute directory, a missing archive, a plaintext header), then the key. Then the engine opens the
 /// archive, the operands select (an operand matching nothing names the closest entry), a target in
 /// a watched folder is refused, every target is checked, and only then is anything written. No
 /// archive lock: the archive is read through one open fd, as checkout's extract reads it.
@@ -630,6 +645,7 @@ fn get(daemon: &Daemon, archive: &str, names: &[String], dir: &Path) -> Result<R
     if !identity.is_file() {
         bail!("no archive at {}", identity.display());
     }
+    refuse_plaintext_header(&identity)?;
     let key = match custody::resolve_key(&daemon.keys, &identity)? {
         KeyResolution::Ready(key) => key,
         KeyResolution::NeedPassword { create } => {

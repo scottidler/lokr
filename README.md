@@ -18,7 +18,7 @@ Run these in order:
 
 1. `otto install` builds a release and installs `lokr` and `lokr-daemon` into `~/.cargo/bin`. If `lokr-daemon` is running it is stopped first and started again after, which drops every cached key (`keys dropped: run lokr unlock <archive>`). A tagged release ships both binaries in Linux amd64 and arm64 tarballs.
 2. Write `~/.config/lokr/lokr.yml`. Start from `lokr.example.yml`.
-3. `lokr daemon install` writes `~/.config/systemd/user/lokr-daemon.service` pointing at the `lokr-daemon` beside the `lokr` you ran, then enables and starts it. Run the installed `lokr`, not a `target/` build: that is refused. Re-running it overwrites the unit, and `lokr daemon uninstall` removes it. `lokr daemon status` shows the unit state and whether the socket answers.
+3. `lokr daemon install` writes `~/.config/systemd/user/lokr-daemon.service` pointing at the `lokr-daemon` beside the `lokr` you ran, then enables and starts it. With `lokr --config <file> daemon install`, the unit starts the daemon with `--config <file>` (resolved to an absolute path), so the service reads the same config. Run the installed `lokr`, not a `target/` build: that is refused. Re-running it overwrites the unit, and `lokr daemon uninstall` removes it. `lokr daemon status` shows the unit state and whether the socket answers.
 4. Run `/cli-shakedown` against the installed service.
 
 The unit holds no secrets and no `Environment` line. It sets `TimeoutStopSec=5min` to give the daemon a longer window to write back edits at stop. That widens the window; it does not close it (see the durability boundary).

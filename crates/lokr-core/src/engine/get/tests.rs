@@ -323,3 +323,31 @@ fn get_with_a_wrong_password_is_typed() {
     assert!(matches!(err, EngineError::WrongPassword { .. }), "{err}");
     drop(dir);
 }
+
+/// Implementation audit round 1, W1: an output saved over (an editor's atomic save) before a later
+/// entry fails is the user's file now; the rollback leaves it and removes only what is still its
+/// own.
+#[test]
+fn a_rollback_leaves_an_output_replaced_since_the_get_created_it() {
+    let (dir, archive, out) = archive_of(vec![vec![file("t/a.txt", b"alpha"), file("t/b.txt", b"bravo")]]);
+    let (a, swap) = (out.join("t/a.txt"), out.join("t/.a.txt.swp"));
+    let hooks = ExtractHooks {
+        after_entry: Some(Box::new(move |path| {
+            if path.ends_with("b.txt") {
+                fs::write(&swap, b"saved by the user")?;
+                fs::rename(&swap, &a)?;
+                return Err(io::Error::other("No space left on device"));
+            }
+            Ok(())
+        })),
+    };
+    let err = get(&archive, &key(), &out, pick(&["t/a.txt", "t/b.txt"]), &hooks).unwrap_err();
+    assert!(err.to_string().contains("No space left on device"), "{err}");
+    assert_eq!(fs::read(out.join("t/a.txt")).unwrap(), b"saved by the user");
+    assert_eq!(
+        tree(&out),
+        ["t", "t/a.txt"],
+        "b.txt is removed; t holds the user's file, so it stays"
+    );
+    drop(dir);
+}
