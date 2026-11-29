@@ -1,13 +1,14 @@
 //! The archive engine over sevenz-rust2: open with a password, list, stream-hash entries, the
 //! archive policy, append a batch as one solid block with raw copy of existing blocks, replace
-//! entries, and the inventory gate, all behind an atomic, locked write; plus extract and the
-//! checkout write-back, the merge of one archive into another, and the removal of selected
-//! entries.
+//! entries, and the inventory gate, all behind an atomic, locked write; plus extract, the
+//! selective `get`, the checkout write-back, the merge of one archive into another, and the
+//! removal of selected entries.
 
 mod add;
 mod crypto;
 mod error;
 mod extract;
+mod get;
 mod hooks;
 mod inventory;
 mod lock;
@@ -23,6 +24,7 @@ pub use add::{AddAction, AddReport, AddedItem, ClashRule, add, add_and_then};
 pub use crypto::{ArchiveKey, KDF_NUM_CYCLES_POWER};
 pub use error::{EngineError, PolicyViolation, SpecProblem};
 pub use extract::{Extracted, extract};
+pub use get::{GetReport, get};
 pub use hooks::{ExtractHooks, NameHook, PathHook, WriteHooks};
 pub use inventory::{Crc32Display, InventoryMismatch};
 pub use lock::{LockDir, with_archive_lock};

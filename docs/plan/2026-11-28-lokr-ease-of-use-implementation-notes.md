@@ -146,3 +146,57 @@ Design: `docs/plan/2026-11-28-lokr-ease-of-use.md`. One section per phase, appen
 ### Open questions
 - `status` JSON expiry is local time (`2026-11-28 17:07 PST`), per the design's Time rule, not RFC 3339. A script consuming `status --format json` would want the raw stamp; confirm local time is right for both formats.
 - `README.md` and `plugin/skills/*` do not mention `ls` or the `status` format change. Phase 8 owns them.
+
+## Phase 5: `lokr get`
+
+### Design decisions
+- Shared selection: `remove.rs`'s operand code (`Operands`, `OperandError`, `NoMatch`, `suggest`, the glob matcher, `selectable_paths`, `subtree`) moved verbatim to `lokr-daemon/src/select.rs`, with its tests in `select/tests.rs`. `remove.rs` keeps the reply previews (`NAME_PREVIEW_BYTES`, `preview`, `list_preview`, `json_len`). `get` parses its operands with `Operands::parse(names, false)`: literal names only, rm's normalization and subtree rule, and the same did-you-mean on no match.
+- Engine: `lokr_core::engine::get(archive, key, out, select, hooks) -> GetReport` (`engine/get.rs`), shaped like `engine::remove`: the selector runs on the inventory and its error comes back as the caller's `E`. It opens with `open_accepted` (no archive lock; one open fd, as checkout's extract reads), refuses a duplicate or invalid name anywhere in the inventory, then an empty selection (`SpecProblem::NothingSelected`) or a name not in the archive (new `SpecProblem::NotInArchive`).
+- Target check (`get.rs` `check_targets`), before the first write: for each selected name, every parent under `out` is `lstat`ed; a non-directory (a symlink included) is the new `EngineError::TargetBlocked`, a missing parent ends the walk. A target with anything at its path (a dangling symlink included) is the new `EngineError::TargetExists`.
+- Anchored writes (`engine/get/anchor.rs`): the output dir is opened `O_DIRECTORY|O_NOFOLLOW`; each parent is `mkdirat` 0700 (an existing one is reused) then `openat(O_DIRECTORY|O_NOFOLLOW)`; each file is `openat(O_CREAT|O_EXCL|O_NOFOLLOW)` 0600. An `EEXIST` at write time is `TargetExists`, never an overwrite. libc only (lokr-core has no nix), with one `SAFETY` comment per call.
+- Write order: selected dir entries (sorted, so a parent entry precedes its children, created empty 0700), then empty files (no decode), then one decode per block holding a selected file. The callback skips unselected entries, and the decoder drains them. `GetReport` carries `written`, `files`, `dirs`, `blocks_decoded` and `blocks`.
+- A failure after the first write removes what this `get` created, last first, by re-walking from the anchor without following symlinks (`remove_made`). Otherwise a retry would be refused by its own partial output under the never-overwrite rule. A file someone else put into a dir `get` made keeps that dir.
+- Watch rule in the daemon (`lokr-daemon/src/get.rs` `check_unwatched`), run inside the selector so it sees the selected names: a target whose parent directory equals a running watcher's folder is `IntoWatchedFolder`, naming the target, the folder and its archive. Only the parent is compared, because a watcher watches only its folder's own entries.
+- Server arm `get` (`server.rs`): identity, `check_archive_destination` (as `ls`), operands, output dir absolute and a directory, archive exists. Then the key (`NeedPassword` as everywhere). Then `engine::get`. Info line `get: <archive>: wrote F files and D dirs into <dir> (K of B blocks decoded)`. Reply `OpResult::Got { dir, written, names, more }`, with names capped by `preview` at `NAME_PREVIEW_BYTES`.
+- Wire: `Request::Get { archive, names, dir }`, with a Debug arm and a `request_subject` arm (`get <archive>`).
+- CLI: `lokr get [-o|--output DIR] <ARCHIVE> <NAME>...`. `cmd_get` canonicalizes `-o` (or the cwd) and refuses a non-directory before sending. stdout is `<archive>: wrote N into <dir>`, then one indented line per name and `... and M more`, escaped as rm escapes (`crates/lokr/src/got.rs`).
+- `password_never_logged` (`tests/custody.rs`) now runs a `get` of an archive with no key: it prompts, caches the key and writes the entry. It then runs a `get` whose prompted password opens nothing, and greps every log for the get password in UTF-8 and UTF-16. It checks that `request: Get` and the `get:` info line are present, and that the refused get's password left a warn line.
+- `skeleton.rs` lists `get` in `--help` and in the no-daemon list.
+- Each new named test was broken once on purpose and seen to fail, then restored. The mutations ran one at a time, each restored file touched so cargo rebuilt it:
+  - `get_one_entry_decodes_only_its_block` (e2e and unit) and `an_empty_file_or_a_directory_decodes_no_block`: decode every block of the archive. All three failed.
+  - `get_refuses_an_existing_target_and_writes_nothing`, `an_existing_target_is_refused_before_anything_is_written` and `a_file_or_a_symlink_in_a_parent_s_way_is_refused`: `check_targets` returns `Ok` at once. The first unit test at first still passed: `O_EXCL` refused `b.txt` and the cleanup removed `a.txt`, so the tree came back identical. Both the unit and the e2e test now also assert the output dir's mtime is unchanged, and all three fail.
+  - `get_into_a_watched_dir_is_refused`, `a_target_in_a_watched_output_dir_is_refused` and `a_target_whose_parent_is_a_watched_subdir_of_the_output_dir_is_refused`: `check_unwatched` checks nothing (all failed). It was then made to compare the output dir instead of the target's parent; the subdir cases failed.
+  - `targets_beside_or_below_a_watched_folder_are_allowed`: the rule widened to the watched folder's whole subtree. It failed.
+  - `get_writes_mode_0600` and `get_writes_only_the_selected_entries_with_private_modes`: `FILE_MODE` 0644. Both failed.
+  - `get_error_prints_no_location_line`: stderr printed `{err:?}`. It failed on `Location:`.
+  - `a_symlink_swapped_in_after_the_check_redirects_nothing`: `O_NOFOLLOW` dropped from the directory walk. The write landed behind the symlink.
+  - `a_failed_write_removes_what_the_get_created` and `a_target_taken_after_the_check_is_never_overwritten_and_the_get_is_undone`: cleanup made a no-op. Both failed.
+  - `selector_refusal_empty_selection_and_unknown_names_write_nothing`: an unknown name skipped instead of refused. It failed.
+  - `an_existing_parent_directory_is_written_into`: an existing parent directory treated as in the way. It failed.
+  - `get_with_a_wrong_password_is_typed`: the open error mapped to `NoArchive`. It failed.
+  - `password_never_logged` (the get part): the `get:` info line renamed. It failed.
+  - `get_round_trips_and_its_wire_shape_is_tagged`: Debug arm renamed. It failed.
+  - `names_the_dir_and_every_written_entry` and `counts_the_names_not_listed_and_escapes_control_characters`: names dropped, then the `more` line dropped. Each failed.
+
+### Deviations
+- The design says writes are anchored to the output dir fd "as extract does". `extract` writes through joined paths, with `O_NOFOLLOW` on the last component only. `get` anchors every component to the dir fd (`anchor.rs`), and `extract` is unchanged: checkout writes into a fresh dir under the 0700 runtime dir, so nothing else can race it.
+- The design gives `-o <DIR>` only; the long form is `--output`.
+- The design does not specify `get`'s stdout. It mirrors rm's: a header line naming the archive, the count and the canonical output dir, then the names.
+- Cleanup after a failed write is not in the design. Without it, a partial `get` would block its own retry under the never-overwrite rule.
+- The watch rule uses running watchers (`Watchers::specs`). An inactive watcher watches nothing, so a target in its configured folder is allowed.
+- The watch rule applies to every target, a selected directory entry included, as the design's wording reads. A watcher would not archive a directory, so this refuses slightly more than needed.
+- `SpecProblem::NothingSelected` now reads `no entry is selected` (was `... for removal`), since rm and get share it. No test asserted the old text.
+- The e2e decode test reads the daemon's `get:` info line for `1 of 3 blocks decoded`. That counter is the engine's `BlockDecodes`, which every decode goes through. The engine unit test asserts the same through `GetReport.blocks_decoded`.
+- `password_never_logged`: a refused `get` fails at the CLI's unlock (the prompted password opens nothing), so its warn line is `unlock <archive> failed: wrong password`, not `get ... failed`. The test asserts that line appears twice for `other.7z`, once from the refused ls and once from the refused get.
+- Tests beyond the five named e2e tests: 11 engine unit tests (`engine/get/tests.rs`), 3 daemon unit tests (`get.rs`), 1 IPC test, 2 renderer tests.
+
+### Tradeoffs
+- Engine-side target check with the watch rule in the daemon's selector vs one daemon-side check: the filesystem rule belongs with the anchored writes it guards. The watch config exists only in the daemon, and the selector is the one point that has both the selection and the daemon state before anything is written.
+- `lstat` on lexical paths for the check vs walking it through fds: the output dir is canonical and a symlinked parent is refused, so at check time the lexical path is the anchored one. The fd walk at write time covers a race after the check.
+- Cleanup by re-walking from the anchor vs holding one fd per created file: holding fds would run into the open-file limit on a large selection; the re-walk does not follow symlinks.
+- `Operands` moved to its own `select` module vs kept in `remove.rs` and imported by `get`: the design asks for a shared module, and the doc header now says it serves both verbs.
+
+### Open questions
+- An output dir under lokr's runtime dir (a checkout dir, say) is not refused. The design is silent on it. A file `get` puts into a live checkout would be written back at checkin as a new entry. Should `get` refuse `-o` under the runtime dir, as writes refuse an archive there?
+- Confirm `--output` as the long form of `-o`.
+- `README.md` and `plugin/skills/*` do not mention `get`. Phase 8 owns them.

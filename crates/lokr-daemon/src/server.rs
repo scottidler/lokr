@@ -6,20 +6,22 @@
 //!   read into one zeroed, never-reallocated `Zeroizing` buffer, because an `Unlock` line holds a
 //!   password.
 //! - Every connection is its own task, and archive work (the KDF of `Unlock`, key probing, `add`,
-//!   `checkout`, `checkin`, `merge`, `rm`, and hashing checkouts for `status`) runs on a blocking
-//!   worker, so the accept loop and `status` answer during a long operation.
+//!   `checkout`, `checkin`, `merge`, `rm`, `ls`, `get`, and hashing checkouts for `status`) runs
+//!   on a blocking worker, so the accept loop and `status` answer during a long operation.
 //! - Every `Response::Error` is logged at warn with the request kind and its archive (or
 //!   checkout id), never a password: a failed operation leaves a line in the daemon log.
 
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::os::fd::AsFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eyre::{Result, bail, eyre};
-use lokr_core::engine::{self, ClashRule, EngineError, LockDir, MergeAction, PolicyViolation, Publish, WriteHooks};
+use lokr_core::engine::{
+    self, ClashRule, EngineError, ExtractHooks, LockDir, MergeAction, PolicyViolation, Publish, WriteHooks,
+};
 use lokr_ipc::{
     AddPath, AddedEntry, KeptSource, MAX_LINE_BYTES, OpResult, Request, Response, SavedAs, StatusReport, decode_line,
     encode_line,
@@ -33,10 +35,12 @@ use crate::checkout::manifest::{format_time, is_valid_id};
 use crate::checkout::{Checkouts, Lookup, SettleMode, Settled};
 use crate::custody::{self, KeyResolution, SourceKey, lock_keys};
 use crate::destination::check_archive_destination;
+use crate::get::{Watched, check_unwatched};
 use crate::keystore::KeyStore;
 use crate::peer::PeerCredentials;
-use crate::remove::{NAME_PREVIEW_BYTES, Operands, list_preview, preview};
+use crate::remove::{NAME_PREVIEW_BYTES, list_preview, preview};
 use crate::seams::AddSeams;
+use crate::select::Operands;
 use crate::watch::Watchers;
 use crate::{add, merge};
 
@@ -247,6 +251,9 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Response {
             on_worker(daemon, move |daemon| remove(daemon, &archive, &names, glob)).await
         }
         Request::List { archive } => on_worker(daemon, move |daemon| list(daemon, &archive)).await,
+        Request::Get { archive, names, dir } => {
+            on_worker(daemon, move |daemon| get(daemon, &archive, &names, Path::new(&dir))).await
+        }
     };
     outcome.unwrap_or_else(|e| {
         let message = format!("{e:#}");
@@ -266,6 +273,7 @@ pub fn request_subject(request: &Request) -> String {
         Request::Merge { src, dst } => format!("merge {src} into {dst}"),
         Request::Remove { archive, .. } => format!("rm {archive}"),
         Request::List { archive } => format!("ls {archive}"),
+        Request::Get { archive, .. } => format!("get {archive}"),
         Request::Status => "status".to_string(),
     }
 }
@@ -571,6 +579,60 @@ fn list(daemon: &Daemon, archive: &str) -> Result<Response> {
     );
     Ok(Response::Ok {
         result: OpResult::Listed { entries: listed, more },
+    })
+}
+
+/// `get`: everything that can fail without a key fails first (a refused operand, an output dir
+/// that is not an absolute directory, a missing archive), then the key. Then the engine opens the
+/// archive, the operands select (an operand matching nothing names the closest entry), a target in
+/// a watched folder is refused, every target is checked, and only then is anything written. No
+/// archive lock: the archive is read through one open fd, as checkout's extract reads it.
+fn get(daemon: &Daemon, archive: &str, names: &[String], dir: &Path) -> Result<Response> {
+    let identity = custody::identity_of(archive)?;
+    check_archive_destination(&identity, &daemon.runtime_dir)?;
+    let operands = Operands::parse(names, false)?;
+    if !dir.is_absolute() {
+        bail!("output directory {} is not absolute", dir.display());
+    }
+    if !dir.is_dir() {
+        bail!("output directory {} is not a directory", dir.display());
+    }
+    if !identity.is_file() {
+        bail!("no archive at {}", identity.display());
+    }
+    let key = match custody::resolve_key(&daemon.keys, &identity)? {
+        KeyResolution::Ready(key) => key,
+        KeyResolution::NeedPassword { create } => {
+            return Ok(Response::NeedPassword {
+                archive: identity.display().to_string(),
+                create,
+            });
+        }
+    };
+    let watched = Watched::of(&daemon.watchers.specs());
+    let select = |entries: &[engine::EntryInfo]| -> Result<BTreeSet<String>> {
+        let selected = operands.select(&identity, entries)?;
+        check_unwatched(dir, &selected, &watched)?;
+        Ok(selected)
+    };
+    let report = engine::get(&identity, &key, dir, select, &ExtractHooks::none())?;
+    log::info!(
+        "get: {}: wrote {} files and {} dirs into {} ({} of {} blocks decoded)",
+        identity.display(),
+        report.files,
+        report.dirs,
+        dir.display(),
+        report.blocks_decoded,
+        report.blocks
+    );
+    let (listed, more) = preview(&report.written, NAME_PREVIEW_BYTES);
+    Ok(Response::Ok {
+        result: OpResult::Got {
+            dir: dir.display().to_string(),
+            written: u64::try_from(report.written.len()).unwrap_or(u64::MAX),
+            names: listed,
+            more,
+        },
     })
 }
 

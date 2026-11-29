@@ -15,6 +15,7 @@ const PASSWORD: &str = "Zebra-Quartz-9931-custody";
 /// `rm.7z`'s own password, never cached before its `rm`, so that `rm` has to prompt.
 const RM_PASSWORD: &str = "Walrus-Ember-4417-remove";
 const LS_PASSWORD: &str = "Heron-Quartz-9063-listing";
+const GET_PASSWORD: &str = "Kestrel-Marble-3378-getting";
 
 /// What `lokr` says when nothing answers on `env`'s socket.
 fn no_daemon(env: &Env) -> String {
@@ -112,6 +113,28 @@ fn password_never_logged() {
         "ls of an archive the password does not open"
     );
 
+    // `get` on an archive with no key prompts, caches the key, and writes the entry. Its password
+    // differs from every cached one, so only the prompt can have supplied it.
+    let get_archive = env.make_archive("get.7z", GET_PASSWORD);
+    fs::create_dir(env.work().join("got")).expect("mkdir got");
+    let out = env.lokr(
+        &["--password-stdin", "get", "-o", "got", "get.7z", "statement.pdf"],
+        &format!("{GET_PASSWORD}\n"),
+    );
+    assert!(out.status.success(), "get: {}", text(&out.stderr));
+    assert!(env.work().join("got/statement.pdf").is_file(), "get wrote nothing");
+    // A refused get (a password that does not open the archive) is logged at warn, never with the
+    // password.
+    let out = env.lokr(
+        &["--password-stdin", "get", "-o", "got", "other.7z", "statement.pdf"],
+        &format!("{GET_PASSWORD}\n"),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "get of an archive the password does not open"
+    );
+
     let status = env.lokr(&["status"], "");
     assert!(status.status.success(), "status: {}", text(&status.stderr));
     let shown = text(&status.stdout);
@@ -120,8 +143,12 @@ fn password_never_logged() {
     assert!(shown.contains(&added.display().to_string()), "{shown}");
     assert!(shown.contains(&rm_archive.display().to_string()), "{shown}");
     assert!(shown.contains(&ls_archive.display().to_string()), "{shown}");
+    assert!(shown.contains(&get_archive.display().to_string()), "{shown}");
     assert!(
-        !shown.contains(PASSWORD) && !shown.contains(RM_PASSWORD) && !shown.contains(LS_PASSWORD),
+        !shown.contains(PASSWORD)
+            && !shown.contains(RM_PASSWORD)
+            && !shown.contains(LS_PASSWORD)
+            && !shown.contains(GET_PASSWORD),
         "{shown}"
     );
 
@@ -131,7 +158,18 @@ fn password_never_logged() {
     let logs = env.all_logs();
     let rm_utf16: Vec<u8> = RM_PASSWORD.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let ls_utf16: Vec<u8> = LS_PASSWORD.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let get_utf16: Vec<u8> = GET_PASSWORD.encode_utf16().flat_map(u16::to_le_bytes).collect();
     for (path, bytes) in &logs {
+        assert!(
+            !contains(bytes, GET_PASSWORD.as_bytes()),
+            "get password in {}",
+            path.display()
+        );
+        assert!(
+            !contains(bytes, &get_utf16),
+            "UTF-16 get password in {}",
+            path.display()
+        );
         assert!(
             !contains(bytes, LS_PASSWORD.as_bytes()),
             "ls password in {}",
@@ -178,6 +216,12 @@ fn password_never_logged() {
         "request: Remove".to_string(),
         "request: List".to_string(),
         format!("list: {}: 1 entries, 1 listed", ls_archive.display()),
+        "request: Get".to_string(),
+        format!(
+            "get: {}: wrote 1 files and 0 dirs into {} (1 of 1 blocks decoded)",
+            get_archive.display(),
+            env.work().join("got").display()
+        ),
         format!("unlock: {rm_shown} unlocked"),
         format!("rm {rm_shown} failed: statement.pdf matches no entry in {rm_shown}"),
         format!("unlock {rm_shown} failed: wrong password"),
@@ -188,6 +232,18 @@ fn password_never_logged() {
             text(daemon_log)
         );
     }
+    // The refused ls and the refused get each prompted, and the daemon refused each password's
+    // unlock with a warn line naming the archive, never the password.
+    let other_refused = format!(
+        "unlock {} failed: wrong password",
+        env.work().join("other.7z").display()
+    );
+    assert_eq!(
+        text(daemon_log).lines().filter(|l| l.contains(&other_refused)).count(),
+        2,
+        "{}",
+        text(daemon_log)
+    );
     // The add ran at this level too: its request is in both logs.
     for (name, line) in [("lokr-daemon.log", "request: Add"), ("lokr.log", "send: Add")] {
         let (_, bytes) = logs

@@ -58,6 +58,15 @@ pub enum Request {
     List {
         archive: String,
     },
+    /// Write the named entries into `dir`, as `<dir>/<entry name>`. Takes no lock; decodes only
+    /// the blocks holding a named file.
+    Get {
+        archive: String,
+        /// Literal entry names as typed; the daemon normalizes and matches them as `rm` does.
+        names: Vec<String>,
+        /// The output directory, canonicalized by the client.
+        dir: String,
+    },
     Status,
 }
 
@@ -103,6 +112,12 @@ impl fmt::Debug for Request {
                 .field("glob", glob)
                 .finish(),
             Request::List { archive } => f.debug_struct("List").field("archive", archive).finish(),
+            Request::Get { archive, names, dir } => f
+                .debug_struct("Get")
+                .field("archive", archive)
+                .field("names", names)
+                .field("dir", dir)
+                .finish(),
             Request::Status => f.write_str("Status"),
         }
     }
@@ -166,6 +181,16 @@ pub enum OpResult {
         /// Sorted by name, up to a cap on their encoded size.
         entries: Vec<ListedEntry>,
         /// Entries past the cap, not listed.
+        more: u64,
+    },
+    Got {
+        /// The output directory written into.
+        dir: String,
+        /// Entries written: files and directory entries.
+        written: u64,
+        /// The written entry names, sorted, up to a cap on their encoded size.
+        names: Vec<String>,
+        /// Written names past the cap, not listed.
         more: u64,
     },
     Status(StatusReport),

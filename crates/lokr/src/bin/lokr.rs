@@ -79,6 +79,16 @@ enum Command {
         #[arg(long, value_enum, ignore_case = true)]
         format: Option<Format>,
     },
+    /// Write entries out of an archive into a directory; never overwrites a file
+    Get {
+        archive: PathBuf,
+        /// Entry names, taken literally, as `lokr ls` prints them; a directory takes its subtree
+        #[arg(required = true, value_name = "NAME")]
+        names: Vec<String>,
+        /// The directory to write <DIR>/<entry name> into (default: the current directory)
+        #[arg(short = 'o', long = "output", value_name = "DIR")]
+        output: Option<PathBuf>,
+    },
     /// Show unlocked archives, checkouts and watchers
     Status {
         /// yaml on a tty, json when piped
@@ -97,6 +107,7 @@ impl Command {
             Command::Rm { .. } => "rm",
             Command::Unlock { .. } => "unlock",
             Command::Ls { .. } => "ls",
+            Command::Get { .. } => "get",
             Command::Status { .. } => "status",
         }
     }
@@ -137,6 +148,11 @@ fn run() -> Result<()> {
             let mut transport = transport()?;
             let mut passwords = password_source(cli.password_stdin)?;
             cmd_ls(&mut transport, passwords.as_mut(), archive, *format)
+        }
+        Command::Get { archive, names, output } => {
+            let mut transport = transport()?;
+            let mut passwords = password_source(cli.password_stdin)?;
+            cmd_get(&mut transport, passwords.as_mut(), archive, names, output.as_deref())
         }
         Command::Add {
             archive,
@@ -400,6 +416,48 @@ fn cmd_ls(
             Ok(())
         }
         other => bail!("unexpected response to ls: {other:?}"),
+    }
+}
+
+/// The output directory is resolved here, canonical, so the daemon writes where the user meant
+/// whatever its own cwd. Operands go out as typed, like rm's.
+fn cmd_get(
+    transport: &mut dyn Transport,
+    passwords: &mut dyn PasswordSource,
+    archive: &Path,
+    names: &[String],
+    output: Option<&Path>,
+) -> Result<()> {
+    let archive = identity(archive)?;
+    let dir = match output {
+        Some(dir) => dir.to_path_buf(),
+        None => std::env::current_dir().context("cannot read the current directory")?,
+    };
+    let dir = dir
+        .canonicalize()
+        .with_context(|| format!("cannot resolve output directory {}", dir.display()))?;
+    if !dir.is_dir() {
+        bail!("output directory {} is not a directory", dir.display());
+    }
+    let request = Request::Get {
+        archive: utf8(&archive)?,
+        names: names.to_vec(),
+        dir: utf8(&dir)?,
+    };
+    match client::request_with_password(transport, passwords, &request)? {
+        OpResult::Got {
+            dir,
+            written,
+            names,
+            more,
+        } => {
+            print!(
+                "{}",
+                lokr::got::render(&archive.display().to_string(), &dir, written, &names, more)
+            );
+            Ok(())
+        }
+        other => bail!("unexpected response to get: {other:?}"),
     }
 }
 

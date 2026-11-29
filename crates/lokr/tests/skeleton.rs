@@ -25,7 +25,9 @@ fn help_lists_every_subcommand() {
     let out = run(env!("CARGO_BIN_EXE_lokr"), &["--help"], &home);
     assert!(out.status.success());
     let text = String::from_utf8(out.stdout).expect("utf8");
-    for sub in ["add", "checkout", "checkin", "merge", "rm", "ls", "unlock", "status"] {
+    for sub in [
+        "add", "checkout", "checkin", "merge", "rm", "ls", "get", "unlock", "status",
+    ] {
         assert!(text.contains(&format!("\n  {sub} ")), "--help missing {sub}:\n{text}");
     }
     assert!(text.contains("--password-stdin"));
@@ -46,6 +48,7 @@ fn built_subcommands_are_no_longer_stubs() {
         &["merge", "s.7z", "d.7z"][..],
         &["rm", "a.7z", "f"][..],
         &["rm", "--glob", "a.7z", "*.pdf"][..],
+        &["get", "a.7z", "f"][..],
     ] {
         let out = run(env!("CARGO_BIN_EXE_lokr"), args, &home);
         assert_eq!(out.status.code(), Some(1), "{args:?}");

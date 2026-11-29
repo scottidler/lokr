@@ -293,3 +293,29 @@ fn list_round_trips_and_its_wire_shape_is_tagged() {
         "{\"version\":1,\"type\":\"list\",\"archive\":\"/a.7z\"}\n"
     );
 }
+
+#[test]
+fn get_round_trips_and_its_wire_shape_is_tagged() {
+    let request = Request::Get {
+        archive: "/a.7z".into(),
+        names: vec!["trip/a.jpg".into(), "notes.txt".into()],
+        dir: "/out".into(),
+    };
+    roundtrip_request(request.clone());
+    assert_eq!(
+        format!("{request:?}"),
+        r#"Get { archive: "/a.7z", names: ["trip/a.jpg", "notes.txt"], dir: "/out" }"#
+    );
+    assert_eq!(
+        encode_line(request).unwrap(),
+        "{\"version\":1,\"type\":\"get\",\"archive\":\"/a.7z\",\"names\":[\"trip/a.jpg\",\"notes.txt\"],\"dir\":\"/out\"}\n"
+    );
+    roundtrip_response(Response::Ok {
+        result: OpResult::Got {
+            dir: "/out".into(),
+            written: 3,
+            names: vec!["notes.txt".into(), "trip/a.jpg".into()],
+            more: 1,
+        },
+    });
+}

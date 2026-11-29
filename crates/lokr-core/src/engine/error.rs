@@ -59,6 +59,17 @@ pub enum EngineError {
     #[error("no archive at {archive}")]
     NoArchive { archive: PathBuf },
 
+    /// `get` found something at a target's path before it wrote anything, or something took the
+    /// path after that check. Nothing is overwritten.
+    #[error(
+        "{target} already exists; lokr get never overwrites, so nothing was written; move it away or pass -o another directory"
+    )]
+    TargetExists { target: PathBuf },
+
+    /// `get` found a non-directory (a symlink included) where a target needs a directory.
+    #[error("{path} is in the way of {target}: it is not a directory, so nothing was written")]
+    TargetBlocked { path: PathBuf, target: PathBuf },
+
     #[error("{archive} holds entry {name:?} more than once")]
     DuplicateEntry { archive: PathBuf, name: String },
 
@@ -151,7 +162,10 @@ pub enum SpecProblem {
     /// can create both, so the archive could never be extracted again.
     #[error("entry {entry:?} needs {file:?} to be a directory, but the archive would hold {file:?} as a file")]
     FileIsParent { file: String, entry: String },
-    /// A remove whose selector chose no entry: nothing is written.
-    #[error("no entry is selected for removal")]
+    /// A remove or a get whose selector chose no entry: nothing is written.
+    #[error("no entry is selected")]
     NothingSelected,
+    /// A selector chose a name the archive does not hold.
+    #[error("entry {0:?} is not in the archive")]
+    NotInArchive(String),
 }
