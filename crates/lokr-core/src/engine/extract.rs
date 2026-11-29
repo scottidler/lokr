@@ -159,6 +159,8 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+
+    use crate::engine::LockDir;
     use std::path::PathBuf;
 
     use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
@@ -199,6 +201,7 @@ mod tests {
             &archive,
             &key(),
             vec![file("a.txt", b"alpha"), file("d/b.txt", b"bravo"), file("d/empty", b"")],
+            &LockDir::new(&real),
             &WriteHooks::none(),
         )
         .unwrap();
@@ -206,6 +209,7 @@ mod tests {
             &archive,
             &key(),
             vec![NewEntry::Dir { name: "hollow".into() }, file("c.txt", b"charlie")],
+            &LockDir::new(&real),
             &WriteHooks::none(),
         )
         .unwrap();
@@ -270,6 +274,7 @@ mod tests {
             &archive,
             &key(),
             vec![file("a.txt", b"alpha"), file("b.txt", b"bravo")],
+            &LockDir::new(&real),
             &WriteHooks::none(),
         )
         .unwrap();
@@ -285,7 +290,14 @@ mod tests {
     fn extract_with_wrong_password_is_typed() {
         let (dir, real) = scratch();
         let archive = real.join("box.7z");
-        add(&archive, &key(), vec![file("a.txt", b"alpha")], &WriteHooks::none()).unwrap();
+        add(
+            &archive,
+            &key(),
+            vec![file("a.txt", b"alpha")],
+            &LockDir::new(&real),
+            &WriteHooks::none(),
+        )
+        .unwrap();
         let err = extract(
             &archive,
             &ArchiveKey::new("nope").unwrap(),

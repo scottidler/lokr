@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eyre::{Result, bail, eyre};
-use lokr_core::engine::{self, EngineError, MergeAction, PolicyViolation, Publish, WriteHooks};
+use lokr_core::engine::{self, EngineError, LockDir, MergeAction, PolicyViolation, Publish, WriteHooks};
 use lokr_ipc::{
     AddPath, KeptSource, MAX_LINE_BYTES, OpResult, Request, Response, SavedAs, StatusReport, decode_line, encode_line,
 };
@@ -70,6 +70,7 @@ impl Daemon {
     ) -> Self {
         let checkouts = Checkouts::new(
             runtime_dir.join(CHECKOUTS_DIR),
+            runtime_dir.clone(),
             own_uid,
             Arc::new(SystemClock),
             DEFAULT_CHECKOUT_DURATION,
@@ -111,6 +112,11 @@ impl Daemon {
     pub fn with_add_seams(mut self, seams: AddSeams) -> Self {
         self.add_seams = seams;
         self
+    }
+
+    /// The per-archive write locks' dir under the runtime dir, created when missing.
+    fn locks(&self) -> Result<LockDir> {
+        crate::instance::prepare_lock_dir(&self.runtime_dir, self.own_uid)
     }
 }
 
@@ -361,7 +367,7 @@ fn add(daemon: &Daemon, archive: &str, paths: &[AddPath], cwd: &str) -> Result<R
             });
         }
     };
-    let outcome = add::run(&identity, &key, plan, &daemon.add_seams)?;
+    let outcome = add::run(&identity, &key, plan, &daemon.locks()?, &daemon.add_seams)?;
     let kept = outcome
         .kept
         .into_iter()
@@ -418,7 +424,15 @@ fn merge(daemon: &Daemon, src: &str, dst: &str) -> Result<Response> {
         KeyResolution::NeedPassword { .. } => return Ok(need_password(&dst)),
     };
     let staging = merge::prepare_staging(&daemon.runtime_dir, daemon.own_uid)?;
-    let report = engine::merge(&src, src_key.as_ref(), &dst, &dst_key, &staging, &WriteHooks::none())?;
+    let report = engine::merge(
+        &src,
+        src_key.as_ref(),
+        &dst,
+        &dst_key,
+        &staging,
+        &daemon.locks()?,
+        &WriteHooks::none(),
+    )?;
     if let Some(Publish::PublishedUncertain { error }) = &report.publish {
         bail!("archive written, durability not confirmed: {error}");
     }
@@ -486,7 +500,7 @@ fn remove(daemon: &Daemon, archive: &str, names: &[String], glob: bool) -> Resul
         }
         Ok(operands.select(&identity, entries)?)
     };
-    let report = engine::remove(&identity, &key, select, &WriteHooks::none())?;
+    let report = engine::remove(&identity, &key, select, &daemon.locks()?, &WriteHooks::none())?;
     if let Publish::PublishedUncertain { error } = &report.publish {
         bail!("archive written, durability not confirmed: {error}");
     }

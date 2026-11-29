@@ -15,6 +15,7 @@ mod merge;
 mod protection;
 mod remove;
 mod source;
+mod stamp;
 mod write;
 mod write_back;
 
@@ -24,7 +25,7 @@ pub use error::{EngineError, PolicyViolation, SpecProblem};
 pub use extract::{Extracted, extract};
 pub use hooks::{ExtractHooks, NameHook, PathHook, WriteHooks};
 pub use inventory::{Crc32Display, InventoryMismatch};
-pub use lock::with_archive_lock;
+pub use lock::{LockDir, with_archive_lock};
 pub use merge::{MergeAction, MergeItem, MergeReport, merge};
 pub use protection::{Protection, check_block_password, protection};
 pub use remove::{RemoveReport, remove};

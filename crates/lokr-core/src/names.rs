@@ -4,9 +4,12 @@
 //!
 //! Every name built here fits the 255-byte file name limit (`NAME_MAX` on ext4 and tmpfs). A
 //! staging name that would not fit, or whose file name already ends in `~` and 16 hex digits,
-//! keeps a prefix of the file name plus `~` and 16 hex digits of the full name's SHA-256. The lock name is the archive name plus a suffix and cannot be shortened
-//! (a second spelling would be a second lock), so an archive whose lock name does not fit is
-//! refused by [`lock_name_fits`]'s caller before any write.
+//! keeps a prefix of the file name plus `~` and 16 hex digits of the full name's SHA-256. The lock
+//! lives in the lock dir (`$XDG_RUNTIME_DIR/lokr/locks/`), not beside the archive, and is named by
+//! the SHA-256 of the archive identity: 64 hex digits whatever the archive's name.
+//!
+//! Before locks moved to the runtime dir, every archive had a `<archive>.lokr-lock` sidecar. Such a
+//! legacy sidecar is still lokr-internal ([`is_lokr_internal`]), so no add or watch archives one.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -16,7 +19,8 @@ use crate::digest::Sha256Digest;
 
 const TEMP_MARKER: &[u8] = b".lokr-tmp-";
 const DELETE_MARKER: &[u8] = b".lokr-del-";
-const LOCK_SUFFIX: &[u8] = b".lokr-lock";
+/// The suffix of the `<archive>.lokr-lock` sidecar locks of earlier builds.
+const LEGACY_LOCK_SUFFIX: &[u8] = b".lokr-lock";
 
 /// The longest file name, in bytes, that ext4 and tmpfs accept.
 pub const NAME_MAX: usize = 255;
@@ -34,31 +38,18 @@ pub fn temp_path_for_pid(archive: &Path, pid: u32) -> PathBuf {
     hidden_sibling(archive, TEMP_MARKER, pid)
 }
 
-/// `<archive>.lokr-lock`, next to the archive.
-pub fn lock_path(archive: &Path) -> PathBuf {
-    let mut name = archive.as_os_str().to_os_string().into_vec();
-    name.extend_from_slice(LOCK_SUFFIX);
-    PathBuf::from(OsString::from_vec(name))
+/// The lock file of `archive` (an archive identity) in `lock_dir`: the 64 hex digits of the
+/// SHA-256 of the identity's bytes. One identity, one name, so every writer of an archive locks the
+/// same file.
+pub fn lock_path(lock_dir: &Path, archive: &Path) -> PathBuf {
+    lock_dir.join(Sha256Digest::of(archive.as_os_str().as_bytes()).to_hex())
 }
 
-/// The archive a lock file at `lock` belongs to, or `None` when `lock` is not a lock file name.
-pub fn archive_of_lock(lock: &Path) -> Option<PathBuf> {
-    let name = lock.file_name()?.as_bytes();
-    if !(name.ends_with(LOCK_SUFFIX) && name.len() > LOCK_SUFFIX.len()) {
-        return None;
-    }
-    let archive = OsStr::from_bytes(&name[..name.len() - LOCK_SUFFIX.len()]);
-    Some(lock.with_file_name(archive))
-}
-
-/// Whether the lock file name of `archive` fits [`NAME_MAX`].
-pub fn lock_name_fits(archive: &Path) -> bool {
-    lock_name_len(archive) <= NAME_MAX
-}
-
-/// The length in bytes of the lock file name of `archive` (its last path segment).
-pub fn lock_name_len(archive: &Path) -> usize {
-    archive.file_name().map_or(0, |name| name.as_bytes().len()) + LOCK_SUFFIX.len()
+/// Whether `path` is named like a legacy `<archive>.lokr-lock` sidecar.
+pub fn is_legacy_lock_sidecar(path: &Path) -> bool {
+    path.file_name()
+        .map(OsStr::as_bytes)
+        .is_some_and(|name| name.ends_with(LEGACY_LOCK_SUFFIX) && name.len() > LEGACY_LOCK_SUFFIX.len())
 }
 
 /// `.<file name>.lokr-del-<pid>`, in the file's own directory: where a source is renamed before it
@@ -125,12 +116,12 @@ fn prefix_at_char_boundary(name: &[u8], max: usize) -> &[u8] {
     }
 }
 
-/// Whether `path` names a lokr temp archive, lock file, or delete staging file.
+/// Whether `path` names a lokr temp archive, delete staging file, or legacy lock sidecar.
 pub fn is_lokr_internal(path: &Path) -> bool {
     let Some(name) = path.file_name().map(OsStr::as_bytes) else {
         return false;
     };
-    if name.ends_with(LOCK_SUFFIX) && name.len() > LOCK_SUFFIX.len() {
+    if is_legacy_lock_sidecar(path) {
         return true;
     }
     is_hidden_with_pid(name, TEMP_MARKER) || is_hidden_with_pid(name, DELETE_MARKER)
@@ -166,7 +157,10 @@ mod tests {
     fn temp_lock_and_delete_names() {
         let archive = Path::new("/data/box/x.7z");
         assert_eq!(temp_path_for_pid(archive, 42), Path::new("/data/box/.x.7z.lokr-tmp-42"));
-        assert_eq!(lock_path(archive), Path::new("/data/box/x.7z.lokr-lock"));
+        assert_eq!(
+            lock_path(Path::new("/run/user/1000/lokr/locks"), archive),
+            Path::new("/run/user/1000/lokr/locks").join(Sha256Digest::of(b"/data/box/x.7z").to_hex())
+        );
         assert_eq!(
             delete_staging_path_for_pid(Path::new("/data/box/a.pdf"), 7),
             Path::new("/data/box/.a.pdf.lokr-del-7")
@@ -177,7 +171,10 @@ mod tests {
     fn every_generated_name_is_internal() {
         let archive = Path::new("/d/statements.7z");
         assert!(is_lokr_internal(&temp_path(archive)));
-        assert!(is_lokr_internal(&lock_path(archive)));
+        assert!(
+            is_lokr_internal(Path::new("/d/statements.7z.lokr-lock")),
+            "a legacy sidecar"
+        );
         assert!(is_lokr_internal(&delete_staging_path(Path::new("/d/a.pdf"))));
     }
 
@@ -262,20 +259,27 @@ mod tests {
     }
 
     #[test]
-    fn archive_of_lock_inverts_lock_path() {
-        let archive = Path::new("/d/inner.7z");
-        assert_eq!(archive_of_lock(&lock_path(archive)).as_deref(), Some(archive));
-        assert_eq!(archive_of_lock(Path::new("/d/.lokr-lock")), None);
-        assert_eq!(archive_of_lock(Path::new("/d/inner.7z")), None);
+    fn lock_name_is_64_hex_whatever_the_archive_name() {
+        let dir = Path::new("/run/user/1000/lokr/locks");
+        let long = Path::new("/d").join("x".repeat(NAME_MAX));
+        for archive in [Path::new("/d/a.7z"), long.as_path()] {
+            let lock = lock_path(dir, archive);
+            assert_eq!(lock.parent(), Some(dir));
+            let name = lock.file_name().unwrap().to_str().unwrap();
+            assert_eq!(name.len(), 64, "{name}");
+            assert!(name.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+        }
+        assert_ne!(
+            lock_path(dir, Path::new("/d/a.7z")),
+            lock_path(dir, Path::new("/e/a.7z"))
+        );
     }
 
     #[test]
-    fn lock_name_fits_up_to_the_limit() {
-        let fits = "x".repeat(NAME_MAX - LOCK_SUFFIX.len());
-        let over = "x".repeat(NAME_MAX - LOCK_SUFFIX.len() + 1);
-        assert!(lock_name_fits(&Path::new("/d").join(&fits)));
-        assert!(!lock_name_fits(&Path::new("/d").join(&over)));
-        assert_eq!(lock_name_len(&Path::new("/d").join(&over)), NAME_MAX + 1);
+    fn legacy_sidecar_names() {
+        assert!(is_legacy_lock_sidecar(Path::new("/d/inner.7z.lokr-lock")));
+        assert!(!is_legacy_lock_sidecar(Path::new("/d/.lokr-lock")));
+        assert!(!is_legacy_lock_sidecar(Path::new("/d/inner.7z")));
     }
 
     #[test]

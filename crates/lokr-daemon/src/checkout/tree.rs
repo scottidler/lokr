@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 
 use eyre::{Context, Result, eyre};
 use lokr_core::digest::Sha256Digest;
-use lokr_core::engine;
 use lokr_core::entry::validate_entry_name;
 use lokr_core::{names, regular_file};
 
@@ -108,8 +107,7 @@ pub fn unlink_saved(dir: &Path, saved: &BTreeMap<String, Sha256Digest>) -> Resul
 
 /// Remove `dir` bottom-up when no regular file is left in it: directories with `rmdir` (which
 /// fails on anything that appeared meanwhile), other non-files (symlinks, FIFOs) with a warning,
-/// and the lock file of an archive that is no longer there (see [`remove_orphan_lock`]). Returns
-/// whether `dir` is gone.
+/// and a legacy lock sidecar (see [`remove_legacy_sidecar`]). Returns whether `dir` is gone.
 pub fn remove_if_settled(dir: &Path) -> Result<bool> {
     let settled = remove_below(dir)?;
     if !settled {
@@ -142,7 +140,7 @@ fn remove_below(dir: &Path) -> Result<bool> {
                 settled = false;
             }
         } else if file_type.is_file() {
-            if !remove_orphan_lock(&path)? {
+            if !remove_legacy_sidecar(&path)? {
                 settled = false;
             }
         } else {
@@ -153,33 +151,26 @@ fn remove_below(dir: &Path) -> Result<bool> {
     Ok(settled)
 }
 
-/// Unlink `path` when it is the lock file of an archive that no longer exists, holding that lock
-/// while it unlinks, so no write to the archive is in flight. Returns whether it was removed. A
-/// lock file is otherwise never deleted (`engine::lock`); a checkout dir that is being removed is
-/// the one place its archive is gone for good.
-fn remove_orphan_lock(path: &Path) -> Result<bool> {
-    let Some(archive) = names::archive_of_lock(path) else {
-        return Ok(false);
-    };
-    if fs::symlink_metadata(&archive).is_ok() {
+/// Unlink `path` when it is a legacy `<archive>.lokr-lock` sidecar: an empty file an earlier
+/// build created beside an archive it locked (a nested checkout's `inner.7z.lokr-lock`). Locks
+/// live in the runtime dir now, so no writer holds one; left alone it would keep a checkout
+/// recovered from before the upgrade from ever settling. Returns whether it was removed. A file
+/// with that name but with bytes is not lokr's, and stays.
+fn remove_legacy_sidecar(path: &Path) -> Result<bool> {
+    if !names::is_legacy_lock_sidecar(path) {
         return Ok(false);
     }
-    let removed = engine::with_archive_lock(&archive, || {
-        if fs::symlink_metadata(&archive).is_ok() {
-            return Ok(Ok(false));
-        }
-        Ok(match fs::remove_file(path) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
-            Err(e) => Err(e),
-        })
-    })
-    .with_context(|| format!("cannot lock {}", archive.display()))?
-    .with_context(|| format!("cannot remove the orphan lock file {}", path.display()))?;
-    if removed {
-        log::debug!("remove_if_settled: removed orphan lock file {}", path.display());
+    let meta = fs::symlink_metadata(path).with_context(|| format!("cannot stat {}", path.display()))?;
+    if meta.len() != 0 {
+        return Ok(false);
     }
-    Ok(removed)
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("cannot remove the legacy lock sidecar {}", path.display())),
+    }
+    log::info!("remove_if_settled: removed legacy lock sidecar {}", path.display());
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -235,21 +226,23 @@ mod tests {
     }
 
     #[test]
-    fn remove_if_settled_removes_an_orphan_lock_but_not_a_live_one() {
+    fn remove_if_settled_removes_an_empty_legacy_sidecar_but_not_one_with_bytes() {
         let (dir, root) = tree();
         fs::remove_file(root.join("a.txt")).unwrap();
         fs::remove_file(root.join("d/b.txt")).unwrap();
-        fs::write(root.join("kept.7z"), b"archive").unwrap();
-        fs::write(root.join("kept.7z.lokr-lock"), b"").unwrap();
+        fs::write(root.join("kept.7z.lokr-lock"), b"not lokr's").unwrap();
         fs::write(root.join("d/gone.7z.lokr-lock"), b"").unwrap();
-        assert!(!remove_if_settled(&root).unwrap(), "kept.7z is still there");
+        assert!(!remove_if_settled(&root).unwrap(), "a file with bytes is left");
         assert!(
             root.join("kept.7z.lokr-lock").exists(),
-            "its archive exists, so its lock stays"
+            "a sidecar name with bytes stays"
         );
-        assert!(!root.join("d/gone.7z.lokr-lock").exists(), "orphan lock removed");
+        assert!(
+            !root.join("d/gone.7z.lokr-lock").exists(),
+            "the empty legacy sidecar is removed"
+        );
 
-        fs::remove_file(root.join("kept.7z")).unwrap();
+        fs::remove_file(root.join("kept.7z.lokr-lock")).unwrap();
         assert!(remove_if_settled(&root).unwrap());
         assert!(!root.exists());
         drop(dir);

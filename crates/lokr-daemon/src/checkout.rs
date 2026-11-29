@@ -30,14 +30,14 @@ use std::time::{Duration, SystemTime};
 
 use eyre::{Context, Result, bail, eyre};
 use lokr_core::engine::{
-    self, ArchiveKey, ExtractHooks, PathHook, Publish, WriteBackAction, WriteBackFile, WriteHooks,
+    self, ArchiveKey, ExtractHooks, LockDir, PathHook, Publish, WriteBackAction, WriteBackFile, WriteHooks,
 };
 use lokr_ipc::{CheckoutInfo, SavedAs};
 use tokio::sync::Notify;
 
 use self::clock::Clock;
 use self::manifest::{Manifest, deadline, format_time, is_valid_id, manifest_path};
-use crate::instance::prepare_runtime_dir;
+use crate::instance::{prepare_lock_dir, prepare_runtime_dir};
 
 /// How many write-back rounds a settle runs while files keep changing under it before it gives
 /// up and keeps the checkout.
@@ -141,6 +141,8 @@ impl CheckoutSeams {
 
 pub struct Checkouts {
     root: PathBuf,
+    /// lokr's runtime dir: the per-archive write locks live in its `locks` dir.
+    runtime_dir: PathBuf,
     own_uid: u32,
     clock: Arc<dyn Clock>,
     default_duration: Duration,
@@ -150,10 +152,18 @@ pub struct Checkouts {
 }
 
 impl Checkouts {
-    /// `root` is `$XDG_RUNTIME_DIR/lokr/checkouts`; it is created on first use.
-    pub fn new(root: PathBuf, own_uid: u32, clock: Arc<dyn Clock>, default_duration: Duration) -> Self {
+    /// `root` is `$XDG_RUNTIME_DIR/lokr/checkouts` and `runtime_dir` is `$XDG_RUNTIME_DIR/lokr`;
+    /// the checkouts dir and the lock dir are created on first use.
+    pub fn new(
+        root: PathBuf,
+        runtime_dir: PathBuf,
+        own_uid: u32,
+        clock: Arc<dyn Clock>,
+        default_duration: Duration,
+    ) -> Self {
         Self {
             root,
+            runtime_dir,
             own_uid,
             clock,
             default_duration,
@@ -200,6 +210,11 @@ impl Checkouts {
         prepare_runtime_dir(&self.root, self.own_uid)
     }
 
+    /// The per-archive write locks' dir, created when missing.
+    pub fn locks(&self) -> Result<LockDir> {
+        prepare_lock_dir(&self.runtime_dir, self.own_uid)
+    }
+
     /// Decrypt `archive` (an archive identity) into a new checkout that expires after
     /// `duration`. The duration is checked first, so one out of range fails before any plaintext
     /// exists. The archive lock is held from before the extract until the checkout is registered,
@@ -209,7 +224,8 @@ impl Checkouts {
         log::debug!("create: {} for {duration:?}", archive.display());
         deadline(self.clock.now(), duration)?;
         self.ensure_root()?;
-        engine::with_archive_lock(archive, || Ok(self.create_locked(archive, key, duration)))?
+        let locks = self.locks()?;
+        engine::with_archive_lock(&locks, archive, || Ok(self.create_locked(archive, key, duration)))?
     }
 
     /// [`Checkouts::create`] while holding the archive lock.
@@ -446,7 +462,7 @@ impl Checkouts {
                         unlinked,
                     });
                 };
-                let report = engine::write_back(&manifest.archive, key, unsaved, &WriteHooks::none())?;
+                let report = engine::write_back(&manifest.archive, key, unsaved, &self.locks()?, &WriteHooks::none())?;
                 if let Some(Publish::PublishedUncertain { error }) = &report.publish {
                     bail!("archive written, durability not confirmed: {error}; checkout {id} is kept");
                 }

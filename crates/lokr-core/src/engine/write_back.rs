@@ -15,9 +15,9 @@ use super::crypto::ArchiveKey;
 use super::error::{EngineError, SpecProblem};
 use super::hooks::WriteHooks;
 use super::inventory::InventoryMismatch;
-use super::lock::with_archive_lock;
+use super::lock::{LockDir, with_archive_lock};
 use super::source::EntryKind;
-use super::write::{EntrySource, NewEntry, Publish, WriteSpec, confirm_unchanged_durable, open_existing, write_locked};
+use super::write::{EntrySource, NewEntry, Publish, WriteSpec, confirm_unchanged, open_existing, write_locked};
 use crate::collision::{Placement, Slot, SuffixForm, conflict_name, place_keep_both};
 use crate::digest::Sha256Digest;
 use crate::entry::validate_entry_name;
@@ -66,16 +66,17 @@ pub struct WriteBackReport {
     pub publish: Option<Publish>,
 }
 
-/// Write `files` back to the archive at `archive` with `key`.
+/// Write `files` back to the archive at `archive` with `key`, under the archive's lock in `locks`.
 pub fn write_back(
     archive: &Path,
     key: &ArchiveKey,
     files: Vec<WriteBackFile>,
+    locks: &LockDir,
     hooks: &WriteHooks,
 ) -> Result<WriteBackReport, EngineError> {
     let archive = archive_identity(archive).map_err(|e| EngineError::io("cannot resolve archive", archive, e))?;
     log::debug!("write_back: {} files to {}", files.len(), archive.display());
-    with_archive_lock(&archive, || write_back_locked(&archive, key, files, hooks))
+    with_archive_lock(locks, &archive, || write_back_locked(&archive, key, files, hooks))
 }
 
 fn write_back_locked(
@@ -172,7 +173,7 @@ fn write_back_locked(
         log::debug!("write_back: {} already holds every file", archive.display());
         return Ok(WriteBackReport {
             items: planned,
-            publish: confirm_unchanged_durable(archive, hooks),
+            publish: confirm_unchanged(archive, existing.as_ref(), hooks)?,
         });
     }
     let report = write_locked(archive, key, existing, spec, hooks)?;
@@ -225,8 +226,20 @@ mod tests {
             let fixture = Self {
                 dir: tempfile::tempdir().unwrap(),
             };
-            add(&fixture.archive(), &key(), entries, &WriteHooks::none()).unwrap();
+            add(
+                &fixture.archive(),
+                &key(),
+                entries,
+                &fixture.locks(),
+                &WriteHooks::none(),
+            )
+            .unwrap();
             fixture
+        }
+
+        /// The test's own dir: these tests are not about where the lock lives.
+        fn locks(&self) -> LockDir {
+            LockDir::new(self.root())
         }
 
         fn root(&self) -> PathBuf {
@@ -271,7 +284,7 @@ mod tests {
             ..WriteHooks::none()
         };
         let files = vec![fx.file("a.txt", b"alpha", None)];
-        let report = write_back(&fx.archive(), &key(), files.clone(), &failing).unwrap();
+        let report = write_back(&fx.archive(), &key(), files.clone(), &fx.locks(), &failing).unwrap();
         assert_eq!(
             report.items[0].action,
             WriteBackAction::AlreadyThere { name: "a.txt".into() }
@@ -282,7 +295,7 @@ mod tests {
             report.publish
         );
 
-        let report = write_back(&fx.archive(), &key(), files, &WriteHooks::none()).unwrap();
+        let report = write_back(&fx.archive(), &key(), files, &fx.locks(), &WriteHooks::none()).unwrap();
         assert!(report.publish.is_none(), "{:?}", report.publish);
     }
 
@@ -296,7 +309,7 @@ mod tests {
             fx.file("a.txt", b"alpha edited", Some(b"alpha")),
             fx.file("sub/new.txt", b"brand new", None),
         ];
-        let report = write_back(&fx.archive(), &key(), files, &WriteHooks::none()).unwrap();
+        let report = write_back(&fx.archive(), &key(), files, &fx.locks(), &WriteHooks::none()).unwrap();
         assert!(report.publish.as_ref().is_some_and(Publish::is_published));
         let actions: Vec<_> = report.items.iter().map(|i| i.action.clone()).collect();
         assert_eq!(actions, vec![WriteBackAction::Replaced, WriteBackAction::Inserted]);
@@ -320,7 +333,7 @@ mod tests {
     fn entry_changed_since_checkout_keeps_both() {
         let fx = Fixture::new(vec![bytes("a.txt", b"theirs")]);
         let mine = fx.file("a.txt", b"mine", Some(b"original at checkout"));
-        let report = write_back(&fx.archive(), &key(), vec![mine], &WriteHooks::none()).unwrap();
+        let report = write_back(&fx.archive(), &key(), vec![mine], &fx.locks(), &WriteHooks::none()).unwrap();
         let saved_as = conflict_name("a.txt", &sha(b"mine"), SuffixForm::Short);
         assert_eq!(
             report.items[0].action,
@@ -340,6 +353,7 @@ mod tests {
             &fx.archive(),
             &key(),
             vec![fx.file("n.txt", b"mine", None)],
+            &fx.locks(),
             &WriteHooks::none(),
         )
         .unwrap();
@@ -355,6 +369,7 @@ mod tests {
             &fx.archive(),
             &key(),
             vec![fx.file("a.txt", b"same", Some(b"older"))],
+            &fx.locks(),
             &WriteHooks::none(),
         )
         .unwrap();
@@ -370,7 +385,7 @@ mod tests {
     fn duplicate_input_names_are_refused() {
         let fx = Fixture::new(vec![bytes("a.txt", b"a")]);
         let files = vec![fx.file("x.txt", b"1", None), fx.file("x.txt", b"2", None)];
-        let err = write_back(&fx.archive(), &key(), files, &WriteHooks::none()).unwrap_err();
+        let err = write_back(&fx.archive(), &key(), files, &fx.locks(), &WriteHooks::none()).unwrap_err();
         assert!(matches!(err, EngineError::InvalidSpec { .. }), "{err}");
     }
 
@@ -387,7 +402,7 @@ mod tests {
             at_checkout: Some(sha(b"was")),
             sha256: sha(b"only"),
         };
-        let report = write_back(&archive, &key(), vec![file], &WriteHooks::none()).unwrap();
+        let report = write_back(&archive, &key(), vec![file], &LockDir::new(&root), &WriteHooks::none()).unwrap();
         assert_eq!(report.items[0].action, WriteBackAction::Inserted);
         assert!(archive.exists());
     }

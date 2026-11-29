@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use lokr_core::engine::{ArchiveKey, EngineError, EntrySource, NewEntry, WriteHooks, add, remove};
+use lokr_core::engine::{ArchiveKey, EngineError, EntrySource, LockDir, NewEntry, WriteHooks, add, remove};
 use lokr_core::testdata::{self, ModelEntry};
 use tempfile::TempDir;
 
@@ -22,6 +22,12 @@ const ENTRY_NAMES: [&str; 5] = ["alpha.txt", "bravo.txt", "docs", "docs/empty.tx
 /// A lokr archive built in two batches, so it holds a raw-copied block, a new block, an empty
 /// file and a directory.
 /// The archive, and the temp dir that holds it alive.
+/// The archive's own temp dir as the lock dir: these tests are about what 7-Zip reads, not where
+/// the lock lives.
+fn beside(archive: &Path) -> LockDir {
+    LockDir::new(archive.parent().unwrap())
+}
+
 struct LokrArchive {
     path: PathBuf,
     dir: TempDir,
@@ -45,9 +51,9 @@ fn lokr_archive() -> LokrArchive {
         NewEntry::Dir { name: "docs".into() },
         source("docs/empty.txt", b""),
     ];
-    add(&archive, &key, first, &WriteHooks::none()).unwrap();
+    add(&archive, &key, first, &beside(&archive), &WriteHooks::none()).unwrap();
     let second = vec![source("charlie.bin", &[0xA5; 100_000])];
-    let report = add(&archive, &key, second, &WriteHooks::none()).unwrap();
+    let report = add(&archive, &key, second, &beside(&archive), &WriteHooks::none()).unwrap();
     assert_eq!(report.raw_copied_blocks, 1);
     LokrArchive { path: archive, dir }
 }
@@ -188,8 +194,8 @@ fn corpus_archive(root: &Path) -> (PathBuf, testdata::Model) {
             ModelEntry::Generated(generated) => panic!("the default corpus holds no generated file: {generated:?}"),
         })
         .partition(|entry| entry.name().starts_with("corpus/sizes/8mib"));
-    add(&archive, &key, early, &WriteHooks::none()).unwrap();
-    let report = add(&archive, &key, late, &WriteHooks::none()).unwrap();
+    add(&archive, &key, early, &beside(&archive), &WriteHooks::none()).unwrap();
+    let report = add(&archive, &key, late, &beside(&archive), &WriteHooks::none()).unwrap();
     assert_eq!(report.raw_copied_blocks, 1);
     (archive, model)
 }
@@ -197,7 +203,14 @@ fn corpus_archive(root: &Path) -> (PathBuf, testdata::Model) {
 /// Remove `names` from `archive` through the engine, as `lokr rm` does.
 fn remove_names(archive: &Path, names: BTreeSet<String>) -> lokr_core::engine::RemoveReport {
     let key = ArchiveKey::new(PASSWORD).unwrap();
-    remove(archive, &key, |_| Ok::<_, EngineError>(names), &WriteHooks::none()).unwrap()
+    remove(
+        archive,
+        &key,
+        |_| Ok::<_, EngineError>(names),
+        &beside(archive),
+        &WriteHooks::none(),
+    )
+    .unwrap()
 }
 
 /// The default corpus (boundary sizes up to 8 MiB, odd names, a 255-byte name, a 32-level path),

@@ -16,6 +16,7 @@ use notify::{Event, EventKind};
 use super::{Pending, WatchSpec};
 use crate::add::{self, AddOutcome};
 use crate::custody::{self, KeyResolution};
+use crate::instance::prepare_lock_dir;
 use crate::keystore::KeyStore;
 use crate::seams::{AddSeams, WatchSeams};
 
@@ -278,7 +279,8 @@ impl Worker {
             .to_str()
             .ok_or_else(|| eyre!("{} is not valid UTF-8", self.dir()))?;
         let plan = add::plan(&self.spec.archive, &paths, cwd, &self.spec.runtime_dir)?;
-        add::run(&self.spec.archive, key, plan, &self.add_seams)
+        let locks = prepare_lock_dir(&self.spec.runtime_dir, nix::unistd::getuid().as_raw())?;
+        add::run(&self.spec.archive, key, plan, &locks, &self.add_seams)
     }
 }
 

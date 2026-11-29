@@ -49,14 +49,14 @@ fn holds(archive: &Path, name: &str, bytes: &[u8]) -> bool {
     archived(archive).get(name).and_then(|(_, digest)| *digest) == Some(Sha256Digest::of(bytes))
 }
 
-/// lokr temp and delete-staging files left anywhere under `dir` (lock files are kept by design).
+/// lokr temp and delete-staging files (or a lock sidecar) left anywhere under `dir`.
 fn leftovers(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir).expect("read_dir") {
         let path = entry.expect("entry").path();
         if path.is_dir() && !path.is_symlink() {
             found.extend(leftovers(&path));
-        } else if names::is_lokr_internal(&path) && !path.to_string_lossy().ends_with(".lokr-lock") {
+        } else if names::is_lokr_internal(&path) {
             found.push(path);
         }
     }
@@ -128,8 +128,75 @@ fn add_removes_sources_after_verify() {
         .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
         .collect();
     remaining.sort();
-    assert_eq!(remaining, vec!["box.7z", "box.7z.lokr-lock"]);
+    assert_eq!(remaining, vec!["box.7z"]);
     assert!(leftovers(&env.root()).is_empty());
+    drop(daemon);
+}
+
+/// Every name in `dir`, sorted.
+fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .expect("read_dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// G9: the lock lives in the runtime dir, so add, checkout, checkin, rm and merge leave nothing
+/// beside the archive but the archive.
+#[test]
+fn add_leaves_only_the_archive_in_its_dir() {
+    let env = Env::new();
+    let work = env.work();
+    let vault = work.join("vault");
+    fs::create_dir_all(&vault).expect("mkdir vault");
+    write(&work.join("a.txt"), b"alpha");
+    write(&work.join("b.txt"), b"bravo");
+    write(&work.join("c.txt"), b"charlie");
+    let daemon = env.start_daemon();
+    let lokr_ok = |args: &[&str], stdin: &str| {
+        let mut all = vec!["--password-stdin"];
+        all.extend_from_slice(args);
+        let out = env.lokr(&all, stdin);
+        assert!(out.status.success(), "lokr {args:?}: {}", text(&out.stderr));
+        text(&out.stdout)
+    };
+    let only_the_archive = |step: &str| assert_eq!(listing(&vault), vec!["box.7z"], "after {step}");
+
+    lokr_ok(&["add", "vault/box.7z", "a.txt", "b.txt"], &stdin());
+    only_the_archive("add");
+
+    let dir = PathBuf::from(lokr_ok(&["checkout", "vault/box.7z"], &stdin()).trim());
+    fs::write(dir.join("a.txt"), b"alpha, edited").expect("edit");
+    let id = dir.file_name().expect("id").to_string_lossy().into_owned();
+    only_the_archive("checkout");
+    lokr_ok(&["checkin", &id], &stdin());
+    assert!(!dir.exists(), "checkin leaves {} behind", dir.display());
+    only_the_archive("checkin");
+
+    lokr_ok(&["rm", "vault/box.7z", "b.txt"], &stdin());
+    only_the_archive("rm");
+
+    lokr_ok(&["add", "src.7z", "c.txt"], &stdin());
+    lokr_ok(
+        &["merge", "src.7z", "vault/box.7z"],
+        &format!("{PASSWORD}\n{PASSWORD}\n"),
+    );
+    only_the_archive("merge");
+
+    let archive = vault.join("box.7z");
+    assert!(holds(&archive, "a.txt", b"alpha, edited"));
+    assert!(holds(&archive, "c.txt", b"charlie"));
+    assert!(!archived(&archive).contains_key("b.txt"));
+    let locks = listing(&env.root().join("run/lokr/locks"));
+    assert!(!locks.is_empty(), "the locks are in the runtime dir");
+    assert!(
+        locks
+            .iter()
+            .all(|name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())),
+        "{locks:?}"
+    );
     drop(daemon);
 }
 
@@ -505,6 +572,8 @@ fn add_rejects_archive_internal_and_runtime_paths() {
     );
 
     write(&work.join(".c.txt.lokr-del-12345"), b"staged");
+    // A legacy lock sidecar: locks live in the runtime dir now, but an earlier build left one.
+    write(&work.join("box.7z.lokr-lock"), b"");
     let runtime_file = env.root().join("run/lokr/stray.txt");
     write(&runtime_file, b"plaintext");
     let runtime_arg = runtime_file.display().to_string();

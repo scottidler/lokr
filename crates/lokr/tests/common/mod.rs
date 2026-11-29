@@ -10,14 +10,14 @@ pub mod stress;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use lokr_core::engine::{self, ArchiveKey, EntrySource, NewEntry, WriteHooks};
+use lokr_core::engine::{self, ArchiveKey, EntrySource, LockDir, NewEntry, WriteHooks};
 use nix::sys::resource::{Resource, rlim_t, setrlimit};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -50,6 +50,18 @@ impl Env {
 
     pub fn socket(&self) -> PathBuf {
         self.root().join("run").join("lokr").join("daemon.sock")
+    }
+
+    /// The daemon's lock dir, `$XDG_RUNTIME_DIR/lokr/locks`, created 0700 as the daemon makes it:
+    /// a fixture archive written straight through the engine takes the same lock the daemon does.
+    pub fn locks(&self) -> LockDir {
+        let dir = self.root().join("run").join("lokr").join("locks");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .expect("mkdir locks");
+        LockDir::new(dir)
     }
 
     pub fn daemon_stderr(&self) -> PathBuf {
@@ -193,6 +205,7 @@ impl Env {
             &path,
             &ArchiveKey::new(password).expect("key"),
             vec![entry],
+            &self.locks(),
             &WriteHooks::none(),
         )
         .expect("make archive");

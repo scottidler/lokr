@@ -9,9 +9,9 @@ use std::path::Path;
 use super::crypto::ArchiveKey;
 use super::error::{EngineError, SpecProblem};
 use super::hooks::WriteHooks;
-use super::lock::with_archive_lock;
+use super::lock::{LockDir, with_archive_lock};
 use super::source::EntryKind;
-use super::write::{EntrySource, NewEntry, Publish, WriteSpec, confirm_unchanged_durable, open_existing, write_locked};
+use super::write::{EntrySource, NewEntry, Publish, WriteSpec, confirm_unchanged, open_existing, write_locked};
 use crate::digest::Sha256Digest;
 use crate::entry::validate_entry_name;
 use crate::identity::archive_identity;
@@ -39,8 +39,9 @@ pub struct AddedItem {
 pub struct AddReport {
     /// One per input, in input order.
     pub items: Vec<AddedItem>,
-    /// `None` when every input was unchanged, nothing was written, and the archive and its
-    /// directory were fsynced. `PublishedUncertain` when that fsync failed: callers keep every
+    /// `None` when every input was unchanged, nothing was written, the archive and its
+    /// directory were fsynced, and the archive was still the one opened (otherwise the add fails
+    /// with `ArchiveChanged`). `PublishedUncertain` when that fsync failed: callers keep every
     /// source, as for a write whose directory fsync failed.
     pub publish: Option<Publish>,
     /// Existing blocks decoded, to hash colliding names and to re-encode survivors of a replace.
@@ -49,29 +50,33 @@ pub struct AddReport {
     pub raw_copied_blocks: usize,
 }
 
-/// Add `items` to the archive at `archive`, creating it when missing, under the archive's lock.
+/// Add `items` to the archive at `archive`, creating it when missing, under the archive's lock in
+/// `locks`.
 pub fn add(
     archive: &Path,
     key: &ArchiveKey,
     items: Vec<NewEntry>,
+    locks: &LockDir,
     hooks: &WriteHooks,
 ) -> Result<AddReport, EngineError> {
-    add_and_then(archive, key, items, hooks, |_| ()).map(|(report, ())| report)
+    add_and_then(archive, key, items, locks, hooks, |_| ()).map(|(report, ())| report)
 }
 
 /// [`add`], then `then` on the report while the archive lock is still held. A caller that deletes
 /// its sources does it here: no other writer can replace an entry between the publish and the
-/// delete check against the digest the archive holds.
+/// delete check against the digest the archive holds. `then` does not run when the add fails,
+/// including when the archive changed under it ([`EngineError::ArchiveChanged`]).
 pub fn add_and_then<T>(
     archive: &Path,
     key: &ArchiveKey,
     items: Vec<NewEntry>,
+    locks: &LockDir,
     hooks: &WriteHooks,
     then: impl FnOnce(&AddReport) -> T,
 ) -> Result<(AddReport, T), EngineError> {
     let archive = archive_identity(archive).map_err(|e| EngineError::io("cannot resolve archive", archive, e))?;
     log::debug!("add: {} items to {}", items.len(), archive.display());
-    with_archive_lock(&archive, || {
+    with_archive_lock(locks, &archive, || {
         let report = add_locked(&archive, key, items, hooks)?;
         let after = then(&report);
         Ok((report, after))
@@ -146,7 +151,7 @@ fn add_locked(
             log::debug!("add: {} unchanged, nothing to write", archive.display());
             return Ok(AddReport {
                 items: planned,
-                publish: confirm_unchanged_durable(&archive, hooks),
+                publish: confirm_unchanged(&archive, existing.as_ref(), hooks)?,
                 source_blocks_decoded: hash_decodes,
                 raw_copied_blocks: 0,
             });

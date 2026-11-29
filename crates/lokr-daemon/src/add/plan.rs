@@ -450,6 +450,7 @@ mod tests {
         // The archive inside a directory argument is refused just the same.
         assert!(matches!(fx.plan(&["."]), Err(Rejection::ArchiveItself(_))));
 
+        // A legacy lock sidecar, from before locks moved to the runtime dir.
         fx.write("box.7z.lokr-lock", b"");
         assert!(matches!(
             fx.plan(&["box.7z.lokr-lock"]),

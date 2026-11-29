@@ -11,7 +11,7 @@ use std::path::Path;
 use super::crypto::ArchiveKey;
 use super::error::{EngineError, SpecProblem};
 use super::hooks::WriteHooks;
-use super::lock::with_archive_lock;
+use super::lock::{LockDir, with_archive_lock};
 use super::source::{EntryInfo, open_accepted};
 use super::write::{Publish, WriteSpec, write_locked};
 use crate::entry::validate_entry_name;
@@ -32,13 +32,14 @@ pub struct RemoveReport {
 }
 
 /// Remove from the archive at `archive` the entries `select` chooses from its inventory. Under the
-/// archive lock: the archive must exist, its inventory must hold no duplicate or invalid name,
+/// archive lock in `locks`: the archive must exist, its inventory must hold no duplicate or invalid name,
 /// then `select` runs, then the write. A selector error is returned as is and nothing is written;
 /// an empty selection is [`SpecProblem::NothingSelected`] and nothing is written.
 pub fn remove<E>(
     archive: &Path,
     key: &ArchiveKey,
     select: impl FnOnce(&[EntryInfo]) -> Result<BTreeSet<String>, E>,
+    locks: &LockDir,
     hooks: &WriteHooks,
 ) -> Result<RemoveReport, E>
 where
@@ -46,7 +47,7 @@ where
 {
     let archive = archive_identity(archive).map_err(|e| EngineError::io("cannot resolve archive", archive, e))?;
     log::debug!("remove: {}", archive.display());
-    let outcome = with_archive_lock(&archive, || Ok(remove_locked(&archive, key, select, hooks)))?;
+    let outcome = with_archive_lock(locks, &archive, || Ok(remove_locked(&archive, key, select, hooks)))?;
     let report = outcome?;
     log::debug!(
         "remove: {} done, {} removed, {} decoded, {} raw-copied, {} dropped",

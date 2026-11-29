@@ -9,7 +9,8 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 
 use eyre::{Context, Result, bail};
-use lokr_core::runtime::{daemon_lock_path, socket_path};
+use lokr_core::engine::LockDir;
+use lokr_core::runtime::{daemon_lock_path, lock_dir, socket_path};
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 
@@ -38,6 +39,15 @@ pub fn prepare_runtime_dir(dir: &Path, uid: u32) -> Result<()> {
             .with_context(|| format!("cannot chmod 0700 {}", dir.display()))?;
     }
     Ok(())
+}
+
+/// The per-archive write locks' dir, `<runtime_dir>/locks`, created or checked like the runtime dir
+/// itself (0700, owned by `uid`, not a symlink). Called before every use, like the merge staging
+/// root, so a dir removed while the daemon runs is recreated rather than failing every write.
+pub fn prepare_lock_dir(runtime_dir: &Path, uid: u32) -> Result<LockDir> {
+    let dir = lock_dir(runtime_dir);
+    prepare_runtime_dir(&dir, uid).with_context(|| format!("cannot prepare the lock dir {}", dir.display()))?;
+    Ok(LockDir::new(dir))
 }
 
 /// Proof of being the one running daemon. Dropping it releases the lock; the lock file itself

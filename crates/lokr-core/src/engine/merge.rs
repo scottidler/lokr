@@ -24,7 +24,7 @@ use super::crypto::ArchiveKey;
 use super::error::{EngineError, SpecProblem};
 use super::hooks::WriteHooks;
 use super::inventory::InventoryMismatch;
-use super::lock::with_archive_lock;
+use super::lock::{LockDir, with_archive_lock};
 use super::source::{BlockDecodes, EntryInfo, EntryKind, OpenArchive, open_accepted, open_with};
 use super::write::{EntryMeta, EntrySource, NewEntry, Publish, WriteSpec, write_locked};
 use crate::collision::{Placement, Slot, SuffixForm, conflict_name, place_keep_both};
@@ -69,13 +69,15 @@ pub struct MergeReport {
 }
 
 /// Merge the archive at `src` into the archive at `dst`. `src_key` is `None` for a SRC that needs
-/// no password. Plaintext is staged only under `staging_root`, an existing private directory.
+/// no password. Plaintext is staged only under `staging_root`, an existing private directory. DST
+/// is locked in `locks`.
 pub fn merge(
     src: &Path,
     src_key: Option<&ArchiveKey>,
     dst: &Path,
     dst_key: &ArchiveKey,
     staging_root: &Path,
+    locks: &LockDir,
     hooks: &WriteHooks,
 ) -> Result<MergeReport, EngineError> {
     let src = archive_identity(src).map_err(|e| EngineError::io("cannot resolve archive", src, e))?;
@@ -84,7 +86,9 @@ pub fn merge(
     if src == dst {
         return Err(EngineError::SameArchive { archive: dst });
     }
-    with_archive_lock(&dst, || merge_locked(&src, src_key, &dst, dst_key, staging_root, hooks))
+    with_archive_lock(locks, &dst, || {
+        merge_locked(&src, src_key, &dst, dst_key, staging_root, hooks)
+    })
 }
 
 fn merge_locked(

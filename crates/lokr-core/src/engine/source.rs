@@ -14,6 +14,7 @@ use sevenz_rust2::{Archive, ArchiveEntry, BlockDecoder, Coder, EncoderMethod, Pa
 
 use super::crypto::{ArchiveKey, KDF_NUM_CYCLES_POWER};
 use super::error::{EngineError, PolicyViolation};
+use super::stamp::ArchiveStamp;
 use crate::digest::Sha256Digest;
 
 /// The kind of an archive entry, as the inventory gate compares it.
@@ -64,6 +65,9 @@ pub struct OpenArchive {
     archive: Archive,
     file: File,
     password: Password,
+    /// The opened file's `(dev, ino, size, mtime)`, from `fstat` on `file`: a write checks the
+    /// path still carries it before it publishes.
+    stamp: ArchiveStamp,
 }
 
 impl fmt::Debug for OpenArchive {
@@ -87,6 +91,11 @@ pub fn open(path: &Path, key: &ArchiveKey) -> Result<OpenArchive, EngineError> {
 pub(crate) fn open_with(path: &Path, password: Password) -> Result<OpenArchive, EngineError> {
     log::debug!("open: {}", path.display());
     let mut file = File::open(path).map_err(|e| EngineError::io("cannot open archive", path, e))?;
+    let stamp = ArchiveStamp::of(
+        &file
+            .metadata()
+            .map_err(|e| EngineError::io("cannot stat archive", path, e))?,
+    );
     let archive = Archive::read(&mut file, &password).map_err(|e| EngineError::from_read(path, e))?;
     log::debug!(
         "open: {} has {} entries in {} blocks",
@@ -99,6 +108,7 @@ pub(crate) fn open_with(path: &Path, password: Password) -> Result<OpenArchive, 
         archive,
         file,
         password,
+        stamp,
     })
 }
 
@@ -172,6 +182,11 @@ impl OpenArchive {
 
     pub(crate) fn archive(&self) -> &Archive {
         &self.archive
+    }
+
+    /// The opened file's stamp, taken at open.
+    pub(crate) fn stamp(&self) -> ArchiveStamp {
+        self.stamp
     }
 
     /// The header, the file and the password at once, for a raw copy or a decode.

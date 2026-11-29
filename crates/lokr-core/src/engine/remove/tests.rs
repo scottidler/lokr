@@ -11,7 +11,7 @@ use sevenz_rust2::{
 };
 
 use super::*;
-use crate::engine::{EntryKind, EntrySource, KDF_NUM_CYCLES_POWER, NewEntry, add, header_is_encrypted, open};
+use crate::engine::{EntryKind, EntrySource, KDF_NUM_CYCLES_POWER, LockDir, NewEntry, add, header_is_encrypted, open};
 use crate::testdata;
 
 const PASSWORD: &str = "remove-test-password";
@@ -37,13 +37,19 @@ fn names(list: &[&str]) -> BTreeSet<String> {
 
 struct Fixture {
     dir: tempfile::TempDir,
+    locks_dir: tempfile::TempDir,
 }
 
 impl Fixture {
     fn new() -> Self {
         Self {
             dir: tempfile::tempdir().unwrap(),
+            locks_dir: tempfile::tempdir().unwrap(),
         }
+    }
+
+    fn locks(&self) -> LockDir {
+        LockDir::new(self.locks_dir.path())
     }
 
     fn archive(&self) -> PathBuf {
@@ -52,24 +58,30 @@ impl Fixture {
 
     /// One `add` call: one batch, so one new solid block for its files with data.
     fn batch(&self, entries: Vec<NewEntry>) {
-        let report = add(&self.archive(), &key(), entries, &WriteHooks::none()).unwrap();
+        let report = add(&self.archive(), &key(), entries, &self.locks(), &WriteHooks::none()).unwrap();
         assert!(report.publish.as_ref().is_none_or(Publish::is_published));
     }
 
-    /// Every path in the archive's directory other than the archive and its lock file.
+    /// Every path in the archive's directory other than the archive.
     fn strays(&self) -> Vec<String> {
         fs::read_dir(self.dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name != "box.7z" && name != "box.7z.lokr-lock")
+            .filter(|name| name != "box.7z")
             .collect()
     }
 }
 
 /// Remove exactly `list`, whatever the inventory holds.
-fn remove_names(archive: &Path, list: &[&str]) -> Result<RemoveReport, EngineError> {
+fn remove_names(fx: &Fixture, archive: &Path, list: &[&str]) -> Result<RemoveReport, EngineError> {
     let chosen = names(list);
-    remove(archive, &key(), |_: &[EntryInfo]| Ok(chosen), &WriteHooks::none())
+    remove(
+        archive,
+        &key(),
+        |_: &[EntryInfo]| Ok(chosen),
+        &fx.locks(),
+        &WriteHooks::none(),
+    )
 }
 
 /// Every entry's kind and bytes, read back through sevenz's own reader, not lokr's.
@@ -164,7 +176,7 @@ fn remove_whole_block_decodes_nothing() {
     fx.batch(vec![file("c.txt", b"charlie")]);
     let kept_block = packed_bytes(&archive, 1);
 
-    let report = remove_names(&archive, &["a.txt", "b.txt"]).unwrap();
+    let report = remove_names(&fx, &archive, &["a.txt", "b.txt"]).unwrap();
 
     assert_eq!(report.removed, names(&["a.txt", "b.txt"]));
     assert!(report.publish.is_published());
@@ -191,7 +203,7 @@ fn remove_from_shared_block_reencodes_only_survivors() {
     ]);
     let untouched = packed_bytes(&archive, 0);
 
-    let report = remove_names(&archive, &["a.txt"]).unwrap();
+    let report = remove_names(&fx, &archive, &["a.txt"]).unwrap();
 
     assert_eq!(report.removed, names(&["a.txt"]));
     assert_eq!(report.source_blocks_decoded, 1, "only the shared block is decoded");
@@ -222,7 +234,7 @@ fn remove_every_entry_leaves_a_valid_empty_archive() {
     fx.batch(vec![dir("docs"), file("docs/a.txt", b"alpha"), file("empty", b"")]);
     fx.batch(vec![file("b.txt", b"bravo")]);
 
-    let report = remove_names(&archive, &["docs", "docs/a.txt", "empty", "b.txt"]).unwrap();
+    let report = remove_names(&fx, &archive, &["docs", "docs/a.txt", "empty", "b.txt"]).unwrap();
 
     assert_eq!(report.removed.len(), 4);
     assert_eq!(report.source_blocks_decoded, 0);
@@ -257,6 +269,7 @@ fn remove_nothing_selected_leaves_archive_byte_identical() {
             seen = entries.iter().map(|entry| entry.name.clone()).collect();
             Ok(BTreeSet::new())
         },
+        &fx.locks(),
         &WriteHooks::none(),
     )
     .unwrap_err();
@@ -293,7 +306,7 @@ fn remove_mixed_blocks_raw_reencode_and_drop() {
     ]);
     let block_a = packed_bytes(&archive, 1);
 
-    let report = remove_names(&archive, &["c/one.bin", "c/two.bin", "b/gone.txt"]).unwrap();
+    let report = remove_names(&fx, &archive, &["c/one.bin", "c/two.bin", "b/gone.txt"]).unwrap();
 
     assert_eq!(report.dropped_blocks, 1, "block C is dropped");
     assert_eq!(report.raw_copied_blocks, 1, "block A is raw-copied");
@@ -332,6 +345,7 @@ fn remove_refuses_a_missing_archive_before_select() {
             ran = true;
             Ok(names(&["a"]))
         },
+        &fx.locks(),
         &WriteHooks::none(),
     )
     .unwrap_err();
@@ -361,6 +375,7 @@ fn remove_returns_the_selector_error_and_writes_nothing() {
         &archive,
         &key(),
         |_: &[EntryInfo]| Err(Refusal::Live),
+        &fx.locks(),
         &WriteHooks::none(),
     )
     .unwrap_err();
@@ -372,6 +387,7 @@ fn remove_returns_the_selector_error_and_writes_nothing() {
         &archive,
         &ArchiveKey::new("not the password").unwrap(),
         |_: &[EntryInfo]| Ok::<_, Refusal>(names(&["a.txt"])),
+        &fx.locks(),
         &WriteHooks::none(),
     )
     .unwrap_err();
@@ -387,7 +403,7 @@ fn remove_refuses_a_name_not_in_the_archive() {
     let archive = fx.archive();
     fx.batch(vec![file("a.txt", b"alpha")]);
     let before = fs::read(&archive).unwrap();
-    let err = remove_names(&archive, &["a.txt", "nope"]).unwrap_err();
+    let err = remove_names(&fx, &archive, &["a.txt", "nope"]).unwrap_err();
     assert!(
         matches!(
             &err,
@@ -414,6 +430,7 @@ fn remove_refuses_an_inventory_with_a_duplicate_name_before_select() {
             ran = true;
             Ok(names(&["twice.txt"]))
         },
+        &fx.locks(),
         &WriteHooks::none(),
     )
     .unwrap_err();
@@ -437,6 +454,7 @@ fn remove_refuses_an_inventory_with_an_invalid_name_before_select() {
             ran = true;
             Ok(names(&["ok.txt"]))
         },
+        &fx.locks(),
         &WriteHooks::none(),
     )
     .unwrap_err();
@@ -457,11 +475,12 @@ fn remove_runs_its_selector_under_the_archive_lock() {
             let lock = File::options()
                 .read(true)
                 .write(true)
-                .open(crate::names::lock_path(&archive))
+                .open(fx.locks().lock_path(&archive))
                 .unwrap();
             locked_elsewhere = fd_lock::RwLock::new(lock).try_write().is_err();
             Ok(names(&["a.txt"]))
         },
+        &fx.locks(),
         &WriteHooks::none(),
     )
     .unwrap();

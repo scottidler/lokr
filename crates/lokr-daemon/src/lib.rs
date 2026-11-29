@@ -47,6 +47,7 @@ pub fn run(config: &Config) -> Result<()> {
     let uid = nix::unistd::getuid().as_raw();
     instance::prepare_runtime_dir(&runtime_dir, uid)?;
     let instance = InstanceLock::acquire(&runtime_dir)?;
+    instance::prepare_lock_dir(&runtime_dir, uid)?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -57,6 +58,7 @@ pub fn run(config: &Config) -> Result<()> {
         .with_context(|| format!("cannot resolve {}", runtime_dir.display()))?;
     let checkouts = Checkouts::new(
         runtime_dir.join(CHECKOUTS_DIR),
+        runtime_dir.clone(),
         uid,
         seams::clock_for_daemon(),
         config.checkout.default_duration,

@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use lokr_core::digest::Sha256Digest;
 use lokr_core::engine::{self, ArchiveKey};
-use lokr_core::names::{delete_staging_path, lock_path, temp_path};
+use lokr_core::names::{delete_staging_path, temp_path};
 use notify::event::{AccessKind, AccessMode, CreateKind, Flag, ModifyKind, RenameMode};
 use notify::{Event, EventKind};
 
@@ -274,7 +274,7 @@ fn lokr_internal_names_are_excluded() {
     let archive = fx.dir().join("box.7z");
     for internal in [
         temp_path(&archive),
-        lock_path(&archive),
+        fx.dir().join("box.7z.lokr-lock"),
         delete_staging_path(&fx.dir().join("a.pdf")),
     ] {
         fs::write(&internal, b"x").unwrap();

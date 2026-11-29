@@ -6,6 +6,10 @@
 //! Survivors and added files with data become one new solid block.
 //! Empty files and directories belong to no block and are pushed on their own.
 //!
+//! Just before the rename, the archive path must still carry the stamp the write opened it with
+//! (`stamp`); a new archive is published with `RENAME_NOREPLACE`. Either check failing is
+//! [`EngineError::ArchiveChanged`] inside [`EngineError::NotPublished`].
+//!
 //! A failure before the rename leaves the original untouched, removes the temp file, and returns
 //! [`EngineError::NotPublished`]. A failure after the rename (the directory fsync) returns
 //! [`Publish::PublishedUncertain`]: callers keep every source.
@@ -22,8 +26,9 @@ use super::crypto::{ArchiveKey, WriteCrypto};
 use super::error::{EngineError, SpecProblem};
 use super::hooks::WriteHooks;
 use super::inventory::{self, ExpectedContent, ExpectedEntry, ExpectedInventory, InventoryMismatch};
-use super::lock::with_archive_lock;
+use super::lock::{LockDir, with_archive_lock};
 use super::source::{self, BlockDecodes, EntryInfo, EntryKind, OpenArchive};
+use super::stamp::{self, ArchiveStamp};
 use crate::digest::{DigestSlot, HashingReader, Sha256Digest};
 use crate::entry::validate_entry_name;
 use crate::identity::archive_identity;
@@ -143,15 +148,17 @@ pub struct WriteReport {
     pub verify_blocks_decoded: usize,
 }
 
-/// Apply `spec` to the archive at `archive` (created when missing) under the archive's lock.
+/// Apply `spec` to the archive at `archive` (created when missing) under the archive's lock in
+/// `locks`.
 pub fn write(
     archive: &Path,
     key: &ArchiveKey,
     spec: WriteSpec,
+    locks: &LockDir,
     hooks: &WriteHooks,
 ) -> Result<WriteReport, EngineError> {
     let archive = archive_identity(archive).map_err(|e| EngineError::io("cannot resolve archive", archive, e))?;
-    with_archive_lock(&archive, || {
+    with_archive_lock(locks, &archive, || {
         let existing = open_existing(&archive, key)?;
         write_locked(&archive, key, existing, spec, hooks)
     })
@@ -182,6 +189,7 @@ pub(crate) fn write_locked(
         existing.is_some()
     );
     validate_spec(archive, existing.as_ref(), &spec)?;
+    let opened = existing.as_ref().map(OpenArchive::stamp);
     let temp = names::temp_path(archive);
     let not_published = |cause: EngineError| EngineError::NotPublished {
         archive: archive.to_path_buf(),
@@ -204,13 +212,9 @@ pub(crate) fn write_locked(
             e,
         )));
     }
-    if let Err(e) = fs::rename(&temp, archive) {
+    if let Err(cause) = publish(&temp, archive, opened.as_ref()) {
         discard_temp(&temp);
-        return Err(not_published(EngineError::io(
-            "cannot rename temp archive onto",
-            archive,
-            e,
-        )));
+        return Err(not_published(cause));
     }
 
     let publish = match WriteHooks::run(&hooks.after_rename, archive).and_then(|()| sync_parent_dir(archive)) {
@@ -225,6 +229,27 @@ pub(crate) fn write_locked(
     };
     log::debug!("write: {} done, {:?}", archive.display(), publish);
     Ok(WriteReport { publish, ..built })
+}
+
+/// Rename `temp` onto `archive`. Over an existing archive, only when the path still carries
+/// `opened`, the stamp it was opened with; a new archive (`opened` is `None`) with
+/// `RENAME_NOREPLACE`, so one created meanwhile is never replaced.
+fn publish(temp: &Path, archive: &Path, opened: Option<&ArchiveStamp>) -> Result<(), EngineError> {
+    match opened {
+        Some(opened) => {
+            stamp::ensure_unchanged(archive, opened)?;
+            fs::rename(temp, archive).map_err(|e| EngineError::io("cannot rename temp archive onto", archive, e))
+        }
+        None => stamp::rename_noreplace(temp, archive).map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => {
+                log::warn!("write: {} was created by another writer meanwhile", archive.display());
+                EngineError::ArchiveChanged {
+                    archive: archive.to_path_buf(),
+                }
+            }
+            _ => EngineError::io("cannot rename temp archive onto", archive, e),
+        }),
+    }
 }
 
 fn validate_spec(archive: &Path, existing: Option<&OpenArchive>, spec: &WriteSpec) -> Result<(), EngineError> {
@@ -663,22 +688,31 @@ fn sync_parent_dir(archive: &Path) -> io::Result<()> {
 /// The durability check of a write that found nothing to write (every input already held). An
 /// earlier write may have renamed this archive into place and then failed its directory fsync
 /// (`PublishedUncertain`); a caller that deletes sources on the strength of the archive needs the
-/// archive and its directory fsynced first. `None` when both fsyncs succeed; otherwise
-/// [`Publish::PublishedUncertain`], and callers keep every source.
-pub(crate) fn confirm_unchanged_durable(archive: &Path, hooks: &WriteHooks) -> Option<Publish> {
+/// archive and its directory fsynced first. Then the archive must still be the one `existing`
+/// opened: otherwise [`EngineError::ArchiveChanged`], and the caller deletes nothing. `Ok(None)`
+/// when both fsyncs succeed; `Ok(Some(PublishedUncertain))` when one fails, and callers keep every
+/// source.
+pub(crate) fn confirm_unchanged(
+    archive: &Path,
+    existing: Option<&OpenArchive>,
+    hooks: &WriteHooks,
+) -> Result<Option<Publish>, EngineError> {
     let synced = WriteHooks::run(&hooks.before_unchanged_sync, archive)
         .and_then(|()| File::open(archive)?.sync_all())
         .and_then(|()| sync_parent_dir(archive));
+    if let Some(open) = existing {
+        stamp::ensure_unchanged(archive, &open.stamp())?;
+    }
     match synced {
         Ok(()) => {
             log::debug!("write: {} unchanged, archive and directory fsynced", archive.display());
-            None
+            Ok(None)
         }
         Err(e) => {
             log::error!("write: {} unchanged, durability not confirmed: {e}", archive.display());
-            Some(Publish::PublishedUncertain {
+            Ok(Some(Publish::PublishedUncertain {
                 error: io::Error::new(e.kind(), format!("cannot fsync the unchanged archive: {e}")),
-            })
+            }))
         }
     }
 }

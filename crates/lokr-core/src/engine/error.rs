@@ -46,12 +46,14 @@ pub enum EngineError {
     #[error("cannot merge {archive} into itself")]
     SameArchive { archive: PathBuf },
 
-    /// The lock file `<archive name>.lokr-lock` would exceed the file name limit; refused before
-    /// the lock is taken or anything is written.
+    /// The archive at the path is not the one this write opened (another inode, or a different
+    /// size or mtime), or a new archive's path was taken meanwhile. Checked under the archive
+    /// lock just before the rename, and before an unchanged add or write-back returns: nothing is
+    /// published and the caller deletes no source.
     #[error(
-        "{archive}: its lock file name would be {len} bytes, over the {limit}-byte file name limit; use a shorter archive name"
+        "{archive} changed while lokr was writing it (another writer?); nothing was published and no source was deleted"
     )]
-    ArchiveNameTooLong { archive: PathBuf, len: usize, limit: usize },
+    ArchiveChanged { archive: PathBuf },
 
     /// A write that only changes an existing archive (remove) found none at the path.
     #[error("no archive at {archive}")]

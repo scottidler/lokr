@@ -86,6 +86,8 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use std::path::PathBuf;
 
+    use crate::engine::LockDir;
+
     use sevenz_rust2::encoder_options::AesEncoderOptions;
     use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, SourceReader};
 
@@ -126,7 +128,14 @@ mod tests {
             name: "a.txt".into(),
             source: EntrySource::Bytes(b"alpha".to_vec()),
         };
-        add(&lokr, &ArchiveKey::new(PW).unwrap(), vec![entry], &WriteHooks::none()).unwrap();
+        add(
+            &lokr,
+            &ArchiveKey::new(PW).unwrap(),
+            vec![entry],
+            &LockDir::new(&real),
+            &WriteHooks::none(),
+        )
+        .unwrap();
         let blocks = real.join("blocks.7z");
         plain_header_archive(&blocks, Some(PW), &[("a.txt", b"alpha")]);
         let plain = real.join("plain.7z");

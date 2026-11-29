@@ -1,5 +1,5 @@
 //! Runtime paths shared by the CLI and the daemon: `$XDG_RUNTIME_DIR/lokr/` holds the socket,
-//! the single-instance lock and (Phase 5) the checkouts. There is no fallback: lokr needs the
+//! the single-instance lock, the per-archive write locks and (Phase 5) the checkouts. There is no fallback: lokr needs the
 //! systemd user session's runtime dir, which is a per-user tmpfs.
 
 use std::ffi::OsString;
@@ -11,6 +11,7 @@ use crate::config::APP_NAME;
 
 pub const SOCKET_FILE: &str = "daemon.sock";
 pub const DAEMON_LOCK_FILE: &str = "daemon.lock";
+pub const LOCKS_DIR: &str = "locks";
 
 /// `$XDG_RUNTIME_DIR/lokr`. Unset, empty or relative `XDG_RUNTIME_DIR` is an error.
 pub fn runtime_dir() -> Result<PathBuf> {
@@ -39,6 +40,11 @@ pub fn daemon_lock_path(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join(DAEMON_LOCK_FILE)
 }
 
+/// The per-archive write locks' dir inside `runtime_dir`.
+pub fn lock_dir(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join(LOCKS_DIR)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -50,6 +56,7 @@ mod tests {
         assert_eq!(dir, PathBuf::from("/run/user/1000/lokr"));
         assert_eq!(socket_path(&dir), PathBuf::from("/run/user/1000/lokr/daemon.sock"));
         assert_eq!(daemon_lock_path(&dir), PathBuf::from("/run/user/1000/lokr/daemon.lock"));
+        assert_eq!(lock_dir(&dir), PathBuf::from("/run/user/1000/lokr/locks"));
     }
 
     #[test]

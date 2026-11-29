@@ -167,6 +167,7 @@ mod tests {
             &path,
             &ArchiveKey::new(password).unwrap(),
             vec![entry],
+            &engine::LockDir::new(dir),
             &WriteHooks::none(),
         )
         .unwrap();

@@ -62,7 +62,7 @@ fn make_box(env: &Env) -> PathBuf {
         file("dir/empty.dat", b""),
         NewEntry::Dir { name: "hollow".into() },
     ];
-    engine::add(&archive, &key(), entries, &WriteHooks::none()).expect("make box");
+    engine::add(&archive, &key(), entries, &env.locks(), &WriteHooks::none()).expect("make box");
     archive
 }
 

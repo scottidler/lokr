@@ -9,7 +9,7 @@ mod plan;
 use std::path::{Path, PathBuf};
 
 use eyre::{Result, bail, eyre};
-use lokr_core::engine::{self, AddAction, AddReport, ArchiveKey, EntrySource, NewEntry, Publish};
+use lokr_core::engine::{self, AddAction, AddReport, ArchiveKey, EntrySource, LockDir, NewEntry, Publish};
 
 pub use delete::{Kept, delete_verified, remove_empty_dirs};
 pub use plan::{AddPlan, PlannedEntry, Rejection, plan};
@@ -28,11 +28,11 @@ pub struct AddOutcome {
     pub removed_dirs: Vec<PathBuf>,
 }
 
-/// Add the planned sources to `archive` (an archive identity) with `key`.
-pub fn run(archive: &Path, key: &ArchiveKey, plan: AddPlan, seams: &AddSeams) -> Result<AddOutcome> {
+/// Add the planned sources to `archive` (an archive identity) with `key`, locked in `locks`.
+pub fn run(archive: &Path, key: &ArchiveKey, plan: AddPlan, locks: &LockDir, seams: &AddSeams) -> Result<AddOutcome> {
     log::debug!("add::run: {} entries into {}", plan.entries.len(), archive.display());
     let items = plan.entries.iter().map(new_entry).collect();
-    let (report, cleanup) = engine::add_and_then(archive, key, items, &seams.engine, |report| {
+    let (report, cleanup) = engine::add_and_then(archive, key, items, locks, &seams.engine, |report| {
         delete_sources(&plan, report, seams)
     })?;
     let (kept, removed_dirs) = cleanup?;
@@ -160,7 +160,13 @@ mod tests {
                 .collect();
             let runtime = self.dir.path().canonicalize().unwrap().join("run");
             let plan = plan(&self.archive(), &paths, &cwd.display().to_string(), &runtime)?;
-            run(&self.archive(), &ArchiveKey::new(PW).unwrap(), plan, seams)
+            run(
+                &self.archive(),
+                &ArchiveKey::new(PW).unwrap(),
+                plan,
+                &LockDir::new(self.dir.path()),
+                seams,
+            )
         }
 
         fn digests(&self) -> std::collections::BTreeMap<String, lokr_core::digest::Sha256Digest> {
@@ -205,7 +211,14 @@ mod tests {
         };
         let runtime = fx.dir.path().canonicalize().unwrap().join("run");
         let plan = plan(&fx.archive(), &[absolute], &inner.display().to_string(), &runtime).unwrap();
-        let outcome = run(&fx.archive(), &ArchiveKey::new(PW).unwrap(), plan, &AddSeams::none()).unwrap();
+        let outcome = run(
+            &fx.archive(),
+            &ArchiveKey::new(PW).unwrap(),
+            plan,
+            &LockDir::new(fx.dir.path()),
+            &AddSeams::none(),
+        )
+        .unwrap();
         assert_eq!((outcome.added, outcome.removed_dirs.len()), (2, 0), "{outcome:?}");
         assert!(inner.is_dir(), "the cwd was removed");
     }

@@ -2,7 +2,7 @@
 use std::io;
 
 use lokr_core::digest::Sha256Digest;
-use lokr_core::engine::{EntrySource, NewEntry, add, open};
+use lokr_core::engine::{EntrySource, LockDir, NewEntry, add, open};
 
 use super::clock::tests::ManualClock;
 use super::*;
@@ -33,6 +33,7 @@ impl Fixture {
             &fixture.archive(),
             &key(),
             vec![file("a.txt", b"alpha"), file("d/b.txt", b"bravo")],
+            &fixture.locks(),
             &WriteHooks::none(),
         )
         .unwrap();
@@ -47,10 +48,16 @@ impl Fixture {
         self.root().join("box.7z")
     }
 
+    /// The temp root plays lokr's runtime dir: the locks are in its `locks` dir, as the checkouts'.
+    fn locks(&self) -> LockDir {
+        crate::instance::prepare_lock_dir(&self.root(), nix::unistd::getuid().as_raw()).unwrap()
+    }
+
     fn checkouts(&self) -> Checkouts {
         let clock: Arc<dyn Clock> = self.clock.clone();
         Checkouts::new(
             self.root().join("checkouts"),
+            self.root(),
             nix::unistd::getuid().as_raw(),
             clock,
             Duration::from_secs(3600),
@@ -124,6 +131,7 @@ fn live_of_lists_only_that_archives_checkouts() {
             name: "o.txt".to_string(),
             source: EntrySource::Bytes(b"oscar".to_vec()),
         }],
+        &fx.locks(),
         &WriteHooks::none(),
     )
     .unwrap();
@@ -181,9 +189,9 @@ fn create_holds_the_archive_lock_until_the_checkout_is_registered() {
     paused_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let (locked_tx, locked_rx) = mpsc::channel::<Vec<String>>();
     let locker = {
-        let (checkouts, archive) = (Arc::clone(&checkouts), fx.archive());
+        let (checkouts, archive, locks) = (Arc::clone(&checkouts), fx.archive(), fx.locks());
         std::thread::spawn(move || {
-            engine::with_archive_lock(&archive, || {
+            engine::with_archive_lock(&locks, &archive, || {
                 locked_tx.send(checkouts.live_of(&archive).unwrap()).unwrap();
                 Ok(())
             })
@@ -214,9 +222,9 @@ fn a_checkout_waiting_for_the_lock_gets_its_full_duration() {
     let (locked_tx, locked_rx) = mpsc::channel::<()>();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let holder = {
-        let archive = fx.archive();
+        let (archive, locks) = (fx.archive(), fx.locks());
         std::thread::spawn(move || {
-            engine::with_archive_lock(&archive, || {
+            engine::with_archive_lock(&locks, &archive, || {
                 locked_tx.send(()).unwrap();
                 release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
                 Ok(())
@@ -258,7 +266,7 @@ fn a_failing_before_track_seam_leaves_no_checkout() {
         "no dir, no manifest"
     );
     assert!(checkouts.is_empty().unwrap());
-    engine::with_archive_lock(&fx.archive(), || Ok(())).unwrap();
+    engine::with_archive_lock(&fx.locks(), &fx.archive(), || Ok(())).unwrap();
 }
 
 /// Audit round 3 finding 8: when the partial dir cannot be removed, the error says so and names
@@ -334,11 +342,13 @@ fn a_sub_second_duration_is_not_due_at_once() {
     assert!(checkouts.take_due().unwrap().0.is_empty());
 }
 
-/// Implementation audit round 3: checking out an archive held inside another checkout creates its
-/// `.lokr-lock` sidecar in the outer checkout dir. The outer checkin must neither archive that
-/// sidecar nor be kept by it.
+/// Implementation audit round 3, kept after locks moved to the runtime dir: a checkout recovered
+/// from before the upgrade can hold the `inner.7z.lokr-lock` sidecar an earlier build made when it
+/// checked out an archive held inside it. The outer checkin must neither archive that legacy
+/// sidecar nor be kept by it: settlement unlinks it. A nested checkout today leaves nothing beside
+/// `inner.7z`.
 #[test]
-fn checkin_skips_the_lock_file_of_a_nested_checkout() {
+fn settlement_unlinks_a_legacy_sidecar() {
     let fx = Fixture::new();
     let inner = fx.root().join("inner.7z");
     add(
@@ -348,6 +358,7 @@ fn checkin_skips_the_lock_file_of_a_nested_checkout() {
             name: "secret.txt".into(),
             source: EntrySource::Bytes(b"inner".to_vec()),
         }],
+        &fx.locks(),
         &WriteHooks::none(),
     )
     .unwrap();
@@ -358,6 +369,7 @@ fn checkin_skips_the_lock_file_of_a_nested_checkout() {
             name: "inner.7z".into(),
             source: EntrySource::Bytes(fs::read(&inner).unwrap()),
         }],
+        &fx.locks(),
         &WriteHooks::none(),
     )
     .unwrap();
@@ -371,9 +383,10 @@ fn checkin_skips_the_lock_file_of_a_nested_checkout() {
         .create(&dir.join("inner.7z"), &key(), Duration::from_secs(60))
         .unwrap();
     assert!(
-        dir.join("inner.7z.lokr-lock").exists(),
-        "the nested checkout locked inner.7z"
+        !dir.join("inner.7z.lokr-lock").exists(),
+        "the nested checkout put a lock beside inner.7z"
     );
+    fs::write(dir.join("inner.7z.lokr-lock"), b"").unwrap();
 
     let settled = checkouts.settle(&outer.id, Some(&key()), SettleMode::Finish).unwrap();
     assert_eq!(
@@ -383,7 +396,7 @@ fn checkin_skips_the_lock_file_of_a_nested_checkout() {
             saved_as: Vec::new()
         }
     );
-    assert_eq!(fx.contents(), before, "the lock file is not archived");
+    assert_eq!(fx.contents(), before, "the legacy sidecar is not archived");
     assert!(!dir.exists(), "the outer checkout dir is gone");
     drop(nested);
 }

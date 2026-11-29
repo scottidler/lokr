@@ -37,7 +37,7 @@ fn file(name: &str, bytes: &[u8]) -> NewEntry {
 /// A lokr archive `name` in the work dir.
 fn make(env: &Env, name: &str, password: &str, entries: Vec<NewEntry>) -> PathBuf {
     let path = env.work().join(name);
-    engine::add(&path, &key(password), entries, &WriteHooks::none()).expect("make archive");
+    engine::add(&path, &key(password), entries, &env.locks(), &WriteHooks::none()).expect("make archive");
     path
 }
 
@@ -49,7 +49,14 @@ fn merge_refuses_a_dst_under_the_runtime_dir() {
     let src = make(&env, "src.7z", SRC_PW, vec![file("a.txt", b"alpha")]);
     let daemon = env.start_daemon();
     let dst = env.root().join("run/lokr/dst.7z");
-    engine::add(&dst, &key(DST_PW), vec![file("b.txt", b"bravo")], &WriteHooks::none()).expect("make dst");
+    engine::add(
+        &dst,
+        &key(DST_PW),
+        vec![file("b.txt", b"bravo")],
+        &env.locks(),
+        &WriteHooks::none(),
+    )
+    .expect("make dst");
     let before = fs::read(&dst).expect("dst");
 
     let src_arg = src.display().to_string();

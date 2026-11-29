@@ -37,6 +37,20 @@ fn daemon() -> Arc<Daemon> {
     daemon_with(Box::new(SoPeerCred), Duration::from_secs(5))
 }
 
+/// A daemon whose runtime dir is a real, private `run` dir under `real`: one that writes
+/// archives needs it for the lock dir.
+fn daemon_in(real: &std::path::Path) -> Arc<Daemon> {
+    let runtime_dir = real.join("run");
+    crate::instance::prepare_runtime_dir(&runtime_dir, own_uid()).unwrap();
+    Arc::new(Daemon::new(
+        KeyStore::default(),
+        own_uid(),
+        Box::new(SoPeerCred),
+        Duration::from_secs(5),
+        runtime_dir,
+    ))
+}
+
 /// Send `bytes` on a fresh socketpair served by `daemon`; return what the daemon wrote back
 /// before closing (an error when it closed with our bytes unread: ECONNRESET).
 async fn send_raw(daemon: &Arc<Daemon>, bytes: &[u8]) -> io::Result<String> {
@@ -184,7 +198,7 @@ async fn op_without_key_needs_password_then_unlock_resolves_it() {
     let archive = real.join("new.7z");
     let source = real.join("a.txt");
     std::fs::write(&source, b"alpha").unwrap();
-    let d = daemon();
+    let d = daemon_in(&real);
     let add = Request::Add {
         archive: archive.display().to_string(),
         paths: vec![AddPath {
@@ -291,6 +305,7 @@ async fn checkout_asks_for_a_password_then_extracts_and_checkin_removes_it() {
             name: "a.txt".into(),
             source: lokr_core::engine::EntrySource::Bytes(b"alpha".to_vec()),
         }],
+        &lokr_core::engine::LockDir::new(&real),
         &lokr_core::engine::WriteHooks::none(),
     )
     .unwrap();
@@ -388,6 +403,7 @@ async fn merge_asks_for_each_archive_once_then_merges() {
             &path,
             &lokr_core::engine::ArchiveKey::new(password).unwrap(),
             vec![file],
+            &lokr_core::engine::LockDir::new(&real),
             &WriteHooks::none(),
         )
         .unwrap();
@@ -479,6 +495,7 @@ fn make_archive(path: &std::path::Path, entries: &[&str]) {
         path,
         &lokr_core::engine::ArchiveKey::new(PW).unwrap(),
         entries,
+        &lokr_core::engine::LockDir::new(path.parent().unwrap()),
         &WriteHooks::none(),
     )
     .unwrap();
@@ -497,7 +514,7 @@ async fn remove_asks_for_a_password_then_removes_and_lists() {
     let (dir, real) = scratch();
     let archive = real.join("box.7z");
     make_archive(&archive, &["docs/a.txt", "docs/b.txt", "keep.txt"]);
-    let d = daemon();
+    let d = daemon_in(&real);
     let rm = remove_request(&archive, &["docs"], false);
     assert_eq!(
         exchange(&d, rm.clone()).await,

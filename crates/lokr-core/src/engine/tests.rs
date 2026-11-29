@@ -34,13 +34,20 @@ fn dir_entry(name: &str) -> NewEntry {
 
 struct Fixture {
     dir: TempDir,
+    /// The lock dir, apart from the archive's dir: nothing but the archive lands beside it.
+    locks_dir: TempDir,
 }
 
 impl Fixture {
     fn new() -> Self {
         Self {
             dir: tempfile::tempdir().unwrap(),
+            locks_dir: tempfile::tempdir().unwrap(),
         }
+    }
+
+    fn locks(&self) -> LockDir {
+        LockDir::new(self.locks_dir.path())
     }
 
     fn archive(&self) -> PathBuf {
@@ -60,14 +67,14 @@ impl Fixture {
         fs::read_dir(self.dir.path())
             .unwrap()
             .map(|e| e.unwrap().path())
-            .filter(|p| names::is_lokr_internal(p) && !p.to_string_lossy().ends_with(".lokr-lock"))
+            .filter(|p| names::is_lokr_internal(p))
             .map(|p| p.display().to_string())
             .collect()
     }
 }
 
-fn add_ok(archive: &Path, items: Vec<NewEntry>) -> AddReport {
-    let report = add(archive, &key(), items, &WriteHooks::none()).unwrap();
+fn add_ok(fx: &Fixture, archive: &Path, items: Vec<NewEntry>) -> AddReport {
+    let report = add(archive, &key(), items, &fx.locks(), &WriteHooks::none()).unwrap();
     assert!(report.publish.as_ref().is_none_or(Publish::is_published));
     report
 }
@@ -153,10 +160,14 @@ fn foreign_archive(path: &Path, aes_power: Option<u8>, encrypt_header: bool) {
 fn append_keeps_existing_block_bytes() {
     let fx = Fixture::new();
     let archive = fx.archive();
-    add_ok(&archive, vec![fx.file("a.txt", b"alpha"), fx.file("b.txt", b"bravo")]);
+    add_ok(
+        &fx,
+        &archive,
+        vec![fx.file("a.txt", b"alpha"), fx.file("b.txt", b"bravo")],
+    );
     let before = packed_bytes(&archive, 0);
 
-    let report = add_ok(&archive, vec![fx.file("c.txt", b"charlie")]);
+    let report = add_ok(&fx, &archive, vec![fx.file("c.txt", b"charlie")]);
     assert_eq!(report.raw_copied_blocks, 1);
     assert_eq!(block_count(&archive), 2);
     assert_eq!(
@@ -175,6 +186,7 @@ fn append_keeps_empty_files_and_dirs() {
     let fx = Fixture::new();
     let archive = fx.archive();
     add_ok(
+        &fx,
         &archive,
         vec![
             dir_entry("d"),
@@ -183,7 +195,7 @@ fn append_keeps_empty_files_and_dirs() {
             dir_entry("d/sub"),
         ],
     );
-    add_ok(&archive, vec![fx.file("next.txt", b"next")]);
+    add_ok(&fx, &archive, vec![fx.file("next.txt", b"next")]);
 
     let got = contents(&archive);
     let want: BTreeMap<_, _> = [
@@ -203,12 +215,13 @@ fn append_keeps_empty_files_and_dirs() {
 fn inventory_mismatch_fails_write() {
     let fx = Fixture::new();
     let archive = fx.archive();
-    add_ok(&archive, vec![fx.file("a.txt", b"alpha")]);
+    add_ok(&fx, &archive, vec![fx.file("a.txt", b"alpha")]);
     let original = fs::read(&archive).unwrap();
 
     // Replace the temp archive with a policy-conforming one that lacks the new entry.
+    let locks = fx.locks();
     let hooks = WriteHooks {
-        after_temp_written: Some(Box::new(|temp: &Path| {
+        after_temp_written: Some(Box::new(move |temp: &Path| {
             let report = write(
                 &temp.with_extension("forged"),
                 &key(),
@@ -216,6 +229,7 @@ fn inventory_mismatch_fails_write() {
                     remove: BTreeSet::new(),
                     add: vec![bytes_entry("a.txt", b"alpha")],
                 },
+                &locks,
                 &WriteHooks::none(),
             )
             .map_err(std::io::Error::other)?;
@@ -224,7 +238,14 @@ fn inventory_mismatch_fails_write() {
         })),
         ..WriteHooks::none()
     };
-    let err = add(&archive, &key(), vec![bytes_entry("b.txt", b"bravo")], &hooks).unwrap_err();
+    let err = add(
+        &archive,
+        &key(),
+        vec![bytes_entry("b.txt", b"bravo")],
+        &fx.locks(),
+        &hooks,
+    )
+    .unwrap_err();
     let EngineError::NotPublished { cause, .. } = err else {
         panic!("expected NotPublished, got {err}");
     };
@@ -238,7 +259,11 @@ fn swapped_raw_names_not_published() {
     let fx = Fixture::new();
     let archive = fx.archive();
     // Two equal-sized entries in one solid block.
-    add_ok(&archive, vec![fx.file("a.txt", b"AAAA"), fx.file("b.txt", b"BBBB")]);
+    add_ok(
+        &fx,
+        &archive,
+        vec![fx.file("a.txt", b"AAAA"), fx.file("b.txt", b"BBBB")],
+    );
     let original = fs::read(&archive).unwrap();
 
     let hooks = WriteHooks {
@@ -249,7 +274,14 @@ fn swapped_raw_names_not_published() {
         })),
         ..WriteHooks::none()
     };
-    let err = add(&archive, &key(), vec![bytes_entry("c.txt", b"CCCC")], &hooks).unwrap_err();
+    let err = add(
+        &archive,
+        &key(),
+        vec![bytes_entry("c.txt", b"CCCC")],
+        &fx.locks(),
+        &hooks,
+    )
+    .unwrap_err();
     let EngineError::NotPublished { cause, .. } = err else {
         panic!("expected NotPublished, got {err}");
     };
@@ -271,10 +303,14 @@ fn swapped_raw_names_not_published() {
 fn add_decodes_no_raw_copied_block() {
     let fx = Fixture::new();
     let archive = fx.archive();
-    add_ok(&archive, vec![fx.file("a.txt", b"alpha"), fx.file("b.txt", b"bravo")]);
-    add_ok(&archive, vec![fx.file("c.txt", b"charlie")]);
+    add_ok(
+        &fx,
+        &archive,
+        vec![fx.file("a.txt", b"alpha"), fx.file("b.txt", b"bravo")],
+    );
+    add_ok(&fx, &archive, vec![fx.file("c.txt", b"charlie")]);
 
-    let report = add_ok(&archive, vec![fx.file("d.txt", b"delta")]);
+    let report = add_ok(&fx, &archive, vec![fx.file("d.txt", b"delta")]);
     assert_eq!(
         report.source_blocks_decoded, 0,
         "adding a new name decodes zero existing blocks"
@@ -304,7 +340,14 @@ fn rejects_weak_or_plaintext_archive() {
         let path = fx.dir.path().canonicalize().unwrap().join(name);
         foreign_archive(&path, power, encrypt_header);
         let original = fs::read(&path).unwrap();
-        let err = add(&path, &key(), vec![bytes_entry("new.txt", b"new")], &WriteHooks::none()).unwrap_err();
+        let err = add(
+            &path,
+            &key(),
+            vec![bytes_entry("new.txt", b"new")],
+            &fx.locks(),
+            &WriteHooks::none(),
+        )
+        .unwrap_err();
         match err {
             EngineError::Policy { violation, .. } => assert_eq!(violation, want, "{name}"),
             other => panic!("{name}: expected a policy refusal, got {other}"),
@@ -334,10 +377,10 @@ fn rejects_block_without_aes() {
 fn raw_copy_only_rewrite_keeps_header_encrypted() {
     let fx = Fixture::new();
     let archive = fx.archive();
-    add_ok(&archive, vec![fx.file("a.txt", b"alpha")]);
+    add_ok(&fx, &archive, vec![fx.file("a.txt", b"alpha")]);
 
     // Only a directory is added: the rewrite raw-copies and pushes no new block.
-    let report = add_ok(&archive, vec![dir_entry("docs")]);
+    let report = add_ok(&fx, &archive, vec![dir_entry("docs")]);
     assert_eq!(report.raw_copied_blocks, 1);
     assert_eq!(block_count(&archive), 1);
     assert!(header_is_encrypted(&archive).unwrap(), "the header stays encrypted");
@@ -352,11 +395,18 @@ fn raw_copy_only_rewrite_keeps_header_encrypted() {
 fn wrong_password_is_typed_error() {
     let fx = Fixture::new();
     let archive = fx.archive();
-    add_ok(&archive, vec![fx.file("a.txt", b"alpha")]);
+    add_ok(&fx, &archive, vec![fx.file("a.txt", b"alpha")]);
     let wrong = ArchiveKey::new("not the password").unwrap();
 
     assert!(matches!(open(&archive, &wrong), Err(EngineError::WrongPassword { .. })));
-    let err = add(&archive, &wrong, vec![bytes_entry("b.txt", b"b")], &WriteHooks::none()).unwrap_err();
+    let err = add(
+        &archive,
+        &wrong,
+        vec![bytes_entry("b.txt", b"b")],
+        &fx.locks(),
+        &WriteHooks::none(),
+    )
+    .unwrap_err();
     assert!(matches!(err, EngineError::WrongPassword { .. }), "got {err}");
 }
 
@@ -364,14 +414,21 @@ fn wrong_password_is_typed_error() {
 fn failed_write_leaves_original_untouched() {
     let fx = Fixture::new();
     let archive = fx.archive();
-    add_ok(&archive, vec![fx.file("a.txt", b"alpha")]);
+    add_ok(&fx, &archive, vec![fx.file("a.txt", b"alpha")]);
     let original = fs::read(&archive).unwrap();
 
     let hooks = WriteHooks {
         before_rename: Some(Box::new(|_: &Path| Err(std::io::Error::other("injected")))),
         ..WriteHooks::none()
     };
-    let err = add(&archive, &key(), vec![bytes_entry("b.txt", b"bravo")], &hooks).unwrap_err();
+    let err = add(
+        &archive,
+        &key(),
+        vec![bytes_entry("b.txt", b"bravo")],
+        &fx.locks(),
+        &hooks,
+    )
+    .unwrap_err();
     assert!(matches!(err, EngineError::NotPublished { .. }), "got {err}");
     assert_eq!(fs::read(&archive).unwrap(), original, "the original is untouched");
     assert!(fx.leftovers().is_empty(), "temp removed: {:?}", fx.leftovers());
@@ -388,7 +445,14 @@ fn dir_fsync_failure_is_published_uncertain() {
         after_rename: Some(Box::new(|_: &Path| Err(std::io::Error::other("injected fsync")))),
         ..WriteHooks::none()
     };
-    let report = add(&archive, &key(), vec![bytes_entry("a.txt", b"alpha")], &hooks).unwrap();
+    let report = add(
+        &archive,
+        &key(),
+        vec![bytes_entry("a.txt", b"alpha")],
+        &fx.locks(),
+        &hooks,
+    )
+    .unwrap();
     assert!(matches!(report.publish, Some(Publish::PublishedUncertain { .. })));
     assert_eq!(contents(&archive), file_contents(&[("a.txt", b"alpha")]));
 }
@@ -405,14 +469,28 @@ fn unchanged_retry_after_uncertain_publish_confirms_durability() {
         after_rename: Some(failing_fsync()),
         ..WriteHooks::none()
     };
-    let report = add(&archive, &key(), vec![bytes_entry("a.txt", b"alpha")], &first).unwrap();
+    let report = add(
+        &archive,
+        &key(),
+        vec![bytes_entry("a.txt", b"alpha")],
+        &fx.locks(),
+        &first,
+    )
+    .unwrap();
     assert!(matches!(report.publish, Some(Publish::PublishedUncertain { .. })));
 
     let retry = WriteHooks {
         before_unchanged_sync: Some(failing_fsync()),
         ..WriteHooks::none()
     };
-    let report = add(&archive, &key(), vec![bytes_entry("a.txt", b"alpha")], &retry).unwrap();
+    let report = add(
+        &archive,
+        &key(),
+        vec![bytes_entry("a.txt", b"alpha")],
+        &fx.locks(),
+        &retry,
+    )
+    .unwrap();
     assert_eq!(report.items[0].action, AddAction::Unchanged);
     assert!(
         matches!(report.publish, Some(Publish::PublishedUncertain { .. })),
@@ -424,6 +502,7 @@ fn unchanged_retry_after_uncertain_publish_confirms_durability() {
         &archive,
         &key(),
         vec![bytes_entry("a.txt", b"alpha")],
+        &fx.locks(),
         &WriteHooks::none(),
     )
     .unwrap();
@@ -435,7 +514,7 @@ fn unchanged_retry_after_uncertain_publish_confirms_durability() {
 fn new_archive_is_accepted_and_private() {
     let fx = Fixture::new();
     let archive = fx.archive();
-    let report = add_ok(&archive, vec![fx.file("a.txt", b"alpha")]);
+    let report = add_ok(&fx, &archive, vec![fx.file("a.txt", b"alpha")]);
     assert_eq!(report.items[0].sha256, Some(Sha256Digest::of(b"alpha")));
     open_accepted(&archive, &key()).unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -446,10 +525,10 @@ fn new_archive_is_accepted_and_private() {
 fn add_same_content_is_unchanged_and_writes_nothing() {
     let fx = Fixture::new();
     let archive = fx.archive();
-    add_ok(&archive, vec![fx.file("a.txt", b"alpha"), dir_entry("d")]);
+    add_ok(&fx, &archive, vec![fx.file("a.txt", b"alpha"), dir_entry("d")]);
     let before = fs::read(&archive).unwrap();
 
-    let report = add_ok(&archive, vec![fx.file("a.txt", b"alpha"), dir_entry("d")]);
+    let report = add_ok(&fx, &archive, vec![fx.file("a.txt", b"alpha"), dir_entry("d")]);
     assert!(report.publish.is_none());
     assert!(report.items.iter().all(|i| i.action == AddAction::Unchanged));
     assert_eq!(report.items[0].sha256, Some(Sha256Digest::of(b"alpha")));
@@ -460,11 +539,15 @@ fn add_same_content_is_unchanged_and_writes_nothing() {
 fn add_different_content_replaces_and_keeps_block_survivors() {
     let fx = Fixture::new();
     let archive = fx.archive();
-    add_ok(&archive, vec![fx.file("a.txt", b"alpha"), fx.file("b.txt", b"bravo")]);
-    add_ok(&archive, vec![fx.file("c.txt", b"charlie")]);
+    add_ok(
+        &fx,
+        &archive,
+        vec![fx.file("a.txt", b"alpha"), fx.file("b.txt", b"bravo")],
+    );
+    add_ok(&fx, &archive, vec![fx.file("c.txt", b"charlie")]);
     let raw_before = packed_bytes(&archive, 1);
 
-    let report = add_ok(&archive, vec![fx.file("a.txt", b"ALPHA v2")]);
+    let report = add_ok(&fx, &archive, vec![fx.file("a.txt", b"ALPHA v2")]);
     assert_eq!(report.items[0].action, AddAction::Replaced);
     assert_eq!(report.items[0].sha256, Some(Sha256Digest::of(b"ALPHA v2")));
     // Block 0 is decoded once to hash a.txt, and once more to re-encode its survivor b.txt.
@@ -486,6 +569,7 @@ fn write_remove_drops_entry_and_reencodes_survivors() {
     let fx = Fixture::new();
     let archive = fx.archive();
     add_ok(
+        &fx,
         &archive,
         vec![
             fx.file("a.txt", b"alpha"),
@@ -497,7 +581,7 @@ fn write_remove_drops_entry_and_reencodes_survivors() {
         remove: ["a.txt".to_string(), "e".to_string()].into(),
         add: vec![],
     };
-    let report = write(&archive, &key(), spec, &WriteHooks::none()).unwrap();
+    let report = write(&archive, &key(), spec, &fx.locks(), &WriteHooks::none()).unwrap();
     assert_eq!(report.source_blocks_decoded, 1);
     assert_eq!(report.verify_blocks_decoded, 1);
     assert_eq!(contents(&archive), file_contents(&[("b.txt", b"bravo")]));
@@ -507,7 +591,7 @@ fn write_remove_drops_entry_and_reencodes_survivors() {
 fn write_rejects_bad_specs_before_writing() {
     let fx = Fixture::new();
     let archive = fx.archive();
-    add_ok(&archive, vec![fx.file("a.txt", b"alpha")]);
+    add_ok(&fx, &archive, vec![fx.file("a.txt", b"alpha")]);
     let original = fs::read(&archive).unwrap();
     let cases = [
         (
@@ -533,12 +617,19 @@ fn write_rejects_bad_specs_before_writing() {
         ),
     ];
     for (spec, want) in cases {
-        match write(&archive, &key(), spec, &WriteHooks::none()).unwrap_err() {
+        match write(&archive, &key(), spec, &fx.locks(), &WriteHooks::none()).unwrap_err() {
             EngineError::InvalidSpec { problem, .. } => assert_eq!(problem, want),
             other => panic!("expected {want}, got {other}"),
         }
     }
-    let err = add(&archive, &key(), vec![bytes_entry("../x", b"x")], &WriteHooks::none()).unwrap_err();
+    let err = add(
+        &archive,
+        &key(),
+        vec![bytes_entry("../x", b"x")],
+        &fx.locks(),
+        &WriteHooks::none(),
+    )
+    .unwrap_err();
     assert!(matches!(err, EngineError::EntryName(_)), "got {err}");
     assert_eq!(fs::read(&archive).unwrap(), original);
 }
@@ -557,9 +648,16 @@ fn assert_file_is_parent(err: EngineError, want_file: &str, want_entry: &str) {
 fn add_refuses_an_entry_under_an_archived_file() {
     let fx = Fixture::new();
     let archive = fx.archive();
-    add_ok(&archive, vec![fx.file("a", b"one")]);
+    add_ok(&fx, &archive, vec![fx.file("a", b"one")]);
     let original = fs::read(&archive).unwrap();
-    let err = add(&archive, &key(), vec![bytes_entry("a/b", b"two")], &WriteHooks::none()).unwrap_err();
+    let err = add(
+        &archive,
+        &key(),
+        vec![bytes_entry("a/b", b"two")],
+        &fx.locks(),
+        &WriteHooks::none(),
+    )
+    .unwrap_err();
     assert_file_is_parent(err, "a", "a/b");
     assert_eq!(fs::read(&archive).unwrap(), original);
     assert_eq!(contents(&archive), file_contents(&[("a", b"one")]));
@@ -569,9 +667,16 @@ fn add_refuses_an_entry_under_an_archived_file() {
 fn add_refuses_a_file_over_an_archived_subtree() {
     let fx = Fixture::new();
     let archive = fx.archive();
-    add_ok(&archive, vec![bytes_entry("a/b/c", b"deep")]);
+    add_ok(&fx, &archive, vec![bytes_entry("a/b/c", b"deep")]);
     let original = fs::read(&archive).unwrap();
-    let err = add(&archive, &key(), vec![bytes_entry("a", b"flat")], &WriteHooks::none()).unwrap_err();
+    let err = add(
+        &archive,
+        &key(),
+        vec![bytes_entry("a", b"flat")],
+        &fx.locks(),
+        &WriteHooks::none(),
+    )
+    .unwrap_err();
     assert_file_is_parent(err, "a", "a/b/c");
     assert_eq!(fs::read(&archive).unwrap(), original);
 }
@@ -585,7 +690,7 @@ fn write_refuses_a_file_and_its_child_in_one_batch() {
         add: vec![bytes_entry("a", b"1"), bytes_entry("a/b", b"2")],
     };
     assert_file_is_parent(
-        write(&archive, &key(), spec, &WriteHooks::none()).unwrap_err(),
+        write(&archive, &key(), spec, &fx.locks(), &WriteHooks::none()).unwrap_err(),
         "a",
         "a/b",
     );
@@ -596,12 +701,12 @@ fn write_refuses_a_file_and_its_child_in_one_batch() {
 fn write_allows_replacing_a_file_by_a_subtree() {
     let fx = Fixture::new();
     let archive = fx.archive();
-    add_ok(&archive, vec![bytes_entry("a", b"one")]);
+    add_ok(&fx, &archive, vec![bytes_entry("a", b"one")]);
     let spec = WriteSpec {
         remove: ["a".to_string()].into(),
         add: vec![bytes_entry("a/b", b"two")],
     };
-    write(&archive, &key(), spec, &WriteHooks::none()).unwrap();
+    write(&archive, &key(), spec, &fx.locks(), &WriteHooks::none()).unwrap();
     assert_eq!(contents(&archive), file_contents(&[("a/b", b"two")]));
 }
 
@@ -609,8 +714,9 @@ fn write_allows_replacing_a_file_by_a_subtree() {
 fn hash_entries_decodes_only_needed_blocks() {
     let fx = Fixture::new();
     let archive = fx.archive();
-    add_ok(&archive, vec![fx.file("a.txt", b"alpha")]);
+    add_ok(&fx, &archive, vec![fx.file("a.txt", b"alpha")]);
     add_ok(
+        &fx,
         &archive,
         vec![fx.file("b.txt", b"bravo"), fx.file("e", b""), dir_entry("d")],
     );
@@ -636,7 +742,7 @@ fn missing_source_fails_before_publish() {
         name: "gone".into(),
         source: EntrySource::Path(fx.dir.path().join("gone")),
     };
-    let err = add(&archive, &key(), vec![item], &WriteHooks::none()).unwrap_err();
+    let err = add(&archive, &key(), vec![item], &fx.locks(), &WriteHooks::none()).unwrap_err();
     assert!(matches!(err, EngineError::NotPublished { .. }), "got {err}");
     assert!(!archive.exists());
     assert!(fx.leftovers().is_empty());
@@ -656,14 +762,21 @@ fn symlink_source_is_refused_not_followed() {
     };
 
     // A new name: the open happens inside the write, so the write is not published.
-    let err = add(&archive, &key(), vec![via_link.clone()], &WriteHooks::none()).unwrap_err();
+    let err = add(
+        &archive,
+        &key(),
+        vec![via_link.clone()],
+        &fx.locks(),
+        &WriteHooks::none(),
+    )
+    .unwrap_err();
     assert!(matches!(err, EngineError::NotPublished { .. }), "{err}");
     assert!(err.to_string().contains("is a symlink"), "{err}");
     assert!(!archive.exists());
 
     // A colliding name: the pre-hash that decides dedupe vs replace refuses it too.
-    add_ok(&archive, vec![bytes_entry("link.txt", b"archived")]);
-    let err = add(&archive, &key(), vec![via_link], &WriteHooks::none()).unwrap_err();
+    add_ok(&fx, &archive, vec![bytes_entry("link.txt", b"archived")]);
+    let err = add(&archive, &key(), vec![via_link], &fx.locks(), &WriteHooks::none()).unwrap_err();
     assert!(err.to_string().contains("is a symlink"), "{err}");
     assert_eq!(contents(&archive)["link.txt"].1, b"archived");
 }
@@ -676,13 +789,14 @@ fn add_and_then_runs_under_the_archive_lock() {
         &archive,
         &key(),
         vec![bytes_entry("a.txt", b"alpha")],
+        &fx.locks(),
         &WriteHooks::none(),
         |report| {
             assert!(report.publish.as_ref().is_some_and(Publish::is_published));
             let file = File::options()
                 .read(true)
                 .write(true)
-                .open(names::lock_path(&archive))
+                .open(fx.locks().lock_path(&archive))
                 .unwrap();
             let mut other = fd_lock::RwLock::new(file);
             other.try_write().is_err()
@@ -691,4 +805,159 @@ fn add_and_then_runs_under_the_archive_lock() {
     .unwrap();
     assert_eq!(report.items[0].action, AddAction::Added);
     assert!(locked_elsewhere, "the lock was free while `then` ran");
+}
+
+// ---- locks in the lock dir, change detection (D2) ----
+
+/// Every file in the archive's directory.
+fn dir_listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_250_byte_archive_name_publishes() {
+    let fx = Fixture::new();
+    let name = format!("{}.7z", "a".repeat(247));
+    assert_eq!(name.len(), 250);
+    let archive = fx.dir.path().canonicalize().unwrap().join(&name);
+    add_ok(&fx, &archive, vec![bytes_entry("a.txt", b"alpha")]);
+    add_ok(&fx, &archive, vec![bytes_entry("b.txt", b"bravo")]);
+    assert_eq!(
+        contents(&archive),
+        file_contents(&[("a.txt", b"alpha"), ("b.txt", b"bravo")])
+    );
+    assert_eq!(dir_listing(fx.dir.path()), vec![name], "nothing beside the archive");
+}
+
+/// Write `bytes` to a new file and rename it onto `archive`: another writer's publish.
+fn replace_under(archive: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let other = archive.with_file_name("other-writer");
+    fs::write(&other, bytes)?;
+    fs::rename(&other, archive)
+}
+
+#[test]
+fn publish_refuses_an_archive_replaced_under_it() {
+    let fx = Fixture::new();
+    let archive = fx.archive();
+    add_ok(&fx, &archive, vec![bytes_entry("a.txt", b"alpha")]);
+    let theirs = b"another writer's archive".to_vec();
+    let hooks = WriteHooks {
+        before_rename: Some(Box::new({
+            let (archive, theirs) = (archive.clone(), theirs.clone());
+            move |_: &Path| replace_under(&archive, &theirs)
+        })),
+        ..WriteHooks::none()
+    };
+    let err = add(
+        &archive,
+        &key(),
+        vec![bytes_entry("b.txt", b"bravo")],
+        &fx.locks(),
+        &hooks,
+    )
+    .unwrap_err();
+    let EngineError::NotPublished { cause, .. } = err else {
+        panic!("expected NotPublished, got {err}");
+    };
+    assert!(matches!(*cause, EngineError::ArchiveChanged { .. }), "cause: {cause}");
+    assert!(cause.to_string().contains("no source was deleted"), "{cause}");
+    assert_eq!(fs::read(&archive).unwrap(), theirs, "the other writer's archive stays");
+    assert!(fx.leftovers().is_empty(), "temp removed: {:?}", fx.leftovers());
+}
+
+#[test]
+fn publish_refuses_an_archive_rewritten_in_place() {
+    let fx = Fixture::new();
+    let archive = fx.archive();
+    add_ok(&fx, &archive, vec![bytes_entry("a.txt", b"alpha")]);
+    let hooks = WriteHooks {
+        before_rename: Some(Box::new({
+            let archive = archive.clone();
+            move |_: &Path| {
+                let mut file = File::options().append(true).open(&archive)?;
+                std::io::Write::write_all(&mut file, b"appended in place")
+            }
+        })),
+        ..WriteHooks::none()
+    };
+    let err = add(
+        &archive,
+        &key(),
+        vec![bytes_entry("b.txt", b"bravo")],
+        &fx.locks(),
+        &hooks,
+    )
+    .unwrap_err();
+    let EngineError::NotPublished { cause, .. } = err else {
+        panic!("expected NotPublished, got {err}");
+    };
+    assert!(matches!(*cause, EngineError::ArchiveChanged { .. }), "cause: {cause}");
+    assert!(fs::read(&archive).unwrap().ends_with(b"appended in place"));
+    assert!(fx.leftovers().is_empty(), "temp removed: {:?}", fx.leftovers());
+}
+
+#[test]
+fn unchanged_add_keeps_sources_when_the_archive_changed() {
+    let fx = Fixture::new();
+    let archive = fx.archive();
+    let source = fx.file("a.txt", b"alpha");
+    add_ok(&fx, &archive, vec![source.clone()]);
+    let theirs = b"another writer's archive".to_vec();
+    let hooks = WriteHooks {
+        before_unchanged_sync: Some(Box::new({
+            let (archive, theirs) = (archive.clone(), theirs.clone());
+            move |_: &Path| replace_under(&archive, &theirs)
+        })),
+        ..WriteHooks::none()
+    };
+    let mut deleted_sources = false;
+    let err = add_and_then(&archive, &key(), vec![source.clone()], &fx.locks(), &hooks, |_| {
+        deleted_sources = true;
+    })
+    .unwrap_err();
+    assert!(matches!(err, EngineError::ArchiveChanged { .. }), "got {err}");
+    assert!(!deleted_sources, "the source cleanup must not run");
+    let NewEntry::File {
+        source: EntrySource::Path(path),
+        ..
+    } = source
+    else {
+        unreachable!("fx.file is a path source")
+    };
+    assert_eq!(fs::read(path).unwrap(), b"alpha", "the source is kept");
+    assert_eq!(fs::read(&archive).unwrap(), theirs);
+}
+
+#[test]
+fn new_archive_publish_does_not_replace_one_created_meanwhile() {
+    let fx = Fixture::new();
+    let archive = fx.archive();
+    let theirs = b"created by another writer".to_vec();
+    let hooks = WriteHooks {
+        before_rename: Some(Box::new({
+            let (archive, theirs) = (archive.clone(), theirs.clone());
+            move |_: &Path| fs::write(&archive, &theirs)
+        })),
+        ..WriteHooks::none()
+    };
+    let err = add(
+        &archive,
+        &key(),
+        vec![bytes_entry("a.txt", b"alpha")],
+        &fx.locks(),
+        &hooks,
+    )
+    .unwrap_err();
+    let EngineError::NotPublished { cause, .. } = err else {
+        panic!("expected NotPublished, got {err}");
+    };
+    assert!(matches!(*cause, EngineError::ArchiveChanged { .. }), "cause: {cause}");
+    assert_eq!(fs::read(&archive).unwrap(), theirs, "the other archive is not replaced");
+    assert!(fx.leftovers().is_empty(), "temp removed: {:?}", fx.leftovers());
 }

@@ -8,7 +8,7 @@ use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMet
 
 use super::*;
 use crate::collision::CollisionError;
-use crate::engine::{add, open};
+use crate::engine::{LockDir, add, open};
 
 const SRC_PW: &str = "merge-source-password";
 const DST_PW: &str = "merge-destination-password";
@@ -42,7 +42,12 @@ impl Fixture {
             dir: tempfile::tempdir().unwrap(),
         };
         fs::create_dir(fixture.staging()).unwrap();
+        fs::create_dir(fixture.root().join("locks")).unwrap();
         fixture
+    }
+
+    fn locks(&self) -> LockDir {
+        LockDir::new(self.root().join("locks"))
     }
 
     fn root(&self) -> PathBuf {
@@ -62,7 +67,7 @@ impl Fixture {
     }
 
     fn make(&self, path: &Path, key: &ArchiveKey, entries: Vec<NewEntry>) {
-        add(path, key, entries, &WriteHooks::none()).unwrap();
+        add(path, key, entries, &self.locks(), &WriteHooks::none()).unwrap();
     }
 
     fn merge(&self) -> Result<MergeReport, EngineError> {
@@ -72,6 +77,7 @@ impl Fixture {
             &self.dst(),
             &dst_key(),
             &self.staging(),
+            &self.locks(),
             &WriteHooks::none(),
         )
     }
@@ -299,6 +305,7 @@ fn src_needing_no_password_or_with_a_plaintext_header_merges() {
         &fx.dst(),
         &dst_key(),
         &fx.staging(),
+        &fx.locks(),
         &WriteHooks::none(),
     )
     .unwrap();
@@ -312,6 +319,7 @@ fn src_needing_no_password_or_with_a_plaintext_header_merges() {
         &fx.dst(),
         &dst_key(),
         &fx.staging(),
+        &fx.locks(),
         &WriteHooks::none(),
     )
     .unwrap();
@@ -335,6 +343,7 @@ fn wrong_src_key_is_typed_and_writes_nothing() {
         &fx.dst(),
         &dst_key(),
         &fx.staging(),
+        &fx.locks(),
         &WriteHooks::none(),
     )
     .unwrap_err();
@@ -354,6 +363,7 @@ fn same_archive_is_refused_by_identity_and_by_inode() {
         &fx.dst(),
         &dst_key(),
         &fx.staging(),
+        &fx.locks(),
         &WriteHooks::none(),
     )
     .unwrap_err();
@@ -367,6 +377,7 @@ fn same_archive_is_refused_by_identity_and_by_inode() {
         &fx.dst(),
         &dst_key(),
         &fx.staging(),
+        &fx.locks(),
         &WriteHooks::none(),
     )
     .unwrap_err();
@@ -392,6 +403,7 @@ fn weak_or_plaintext_dst_is_refused_before_anything_is_staged() {
             &dst,
             &dst_key(),
             &fx.staging(),
+            &fx.locks(),
             &WriteHooks::none(),
         )
         .unwrap_err();
@@ -423,6 +435,7 @@ fn failed_write_removes_the_staging_dir_and_leaves_dst() {
         &fx.dst(),
         &dst_key(),
         &fx.staging(),
+        &fx.locks(),
         &hooks,
     )
     .unwrap_err();
@@ -511,6 +524,7 @@ fn src_entry_with_a_dotdot_name_is_refused_before_staging() {
         &fx.dst(),
         &dst_key(),
         &fx.staging(),
+        &fx.locks(),
         &WriteHooks::none(),
     )
     .unwrap_err();
