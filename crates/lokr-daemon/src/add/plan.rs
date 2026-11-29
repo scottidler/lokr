@@ -1,5 +1,5 @@
 //! Turn the absolute paths of an `Add` request into archive entries, rejecting loudly before
-//! anything is written: a symlink, the archive itself, a lokr temp file, a legacy `.lokr-lock` sidecar or a delete staging file,
+//! anything is written: a symlink, the archive itself, a lokr temp file or a delete staging file,
 //! anything under lokr's runtime dir, and anything that is not a regular file or a directory.
 //! Directories recurse; each file found is checked the same way.
 //!
@@ -47,7 +47,7 @@ pub enum Rejection {
     )]
     ArchiveItself(PathBuf),
     #[error(
-        "{} is a lokr temp file, a legacy .lokr-lock sidecar or a delete staging file; lokr owns it, so it is not added",
+        "{} is a lokr temp file or a delete staging file; lokr owns it, so it is not added",
         shown(.0)
     )]
     LokrInternal(PathBuf),
@@ -532,12 +532,6 @@ mod tests {
         // The archive inside a directory argument is refused just the same.
         assert!(matches!(fx.plan(&["."]), Err(Rejection::ArchiveItself(_))));
 
-        // A legacy lock sidecar, from before locks moved to the runtime dir.
-        fx.write("box.7z.lokr-lock", b"");
-        assert!(matches!(
-            fx.plan(&["box.7z.lokr-lock"]),
-            Err(Rejection::LokrInternal(_))
-        ));
         fx.write(".a.txt.lokr-del-77", b"x");
         assert!(matches!(
             fx.plan(&[".a.txt.lokr-del-77"]),

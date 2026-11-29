@@ -74,7 +74,7 @@ lokr add --replace box.7z notes.txt
   | `/` | refused: it has no name |
 
 - A new archive reads its password twice (the password and a confirmation). `--password-stdin` reads those as two lines: `printf '%s\n' "$PW" "$PW" | lokr --password-stdin add box.7z notes.txt`. A mismatch is refused with `passwords do not match`, a missing second line with `no confirmation line`, and nothing is written.
-- Refusals, all before anything is written: two sources in one add with the same entry name (`a/notes.txt b/notes.txt`, naming both; so is one file given twice, directly and through its directory), a symlink, a FIFO, socket or device, the archive itself, lokr temp files and legacy `.lokr-lock` sidecars, anything under `$XDG_RUNTIME_DIR/lokr/`. The archive itself may not live under `$XDG_RUNTIME_DIR/lokr/` either (the daemon clears its staging there); the same holds for a merge DST and a watch archive.
+- Refusals, all before anything is written: two sources in one add with the same entry name (`a/notes.txt b/notes.txt`, naming both; so is one file given twice, directly and through its directory), a symlink, a FIFO, socket or device, the archive itself, lokr temp files, anything under `$XDG_RUNTIME_DIR/lokr/`. The archive itself may not live under `$XDG_RUNTIME_DIR/lokr/` either (the daemon clears its staging there); the same holds for a merge DST and a watch archive.
 - Same name and same content adds no entry (`unchanged`); the source is still deleted.
 - Same name and different content keeps both. The incoming file is stored as `<stem>.lokr-<first 8 hex of sha256><.ext>`, or the full 64-hex hash if that name is taken too. A name that would pass 255 bytes has its stem cut to fit.
 - `--replace` replaces the entry instead: the file on disk wins regardless of mtime. A directory added onto an archived file of the same name is refused unless `--replace` is given.
@@ -83,7 +83,7 @@ lokr add --replace box.7z notes.txt
 - If the archive was written but the directory fsync failed, every source is kept and `lokr add` exits 1 with `archive written, durability not confirmed`.
 - Deletes are direct unlinks. They are not `rkvr`, and there is no secure overwrite: it does not work on SSD or journaled ext4.
 - lokr writes only to archives it accepts: an encrypted header and AES with a key-derivation cost of 2^19 or more on every block. Anything else is refused by name.
-- The archive is the only thing lokr leaves beside it. The per-archive write lock lives in `$XDG_RUNTIME_DIR/lokr/locks/`, named by a hash of the archive's path. Older builds left an empty `<archive>.lokr-lock` beside each archive; delete those by hand.
+- The archive is the only thing lokr leaves beside it. The per-archive write lock lives in `$XDG_RUNTIME_DIR/lokr/locks/`, named by a hash of the archive's path.
 
 ### lokr ls
 
@@ -374,7 +374,7 @@ Watch behavior:
 - A file arriving under a name the archive already holds with different bytes is kept both ways, never replaced: a re-downloaded `statement.pdf` is stored as `statement.lokr-<8 hex>.pdf`, and the daemon log names it.
 - `~` expands to the home directory in `path`.
 - A file is archived only after its size and mtime have stayed unchanged for `debounce`. A file still being written, or one that a writer reopens, waits.
-- Every configured watch archive, lokr temp files, legacy `.lokr-lock` sidecars, and lokr's runtime dir are never archived, so a write does not retrigger itself and two watches on one folder never archive each other's archive.
+- Every configured watch archive, lokr temp files, and lokr's runtime dir are never archived, so a write does not retrigger itself and two watches on one folder never archive each other's archive.
 - `archive` must land directly in `path`: an absolute path, `../x.7z` or `sub/x.7z` is logged as an error and `lokr status` shows that watcher `inactive`.
 - On startup, and after an inotify queue overflow, the daemon scans and picks up files that had no event.
 - A watch `path` that does not exist at startup is logged and skipped, and `lokr status` shows it `inactive`. The other watchers run.

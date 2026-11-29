@@ -12,7 +12,7 @@
 //!   offer files that had no event. They go through the same readiness rule.
 //! - Never a candidate: any configured watch's archive (two watches on one folder never archive
 //!   each other's archive), anything [`is_lokr_internal`] matches (the
-//!   archive's temp and delete staging names, and legacy lock sidecars), and anything under lokr's
+//!   archive's temp and delete staging names), and anything under lokr's
 //!   runtime dir (the checkouts, merge staging and locks). A watch path or a watch archive under lokr's runtime dir is
 //!   refused outright.
 //! - No key for the archive: the batch stays where it is, a warning is logged once per batch, and
@@ -135,7 +135,7 @@ impl WatchSpec {
         })
     }
 
-    /// Any configured watch's archive, a lokr temp, delete staging or legacy lock name, or anything
+    /// Any configured watch's archive, a lokr temp or delete staging name, or anything
     /// under lokr's runtime dir.
     pub fn is_excluded(&self, path: &Path) -> bool {
         path == self.archive

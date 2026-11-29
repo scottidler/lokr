@@ -314,14 +314,14 @@ fn checkin_prune_keeps_an_entry_moved_to_a_lokr_helper_name() {
     let archive = make_box(&env);
     let daemon = start(&env);
     let out = env.lokr(
-        &["--password-stdin", "mv", "box.7z", "one.log", "report.lokr-lock"],
+        &["--password-stdin", "mv", "box.7z", "one.log", ".report.lokr-tmp-42"],
         &stdin(),
     );
     assert!(out.status.success(), "mv: {}", text(&out.stderr));
     let entries = archived(&archive);
-    assert!(entries.contains_key("report.lokr-lock"));
+    assert!(entries.contains_key(".report.lokr-tmp-42"));
     let dir = checkout(&env);
-    assert!(dir.join("report.lokr-lock").is_file());
+    assert!(dir.join(".report.lokr-tmp-42").is_file());
 
     let out = env.lokr(&["checkin", "--prune", "box.7z"], "");
     assert!(out.status.success(), "checkin --prune: {}", text(&out.stderr));

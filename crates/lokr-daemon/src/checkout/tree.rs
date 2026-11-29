@@ -26,7 +26,7 @@ pub struct CheckoutFile {
 /// Every regular file under `dir`, sorted by name. Symlinks, FIFOs, sockets and devices are not
 /// archive content: they are logged and skipped (never followed). A file named like one of lokr's
 /// own helper files ([`names::is_lokr_internal`]: the temp archive and delete staging files a
-/// write to an archive inside the checkout leaves beside it, a legacy lock sidecar) is skipped
+/// write to an archive inside the checkout leaves beside it) is skipped
 /// unless `archived` holds its name: then it is an entry the checkout extracted (an archive can
 /// hold such a name, from `mv`, `merge` or another tool), and scanning it is what keeps
 /// [`lost`] from counting it as deleted. A name that cannot be an entry name (not UTF-8, a
@@ -150,8 +150,8 @@ pub fn unlink_saved(dir: &Path, saved: &BTreeMap<String, Sha256Digest>) -> Resul
 }
 
 /// Remove `dir` bottom-up when no regular file is left in it: directories with `rmdir` (which
-/// fails on anything that appeared meanwhile), other non-files (symlinks, FIFOs) with a warning,
-/// and a legacy lock sidecar (see [`remove_legacy_sidecar`]). Returns whether `dir` is gone.
+/// fails on anything that appeared meanwhile) and other non-files (symlinks, FIFOs) with a
+/// warning. Returns whether `dir` is gone.
 pub fn remove_if_settled(dir: &Path) -> Result<bool> {
     let settled = remove_below(dir)?;
     if !settled {
@@ -184,37 +184,13 @@ fn remove_below(dir: &Path) -> Result<bool> {
                 settled = false;
             }
         } else if file_type.is_file() {
-            if !remove_legacy_sidecar(&path)? {
-                settled = false;
-            }
+            settled = false;
         } else {
             log::warn!("remove_if_settled: removing non-file {}", path.display());
             fs::remove_file(&path).with_context(|| format!("cannot remove {}", path.display()))?;
         }
     }
     Ok(settled)
-}
-
-/// Unlink `path` when it is a legacy `<archive>.lokr-lock` sidecar: an empty file an earlier
-/// build created beside an archive it locked (a nested checkout's `inner.7z.lokr-lock`). Locks
-/// live in the runtime dir now, so no writer holds one; left alone it would keep a checkout
-/// recovered from before the upgrade from ever settling. Returns whether it was removed. A file
-/// with that name but with bytes is not lokr's, and stays.
-fn remove_legacy_sidecar(path: &Path) -> Result<bool> {
-    if !names::is_legacy_lock_sidecar(path) {
-        return Ok(false);
-    }
-    let meta = fs::symlink_metadata(path).with_context(|| format!("cannot stat {}", path.display()))?;
-    if meta.len() != 0 {
-        return Ok(false);
-    }
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("cannot remove the legacy lock sidecar {}", path.display())),
-    }
-    log::info!("remove_if_settled: removed legacy lock sidecar {}", path.display());
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -299,7 +275,7 @@ mod tests {
     #[test]
     fn scan_skips_lokr_helper_files() {
         let (dir, root) = tree();
-        for helper in ["inner.7z.lokr-lock", ".inner.7z.lokr-tmp-42", "d/.b.txt.lokr-del-7"] {
+        for helper in [".inner.7z.lokr-tmp-42", "d/.b.txt.lokr-del-7"] {
             fs::write(root.join(helper), b"").unwrap();
         }
         let names: Vec<_> = scan(&root, &BTreeMap::new())
@@ -316,41 +292,34 @@ mod tests {
     #[test]
     fn scan_lists_a_helper_named_file_the_archive_holds() {
         let (dir, root) = tree();
-        fs::write(root.join("report.lokr-lock"), b"quarterly").unwrap();
+        fs::write(root.join(".report.lokr-tmp-42"), b"quarterly").unwrap();
         fs::write(root.join("d/.b.txt.lokr-del-7"), b"").unwrap();
         let archived = saved(&[
             ("a.txt", b"alpha"),
             ("d/b.txt", b"bravo"),
-            ("report.lokr-lock", b"quarterly"),
+            (".report.lokr-tmp-42", b"quarterly"),
         ]);
         let files = scan(&root, &archived).unwrap();
         let names: Vec<_> = files.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, vec!["a.txt", "d/b.txt", "report.lokr-lock"]);
+        assert_eq!(names, vec![".report.lokr-tmp-42", "a.txt", "d/b.txt"]);
         assert!(lost(&root, &files, &archived).unwrap().is_empty());
         assert_eq!(unlink_saved(&root, &archived).unwrap(), 3);
-        assert!(!root.join("report.lokr-lock").exists());
+        assert!(!root.join(".report.lokr-tmp-42").exists());
         assert!(root.join("d/.b.txt.lokr-del-7").exists(), "not archived: skipped");
         drop(dir);
     }
 
+    /// Any regular file left, even an empty one, keeps the checkout.
     #[test]
-    fn remove_if_settled_removes_an_empty_legacy_sidecar_but_not_one_with_bytes() {
+    fn remove_if_settled_keeps_any_regular_file() {
         let (dir, root) = tree();
         fs::remove_file(root.join("a.txt")).unwrap();
         fs::remove_file(root.join("d/b.txt")).unwrap();
-        fs::write(root.join("kept.7z.lokr-lock"), b"not lokr's").unwrap();
-        fs::write(root.join("d/gone.7z.lokr-lock"), b"").unwrap();
-        assert!(!remove_if_settled(&root).unwrap(), "a file with bytes is left");
-        assert!(
-            root.join("kept.7z.lokr-lock").exists(),
-            "a sidecar name with bytes stays"
-        );
-        assert!(
-            !root.join("d/gone.7z.lokr-lock").exists(),
-            "the empty legacy sidecar is removed"
-        );
+        fs::write(root.join("d/empty.txt"), b"").unwrap();
+        assert!(!remove_if_settled(&root).unwrap(), "a regular file is left");
+        assert!(root.join("d/empty.txt").exists());
 
-        fs::remove_file(root.join("kept.7z.lokr-lock")).unwrap();
+        fs::remove_file(root.join("d/empty.txt")).unwrap();
         assert!(remove_if_settled(&root).unwrap());
         assert!(!root.exists());
         drop(dir);

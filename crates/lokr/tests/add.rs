@@ -55,7 +55,7 @@ fn holds(archive: &Path, name: &str, bytes: &[u8]) -> bool {
     archived(archive).get(name).and_then(|(_, digest)| *digest) == Some(Sha256Digest::of(bytes))
 }
 
-/// lokr temp and delete-staging files (or a lock sidecar) left anywhere under `dir`.
+/// lokr temp and delete-staging files left anywhere under `dir`.
 fn leftovers(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir).expect("read_dir") {
@@ -592,14 +592,11 @@ fn add_rejects_archive_internal_and_runtime_paths() {
     );
 
     write(&work.join(".c.txt.lokr-del-12345"), b"staged");
-    // A legacy lock sidecar: locks live in the runtime dir now, but an earlier build left one.
-    write(&work.join("box.7z.lokr-lock"), b"");
     let runtime_file = env.root().join("run/lokr/stray.txt");
     write(&runtime_file, b"plaintext");
     let runtime_arg = runtime_file.display().to_string();
     for (args, says) in [
         (vec!["b.txt", "box.7z"], "is the archive itself"),
-        (vec!["box.7z.lokr-lock"], "a legacy .lokr-lock sidecar"),
         (vec![".c.txt.lokr-del-12345"], "a delete staging file; lokr owns it"),
         (vec![runtime_arg.as_str()], "is under lokr's runtime dir"),
     ] {

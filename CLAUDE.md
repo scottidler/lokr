@@ -31,7 +31,7 @@ otto install     # release build, install both bins to ~/.cargo/bin, restart lok
 - Test seams (`LOKR_TEST_*`) compile only under the `test-seams` feature on `lokr-daemon`. Never reference them outside `#[cfg(feature = "test-seams")]`.
 - E2E tests spawn a daemon against a temp `XDG_RUNTIME_DIR` and must own it through the `Daemon` drop guard in `crates/lokr/tests/common/mod.rs`. They run with `--test-threads=1`.
 - The scenario suite in `crates/lokr/tests/scenarios` is the bar for done: user stories driven only through the `lokr` binary, on small files, one bash script each. The `NN-journey-*.sh` scripts also pin the exact lines a person reads. A user-visible feature gets a step in a scenario script, and that step must fail with the feature reverted.
-- Nothing but the archive is written beside an archive. Archive locks live in `$XDG_RUNTIME_DIR/lokr/locks/` (`lokr_core::names::lock_path`); the engine takes the lock dir as a `LockDir` and never reads `XDG_RUNTIME_DIR` itself. Legacy `.lokr-lock` sidecars stay lokr-internal.
+- Nothing but the archive is written beside an archive. Archive locks live in `$XDG_RUNTIME_DIR/lokr/locks/` (`lokr_core::names::lock_path`); the engine takes the lock dir as a `LockDir` and never reads `XDG_RUNTIME_DIR` itself.
 - Entry names come from the canonical path (`add/plan.rs`): a file is its file name, a directory its own name plus the paths under it. A cross-add clash keeps both unless the caller passes `ClashRule::Replace`; the watch never does.
 - CLI errors go to stderr as `Error: {err:#}` and to the log as `{err:?}`. Never return a `Result` from `main`: that prints eyre's `Location:` block.
 - The wire protocol is unreleased. A change to `lokr-ipc` changes both bins; bump `PROTOCOL_VERSION` once it ships.

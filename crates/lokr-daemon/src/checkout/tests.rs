@@ -634,13 +634,11 @@ fn a_sub_second_duration_is_not_due_at_once() {
     assert!(checkouts.take_due().unwrap().0.is_empty());
 }
 
-/// Implementation audit round 3, kept after locks moved to the runtime dir: a checkout recovered
-/// from before the upgrade can hold the `inner.7z.lokr-lock` sidecar an earlier build made when it
-/// checked out an archive held inside it. The outer checkin must neither archive that legacy
-/// sidecar nor be kept by it: settlement unlinks it. A nested checkout today leaves nothing beside
-/// `inner.7z`.
+/// Implementation audit round 3: checking out an archive held inside a checkout leaves nothing
+/// beside `inner.7z` (its lock is in the runtime dir), so the outer checkin archives nothing new
+/// and settles.
 #[test]
-fn settlement_unlinks_a_legacy_sidecar() {
+fn a_nested_checkout_leaves_nothing_beside_the_inner_archive() {
     let fx = Fixture::new();
     let inner = fx.root().join("inner.7z");
     add(
@@ -673,14 +671,20 @@ fn settlement_unlinks_a_legacy_sidecar() {
         .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap();
     let dir = checkouts.dir_of(&outer.id);
+    let listing = || {
+        let mut names: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let before_nested = listing();
     let nested = checkouts
         .checkout(&dir.join("inner.7z"), &key(), Duration::from_secs(60))
         .unwrap();
-    assert!(
-        !dir.join("inner.7z.lokr-lock").exists(),
-        "the nested checkout put a lock beside inner.7z"
+    assert_eq!(
+        listing(),
+        before_nested,
+        "the nested checkout put nothing beside inner.7z"
     );
-    fs::write(dir.join("inner.7z.lokr-lock"), b"").unwrap();
 
     let settled = checkouts.settle(&outer.id, Some(&key()), SettleMode::Finish).unwrap();
     assert_eq!(
@@ -693,7 +697,7 @@ fn settlement_unlinks_a_legacy_sidecar() {
             pruned: 0,
         }
     );
-    assert_eq!(fx.contents(), before, "the legacy sidecar is not archived");
+    assert_eq!(fx.contents(), before, "nothing new is archived");
     assert!(!dir.exists(), "the outer checkout dir is gone");
     drop(nested);
 }

@@ -7,9 +7,6 @@
 //! keeps a prefix of the file name plus `~` and 16 hex digits of the full name's SHA-256. The lock
 //! lives in the lock dir (`$XDG_RUNTIME_DIR/lokr/locks/`), not beside the archive, and is named by
 //! the SHA-256 of the archive identity: 64 hex digits whatever the archive's name.
-//!
-//! Before locks moved to the runtime dir, every archive had a `<archive>.lokr-lock` sidecar. Such a
-//! legacy sidecar is still lokr-internal ([`is_lokr_internal`]), so no add or watch archives one.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -19,8 +16,6 @@ use crate::digest::Sha256Digest;
 
 const TEMP_MARKER: &[u8] = b".lokr-tmp-";
 const DELETE_MARKER: &[u8] = b".lokr-del-";
-/// The suffix of the `<archive>.lokr-lock` sidecar locks of earlier builds.
-const LEGACY_LOCK_SUFFIX: &[u8] = b".lokr-lock";
 
 /// The longest file name, in bytes, that ext4 and tmpfs accept.
 pub const NAME_MAX: usize = 255;
@@ -43,13 +38,6 @@ pub fn temp_path_for_pid(archive: &Path, pid: u32) -> PathBuf {
 /// same file.
 pub fn lock_path(lock_dir: &Path, archive: &Path) -> PathBuf {
     lock_dir.join(Sha256Digest::of(archive.as_os_str().as_bytes()).to_hex())
-}
-
-/// Whether `path` is named like a legacy `<archive>.lokr-lock` sidecar.
-pub fn is_legacy_lock_sidecar(path: &Path) -> bool {
-    path.file_name()
-        .map(OsStr::as_bytes)
-        .is_some_and(|name| name.ends_with(LEGACY_LOCK_SUFFIX) && name.len() > LEGACY_LOCK_SUFFIX.len())
 }
 
 /// `.<file name>.lokr-del-<pid>`, in the file's own directory: where a source is renamed before it
@@ -116,14 +104,11 @@ fn prefix_at_char_boundary(name: &[u8], max: usize) -> &[u8] {
     }
 }
 
-/// Whether `path` names a lokr temp archive, delete staging file, or legacy lock sidecar.
+/// Whether `path` names a lokr temp archive or delete staging file.
 pub fn is_lokr_internal(path: &Path) -> bool {
     let Some(name) = path.file_name().map(OsStr::as_bytes) else {
         return false;
     };
-    if is_legacy_lock_sidecar(path) {
-        return true;
-    }
     is_hidden_with_pid(name, TEMP_MARKER) || is_hidden_with_pid(name, DELETE_MARKER)
 }
 
@@ -171,10 +156,6 @@ mod tests {
     fn every_generated_name_is_internal() {
         let archive = Path::new("/d/statements.7z");
         assert!(is_lokr_internal(&temp_path(archive)));
-        assert!(
-            is_lokr_internal(Path::new("/d/statements.7z.lokr-lock")),
-            "a legacy sidecar"
-        );
         assert!(is_lokr_internal(&delete_staging_path(Path::new("/d/a.pdf"))));
     }
 
@@ -276,17 +257,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_sidecar_names() {
-        assert!(is_legacy_lock_sidecar(Path::new("/d/inner.7z.lokr-lock")));
-        assert!(!is_legacy_lock_sidecar(Path::new("/d/.lokr-lock")));
-        assert!(!is_legacy_lock_sidecar(Path::new("/d/inner.7z")));
-    }
-
-    #[test]
     fn ordinary_files_are_not_internal() {
         for name in [
             "/d/a.pdf",
-            "/d/.lokr-lock",
             "/d/x.lokr-tmp-12",
             "/d/.x.lokr-tmp-",
             "/d/.x.lokr-tmp-12a",

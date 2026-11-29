@@ -283,11 +283,7 @@ fn lokr_internal_names_are_excluded() {
     let fx = Fixture::new();
     let spec = fx.spec(&["*"]);
     let archive = fx.dir().join("box.7z");
-    for internal in [
-        temp_path(&archive),
-        fx.dir().join("box.7z.lokr-lock"),
-        delete_staging_path(&fx.dir().join("a.pdf")),
-    ] {
+    for internal in [temp_path(&archive), delete_staging_path(&fx.dir().join("a.pdf"))] {
         fs::write(&internal, b"x").unwrap();
         assert!(spec.is_excluded(&internal), "{}", internal.display());
         assert!(spec.snapshot(&internal).is_none(), "{}", internal.display());

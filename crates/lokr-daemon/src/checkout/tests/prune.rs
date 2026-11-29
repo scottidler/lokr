@@ -555,13 +555,13 @@ fn a_finished_checkout_remembers_its_archive() {
 }
 
 /// Staff-engineer audit, P1 (Phases 7/9): an entry named like a lokr helper file (`mv` to
-/// `report.lokr-lock`, a merge, another tool's archive) is extracted into the checkout, so the
+/// `.report.lokr-tmp-42`, a merge, another tool's archive) is extracted into the checkout, so the
 /// scan must see it. An untouched checkout loses nothing, prunes nothing, and checks in with the
 /// entries intact and the dir gone.
 #[test]
 fn an_entry_named_like_a_lokr_helper_is_not_lost_from_an_untouched_checkout() {
     let fx = Fixture::new();
-    let helper_named = ["report.lokr-lock", "d/.c.txt.lokr-tmp-12", ".e.txt.lokr-del-7"];
+    let helper_named = [".report.lokr-tmp-42", "d/.c.txt.lokr-tmp-12", ".e.txt.lokr-del-7"];
     add(
         &fx.archive(),
         &key(),

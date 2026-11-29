@@ -41,4 +41,4 @@ lokr add box.7z '*.pdf'
 - `archive written, durability not confirmed`: every source is kept. Rerun the same command.
 - A source that changed during the write is kept and named in the output. It was not deleted.
 
-The archive is the only file lokr leaves next to it. An old empty `<archive>.lokr-lock` sidecar from an older build is safe to delete.
+The archive is the only file lokr leaves next to it.
