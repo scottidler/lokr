@@ -74,7 +74,15 @@ impl Fixture {
 }
 
 fn add_ok(fx: &Fixture, archive: &Path, items: Vec<NewEntry>) -> AddReport {
-    let report = add(archive, &key(), items, &fx.locks(), &WriteHooks::none()).unwrap();
+    let report = add(
+        archive,
+        &key(),
+        items,
+        ClashRule::Replace,
+        &fx.locks(),
+        &WriteHooks::none(),
+    )
+    .unwrap();
     assert!(report.publish.as_ref().is_none_or(Publish::is_published));
     report
 }
@@ -242,6 +250,7 @@ fn inventory_mismatch_fails_write() {
         &archive,
         &key(),
         vec![bytes_entry("b.txt", b"bravo")],
+        ClashRule::Replace,
         &fx.locks(),
         &hooks,
     )
@@ -278,6 +287,7 @@ fn swapped_raw_names_not_published() {
         &archive,
         &key(),
         vec![bytes_entry("c.txt", b"CCCC")],
+        ClashRule::Replace,
         &fx.locks(),
         &hooks,
     )
@@ -344,6 +354,7 @@ fn rejects_weak_or_plaintext_archive() {
             &path,
             &key(),
             vec![bytes_entry("new.txt", b"new")],
+            ClashRule::Replace,
             &fx.locks(),
             &WriteHooks::none(),
         )
@@ -403,6 +414,7 @@ fn wrong_password_is_typed_error() {
         &archive,
         &wrong,
         vec![bytes_entry("b.txt", b"b")],
+        ClashRule::Replace,
         &fx.locks(),
         &WriteHooks::none(),
     )
@@ -425,6 +437,7 @@ fn failed_write_leaves_original_untouched() {
         &archive,
         &key(),
         vec![bytes_entry("b.txt", b"bravo")],
+        ClashRule::Replace,
         &fx.locks(),
         &hooks,
     )
@@ -449,6 +462,7 @@ fn dir_fsync_failure_is_published_uncertain() {
         &archive,
         &key(),
         vec![bytes_entry("a.txt", b"alpha")],
+        ClashRule::Replace,
         &fx.locks(),
         &hooks,
     )
@@ -473,6 +487,7 @@ fn unchanged_retry_after_uncertain_publish_confirms_durability() {
         &archive,
         &key(),
         vec![bytes_entry("a.txt", b"alpha")],
+        ClashRule::Replace,
         &fx.locks(),
         &first,
     )
@@ -487,6 +502,7 @@ fn unchanged_retry_after_uncertain_publish_confirms_durability() {
         &archive,
         &key(),
         vec![bytes_entry("a.txt", b"alpha")],
+        ClashRule::Replace,
         &fx.locks(),
         &retry,
     )
@@ -502,6 +518,7 @@ fn unchanged_retry_after_uncertain_publish_confirms_durability() {
         &archive,
         &key(),
         vec![bytes_entry("a.txt", b"alpha")],
+        ClashRule::Replace,
         &fx.locks(),
         &WriteHooks::none(),
     )
@@ -626,6 +643,7 @@ fn write_rejects_bad_specs_before_writing() {
         &archive,
         &key(),
         vec![bytes_entry("../x", b"x")],
+        ClashRule::Replace,
         &fx.locks(),
         &WriteHooks::none(),
     )
@@ -654,6 +672,7 @@ fn add_refuses_an_entry_under_an_archived_file() {
         &archive,
         &key(),
         vec![bytes_entry("a/b", b"two")],
+        ClashRule::Replace,
         &fx.locks(),
         &WriteHooks::none(),
     )
@@ -673,6 +692,7 @@ fn add_refuses_a_file_over_an_archived_subtree() {
         &archive,
         &key(),
         vec![bytes_entry("a", b"flat")],
+        ClashRule::Replace,
         &fx.locks(),
         &WriteHooks::none(),
     )
@@ -742,7 +762,15 @@ fn missing_source_fails_before_publish() {
         name: "gone".into(),
         source: EntrySource::Path(fx.dir.path().join("gone")),
     };
-    let err = add(&archive, &key(), vec![item], &fx.locks(), &WriteHooks::none()).unwrap_err();
+    let err = add(
+        &archive,
+        &key(),
+        vec![item],
+        ClashRule::Replace,
+        &fx.locks(),
+        &WriteHooks::none(),
+    )
+    .unwrap_err();
     assert!(matches!(err, EngineError::NotPublished { .. }), "got {err}");
     assert!(!archive.exists());
     assert!(fx.leftovers().is_empty());
@@ -766,6 +794,7 @@ fn symlink_source_is_refused_not_followed() {
         &archive,
         &key(),
         vec![via_link.clone()],
+        ClashRule::Replace,
         &fx.locks(),
         &WriteHooks::none(),
     )
@@ -776,7 +805,15 @@ fn symlink_source_is_refused_not_followed() {
 
     // A colliding name: the pre-hash that decides dedupe vs replace refuses it too.
     add_ok(&fx, &archive, vec![bytes_entry("link.txt", b"archived")]);
-    let err = add(&archive, &key(), vec![via_link], &fx.locks(), &WriteHooks::none()).unwrap_err();
+    let err = add(
+        &archive,
+        &key(),
+        vec![via_link],
+        ClashRule::Replace,
+        &fx.locks(),
+        &WriteHooks::none(),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("is a symlink"), "{err}");
     assert_eq!(contents(&archive)["link.txt"].1, b"archived");
 }
@@ -789,6 +826,7 @@ fn add_and_then_runs_under_the_archive_lock() {
         &archive,
         &key(),
         vec![bytes_entry("a.txt", b"alpha")],
+        ClashRule::Replace,
         &fx.locks(),
         &WriteHooks::none(),
         |report| {
@@ -858,6 +896,7 @@ fn publish_refuses_an_archive_replaced_under_it() {
         &archive,
         &key(),
         vec![bytes_entry("b.txt", b"bravo")],
+        ClashRule::Replace,
         &fx.locks(),
         &hooks,
     )
@@ -890,6 +929,7 @@ fn publish_refuses_an_archive_rewritten_in_place() {
         &archive,
         &key(),
         vec![bytes_entry("b.txt", b"bravo")],
+        ClashRule::Replace,
         &fx.locks(),
         &hooks,
     )
@@ -917,9 +957,17 @@ fn unchanged_add_keeps_sources_when_the_archive_changed() {
         ..WriteHooks::none()
     };
     let mut deleted_sources = false;
-    let err = add_and_then(&archive, &key(), vec![source.clone()], &fx.locks(), &hooks, |_| {
-        deleted_sources = true;
-    })
+    let err = add_and_then(
+        &archive,
+        &key(),
+        vec![source.clone()],
+        ClashRule::Replace,
+        &fx.locks(),
+        &hooks,
+        |_| {
+            deleted_sources = true;
+        },
+    )
     .unwrap_err();
     assert!(matches!(err, EngineError::ArchiveChanged { .. }), "got {err}");
     assert!(!deleted_sources, "the source cleanup must not run");
@@ -950,6 +998,7 @@ fn new_archive_publish_does_not_replace_one_created_meanwhile() {
         &archive,
         &key(),
         vec![bytes_entry("a.txt", b"alpha")],
+        ClashRule::Replace,
         &fx.locks(),
         &hooks,
     )

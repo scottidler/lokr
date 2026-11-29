@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use lokr_core::engine::{self, ArchiveKey, EntrySource, LockDir, NewEntry, WriteHooks};
+use lokr_core::engine::{self, ArchiveKey, ClashRule, EntrySource, LockDir, NewEntry, WriteHooks};
 use nix::sys::resource::{Resource, rlim_t, setrlimit};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -205,6 +205,7 @@ impl Env {
             &path,
             &ArchiveKey::new(password).expect("key"),
             vec![entry],
+            ClashRule::Replace,
             &self.locks(),
             &WriteHooks::none(),
         )
@@ -262,6 +263,23 @@ pub fn wait_exit(child: &mut Child, limit: Duration) -> ExitStatus {
 
 pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The first line of `lokr add`'s stdout: `<archive>: added N, replaced N, unchanged N`.
+pub fn counts_line(stdout: &str) -> &str {
+    stdout.lines().next().unwrap_or_default()
+}
+
+/// The entry names `lokr add` listed under its counts line, in order, without the `... and M more`
+/// line or a kept-both note.
+pub fn added_names(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.strip_prefix("  "))
+        .filter(|line| !line.starts_with("... and "))
+        .map(|line| line.split("  (kept both: ").next().unwrap_or(line).to_string())
+        .collect()
 }
 
 pub fn contains(haystack: &[u8], needle: &[u8]) -> bool {

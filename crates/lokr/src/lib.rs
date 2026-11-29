@@ -1,8 +1,9 @@
-//! The `lokr` CLI's library half: the socket client, the password sources, and `rm`'s output. The
-//! bins stay thin.
+//! The `lokr` CLI's library half: the socket client, the password sources, and `add`'s and `rm`'s
+//! output. The bins stay thin.
 
 #![deny(clippy::unwrap_used)]
 
+pub mod added;
 pub mod args;
 pub mod client;
 pub mod password;

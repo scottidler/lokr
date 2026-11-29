@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eyre::{Result, eyre};
-use lokr_core::engine::ArchiveKey;
+use lokr_core::engine::{ArchiveKey, ClashRule};
 use lokr_ipc::AddPath;
 use notify::event::{AccessKind, AccessMode, Flag, ModifyKind, RenameMode};
 use notify::{Event, EventKind};
@@ -236,6 +236,16 @@ impl Worker {
                     outcome.unchanged,
                     outcome.kept.len()
                 );
+                for named in &outcome.named {
+                    if let Some(original) = &named.kept_both_of {
+                        log::warn!(
+                            "watch {}: {original} already held different bytes in {}; kept both, the new one as {}",
+                            self.dir(),
+                            archive.display(),
+                            named.stored
+                        );
+                    }
+                }
                 for kept in outcome.kept {
                     log::warn!(
                         "watch {}: kept {} at {}: {}",
@@ -255,20 +265,16 @@ impl Worker {
     }
 
     /// The same plan and write as `lokr add <archive> <file>...` run from the watch dir: each
-    /// file is named by its file name.
+    /// file is named by its file name. The watch never replaces: a file whose name the archive
+    /// holds with other bytes is kept both ways.
     fn add(&self, batch: &BTreeSet<PathBuf>, key: &ArchiveKey) -> Result<AddOutcome> {
         let paths = batch
             .iter()
             .map(|path| {
-                let given = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or_else(|| eyre!("{} is not valid UTF-8", path.display()))?;
                 let absolute = path
                     .to_str()
                     .ok_or_else(|| eyre!("{} is not valid UTF-8", path.display()))?;
                 Ok(AddPath {
-                    given: given.to_string(),
                     path: absolute.to_string(),
                 })
             })
@@ -280,7 +286,14 @@ impl Worker {
             .ok_or_else(|| eyre!("{} is not valid UTF-8", self.dir()))?;
         let plan = add::plan(&self.spec.archive, &paths, cwd, &self.spec.runtime_dir)?;
         let locks = prepare_lock_dir(&self.spec.runtime_dir, nix::unistd::getuid().as_raw())?;
-        add::run(&self.spec.archive, key, plan, &locks, &self.add_seams)
+        add::run(
+            &self.spec.archive,
+            key,
+            plan,
+            ClashRule::KeepBoth,
+            &locks,
+            &self.add_seams,
+        )
     }
 }
 

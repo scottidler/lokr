@@ -435,3 +435,30 @@ fn start_keeps_the_others_when_one_path_is_missing() {
     watchers.shutdown();
     watchers.shutdown();
 }
+
+/// D1: the watch never replaces. A re-downloaded `statement.pdf` with new bytes is kept as
+/// `statement.lokr-<8 hex>.pdf`; the first one stays, and both sources go.
+#[test]
+fn a_re_downloaded_file_with_new_bytes_is_kept_both() {
+    let fx = Fixture::new();
+    let keys = unlocked_keys(&fx.dir().join("box.7z"));
+    let mut worker = fx.worker(&["*.pdf"], &keys);
+    let first = fx.write("statement.pdf", b"november");
+    worker.archive_batch(BTreeSet::from([first.clone()]));
+    assert!(!first.exists());
+    let second = fx.write("statement.pdf", b"december");
+    worker.archive_batch(BTreeSet::from([second.clone()]));
+    assert!(!second.exists(), "the kept-both source is deleted too");
+    let kept_as = lokr_core::collision::conflict_name(
+        "statement.pdf",
+        &Sha256Digest::of(b"december"),
+        lokr_core::collision::SuffixForm::Short,
+    );
+    assert_eq!(
+        fx.archived(),
+        BTreeMap::from([
+            ("statement.pdf".to_string(), Sha256Digest::of(b"november")),
+            (kept_as, Sha256Digest::of(b"december")),
+        ])
+    );
+}

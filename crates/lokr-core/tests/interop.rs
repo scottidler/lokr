@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use lokr_core::engine::{ArchiveKey, EngineError, EntrySource, LockDir, NewEntry, WriteHooks, add, remove};
+use lokr_core::engine::{ArchiveKey, ClashRule, EngineError, EntrySource, LockDir, NewEntry, WriteHooks, add, remove};
 use lokr_core::testdata::{self, ModelEntry};
 use tempfile::TempDir;
 
@@ -51,9 +51,25 @@ fn lokr_archive() -> LokrArchive {
         NewEntry::Dir { name: "docs".into() },
         source("docs/empty.txt", b""),
     ];
-    add(&archive, &key, first, &beside(&archive), &WriteHooks::none()).unwrap();
+    add(
+        &archive,
+        &key,
+        first,
+        ClashRule::Replace,
+        &beside(&archive),
+        &WriteHooks::none(),
+    )
+    .unwrap();
     let second = vec![source("charlie.bin", &[0xA5; 100_000])];
-    let report = add(&archive, &key, second, &beside(&archive), &WriteHooks::none()).unwrap();
+    let report = add(
+        &archive,
+        &key,
+        second,
+        ClashRule::Replace,
+        &beside(&archive),
+        &WriteHooks::none(),
+    )
+    .unwrap();
     assert_eq!(report.raw_copied_blocks, 1);
     LokrArchive { path: archive, dir }
 }
@@ -194,8 +210,24 @@ fn corpus_archive(root: &Path) -> (PathBuf, testdata::Model) {
             ModelEntry::Generated(generated) => panic!("the default corpus holds no generated file: {generated:?}"),
         })
         .partition(|entry| entry.name().starts_with("corpus/sizes/8mib"));
-    add(&archive, &key, early, &beside(&archive), &WriteHooks::none()).unwrap();
-    let report = add(&archive, &key, late, &beside(&archive), &WriteHooks::none()).unwrap();
+    add(
+        &archive,
+        &key,
+        early,
+        ClashRule::Replace,
+        &beside(&archive),
+        &WriteHooks::none(),
+    )
+    .unwrap();
+    let report = add(
+        &archive,
+        &key,
+        late,
+        ClashRule::Replace,
+        &beside(&archive),
+        &WriteHooks::none(),
+    )
+    .unwrap();
     assert_eq!(report.raw_copied_blocks, 1);
     (archive, model)
 }

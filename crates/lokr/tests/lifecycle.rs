@@ -9,7 +9,7 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::{Env, corpus, text};
+use common::{Env, added_names, corpus, counts_line, text};
 use lokr_core::collision::{SuffixForm, conflict_name};
 use lokr_core::digest::Sha256Digest;
 use lokr_core::testdata::{self, Model, ModelEntry};
@@ -19,6 +19,13 @@ const SECOND_PW: &str = "Thistle-Moraine-8174-second";
 
 fn line(password: &str) -> String {
     format!("{password}\n")
+}
+
+/// The entry names `lokr add` listed, sorted.
+fn listed_sorted(stdout: &str) -> Vec<String> {
+    let mut names = added_names(stdout);
+    names.sort();
+    names
 }
 
 /// Run `lokr --password-stdin <args>`; it must exit 0. Returns stdout.
@@ -119,12 +126,17 @@ fn lifecycle_round_trip_is_byte_identical() {
     corpus::write_to(&work, &first);
     let out = lokr_ok(&env, &["add", "first.7z", "corpus"], &line(FIRST_PW));
     assert_eq!(
-        out,
+        counts_line(&out),
         format!(
-            "{}: added {}, replaced 0, unchanged 0\n",
+            "{}: added {}, replaced 0, unchanged 0",
             first_archive.display(),
             first.len()
         )
+    );
+    assert_eq!(
+        listed_sorted(&out),
+        first.entries().keys().cloned().collect::<Vec<_>>(),
+        "add lists every entry it added"
     );
     assert!(!work.join("corpus").exists(), "add deletes every source");
     corpus::assert_archive_eq(&first_archive, FIRST_PW, &first);
@@ -166,7 +178,8 @@ fn lifecycle_round_trip_is_byte_identical() {
     assert!(out.contains(": 5 files written back"), "{out}");
     corpus::assert_archive_eq(&first_archive, FIRST_PW, &first);
 
-    // 4. Replace two entries by adding new bytes under their names.
+    // 4. Replace two entries by adding new bytes under their names. A file is named by its file
+    // name, so the nested names are reached by re-adding the directory root with `--replace`.
     let replaced_small = testdata::incompressible("replaced 4095", 4095);
     let replaced_bracket = testdata::incompressible("replaced report[1]", 2500);
     for (name, bytes) in [
@@ -177,23 +190,16 @@ fn lifecycle_round_trip_is_byte_identical() {
         fs::write(work.join(name), bytes).expect("write");
         first.file(name, bytes.clone());
     }
-    let out = lokr_ok(
-        &env,
-        &["add", "first.7z", "corpus/sizes/4095.bin", "corpus/names/report[1].pdf"],
-        &line(FIRST_PW),
-    );
+    let out = lokr_ok(&env, &["add", "--replace", "first.7z", "corpus"], &line(FIRST_PW));
     assert_eq!(
         out,
-        format!("{}: added 0, replaced 2, unchanged 0\n", first_archive.display())
+        format!("{}: added 0, replaced 2, unchanged 3\n", first_archive.display())
     );
     corpus::assert_archive_eq(&first_archive, FIRST_PW, &first);
-    // Only the replaced files' parent dirs are left on disk; the next add must not take them.
-    let left = testdata::read_tree(&work.join("corpus")).expect("left tree");
     assert!(
-        left.entries().values().all(|entry| *entry == ModelEntry::Dir),
-        "{left:?}"
+        !work.join("corpus").exists(),
+        "the sources and their emptied dirs are gone"
     );
-    fs::remove_dir_all(work.join("corpus")).expect("remove empty dirs");
 
     // 5. A second archive under another password, from a slice of the corpus: shared names with
     // the same bytes (deduped by the merge), shared names with other bytes (renamed, one of them
@@ -226,9 +232,14 @@ fn lifecycle_round_trip_is_byte_identical() {
     corpus::write_to(&work, &second);
     let out = lokr_ok(&env, &["add", "second.7z", "corpus"], &line(SECOND_PW));
     assert_eq!(
-        out,
+        listed_sorted(&out),
+        second.entries().keys().cloned().collect::<Vec<_>>(),
+        "add lists every entry it added"
+    );
+    assert_eq!(
+        counts_line(&out),
         format!(
-            "{}: added {}, replaced 0, unchanged 0\n",
+            "{}: added {}, replaced 0, unchanged 0",
             second_archive.display(),
             second.len()
         )

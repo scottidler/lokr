@@ -19,7 +19,7 @@ mod stamp;
 mod write;
 mod write_back;
 
-pub use add::{AddAction, AddReport, AddedItem, add, add_and_then};
+pub use add::{AddAction, AddReport, AddedItem, ClashRule, add, add_and_then};
 pub use crypto::{ArchiveKey, KDF_NUM_CYCLES_POWER};
 pub use error::{EngineError, PolicyViolation, SpecProblem};
 pub use extract::{Extracted, extract};

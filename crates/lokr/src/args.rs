@@ -3,9 +3,8 @@
 //! glob character; one that does not and holds `*`, `?` or `[` is a glob. A glob with no match is
 //! an error before anything is sent. Shell-expanded arguments pass through unchanged.
 //!
-//! Each path goes out with the spelling the user typed, from which the daemon names the entry. A
-//! glob match keeps its glob's form: a relative glob gives cwd-relative spellings, an absolute
-//! glob gives absolute ones.
+//! Only the absolute path goes out: the daemon names each entry from its canonical path, so how
+//! an argument was spelled never changes its name.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -36,7 +35,7 @@ pub fn expand(args: &[String], cwd: &Path) -> Result<Vec<AddPath>> {
             Err(e) => return Err(e).with_context(|| format!("cannot stat {arg}")),
         };
         if exists || !arg.contains(GLOB_CHARS) {
-            out.push(add_path(arg.clone(), &absolute)?);
+            out.push(add_path(&absolute)?);
             continue;
         }
         let relative = !Path::new(arg).is_absolute();
@@ -55,21 +54,16 @@ pub fn expand(args: &[String], cwd: &Path) -> Result<Vec<AddPath>> {
         matches.sort();
         log::debug!("expand: {arg} -> {} paths", matches.len());
         for found in matches {
-            let given = match found.strip_prefix(cwd) {
-                Ok(rel) if relative => utf8(rel)?.to_string(),
-                _ => utf8(&found)?.to_string(),
-            };
             let absolute =
                 std::path::absolute(&found).with_context(|| format!("cannot resolve {}", found.display()))?;
-            out.push(add_path(given, &absolute)?);
+            out.push(add_path(&absolute)?);
         }
     }
     Ok(out)
 }
 
-fn add_path(given: String, absolute: &Path) -> Result<AddPath> {
+fn add_path(absolute: &Path) -> Result<AddPath> {
     Ok(AddPath {
-        given,
         // Re-collected from components: a trailing `/` does not travel.
         path: utf8(&absolute.components().collect::<PathBuf>())?.to_string(),
     })
@@ -94,9 +88,8 @@ mod tests {
         (dir, real)
     }
 
-    fn pair(given: &str, path: &Path) -> AddPath {
+    fn at(path: &Path) -> AddPath {
         AddPath {
-            given: given.to_string(),
             path: path.display().to_string(),
         }
     }
@@ -114,27 +107,23 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                pair("c.txt", &cwd.join("c.txt")),
-                pair("a.pdf", &cwd.join("a.pdf")),
-                pair("b.pdf", &cwd.join("b.pdf")),
-                pair("./sub/", &cwd.join("sub")),
+                at(&cwd.join("c.txt")),
+                at(&cwd.join("a.pdf")),
+                at(&cwd.join("b.pdf")),
+                at(&cwd.join("sub")),
             ]
         );
         drop(dir);
     }
 
     #[test]
-    fn absolute_arguments_keep_their_absolute_spelling() {
+    fn absolute_and_relative_spellings_of_one_file_send_the_same_path() {
         let (dir, cwd) = cwd();
         fs::write(cwd.join("a.log"), b"x").unwrap();
         let literal = cwd.join("a.log").display().to_string();
         let glob = format!("{}/*.log", cwd.display());
-        // From the same cwd: the spelling stays absolute, so the daemon names it tar-style.
-        let got = expand(&[literal.clone(), glob], &cwd).unwrap();
-        assert_eq!(
-            got,
-            vec![pair(&literal, &cwd.join("a.log")), pair(&literal, &cwd.join("a.log"))]
-        );
+        let got = expand(&[literal, glob, "a.log".to_string(), "*.log".to_string()], &cwd).unwrap();
+        assert_eq!(got, vec![at(&cwd.join("a.log")); 4]);
         drop(dir);
     }
 
@@ -152,22 +141,16 @@ mod tests {
         fs::write(cwd.join("weird[1].txt"), b"x").unwrap();
         fs::write(cwd.join("weird1.txt"), b"x").unwrap();
         let got = expand(&["weird[1].txt".to_string(), "missing.txt".to_string()], &cwd).unwrap();
-        assert_eq!(
-            got,
-            vec![
-                pair("weird[1].txt", &cwd.join("weird[1].txt")),
-                pair("missing.txt", &cwd.join("missing.txt"))
-            ]
-        );
+        assert_eq!(got, vec![at(&cwd.join("weird[1].txt")), at(&cwd.join("missing.txt"))]);
         drop(dir);
     }
 
     #[test]
-    fn dotdot_is_kept_for_the_daemon_to_refuse() {
+    fn dotdot_travels_for_the_daemon_to_resolve() {
         let (dir, cwd) = cwd();
         let got = expand(&["../lokr-no-such-dir/a.txt".to_string()], &cwd).unwrap();
-        assert_eq!(got[0].given, "../lokr-no-such-dir/a.txt");
         assert!(got[0].path.contains("/../"), "{got:?}");
+        assert!(Path::new(&got[0].path).is_absolute(), "{got:?}");
         drop(dir);
     }
 }

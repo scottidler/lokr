@@ -11,7 +11,9 @@ use sevenz_rust2::{
 };
 
 use super::*;
-use crate::engine::{EntryKind, EntrySource, KDF_NUM_CYCLES_POWER, LockDir, NewEntry, add, header_is_encrypted, open};
+use crate::engine::{
+    ClashRule, EntryKind, EntrySource, KDF_NUM_CYCLES_POWER, LockDir, NewEntry, add, header_is_encrypted, open,
+};
 use crate::testdata;
 
 const PASSWORD: &str = "remove-test-password";
@@ -58,7 +60,15 @@ impl Fixture {
 
     /// One `add` call: one batch, so one new solid block for its files with data.
     fn batch(&self, entries: Vec<NewEntry>) {
-        let report = add(&self.archive(), &key(), entries, &self.locks(), &WriteHooks::none()).unwrap();
+        let report = add(
+            &self.archive(),
+            &key(),
+            entries,
+            ClashRule::Replace,
+            &self.locks(),
+            &WriteHooks::none(),
+        )
+        .unwrap();
         assert!(report.publish.as_ref().is_none_or(Publish::is_published));
     }
 

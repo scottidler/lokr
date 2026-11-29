@@ -202,10 +202,10 @@ async fn op_without_key_needs_password_then_unlock_resolves_it() {
     let add = Request::Add {
         archive: archive.display().to_string(),
         paths: vec![AddPath {
-            given: "a.txt".into(),
             path: source.display().to_string(),
         }],
         cwd: real.display().to_string(),
+        replace: false,
     };
     assert_eq!(
         exchange(&d, add.clone()).await,
@@ -224,7 +224,12 @@ async fn op_without_key_needs_password_then_unlock_resolves_it() {
                 added: 1,
                 replaced: 0,
                 unchanged: 0,
-                kept: Vec::new()
+                kept: Vec::new(),
+                entries: vec![AddedEntry {
+                    name: "a.txt".into(),
+                    kept_both_of: None
+                }],
+                more: 0
             }
         }
     );
@@ -245,10 +250,10 @@ async fn rejected_add_path_fails_before_any_password_is_asked() {
     let add = Request::Add {
         archive: archive.display().to_string(),
         paths: vec![AddPath {
-            given: "link.txt".into(),
             path: link.display().to_string(),
         }],
         cwd: real.display().to_string(),
+        replace: false,
     };
     let message = error_message(exchange(&d, add).await);
     assert!(message.contains("is a symlink"), "{message}");
@@ -305,6 +310,7 @@ async fn checkout_asks_for_a_password_then_extracts_and_checkin_removes_it() {
             name: "a.txt".into(),
             source: lokr_core::engine::EntrySource::Bytes(b"alpha".to_vec()),
         }],
+        ClashRule::Replace,
         &lokr_core::engine::LockDir::new(&real),
         &lokr_core::engine::WriteHooks::none(),
     )
@@ -403,6 +409,7 @@ async fn merge_asks_for_each_archive_once_then_merges() {
             &path,
             &lokr_core::engine::ArchiveKey::new(password).unwrap(),
             vec![file],
+            ClashRule::Replace,
             &lokr_core::engine::LockDir::new(&real),
             &WriteHooks::none(),
         )
@@ -495,6 +502,7 @@ fn make_archive(path: &std::path::Path, entries: &[&str]) {
         path,
         &lokr_core::engine::ArchiveKey::new(PW).unwrap(),
         entries,
+        ClashRule::Replace,
         &lokr_core::engine::LockDir::new(path.parent().unwrap()),
         &WriteHooks::none(),
     )

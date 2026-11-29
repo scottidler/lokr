@@ -31,6 +31,9 @@ pub enum Request {
         archive: String,
         paths: Vec<AddPath>,
         cwd: String,
+        /// An incoming file replaces an entry of the same name that holds different bytes;
+        /// otherwise both are kept, the incoming one under its keep-both name.
+        replace: bool,
     },
     Checkout {
         archive: String,
@@ -54,11 +57,10 @@ pub enum Request {
     Status,
 }
 
-/// One `add` argument: the spelling the user gave (a glob match keeps its glob's form), from which
-/// the entry name is derived, and the absolute path the daemon opens.
+/// One `add` argument: the absolute path the daemon opens. The daemon names the entry from its
+/// canonical path, never from how it was typed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddPath {
-    pub given: String,
     pub path: String,
 }
 
@@ -71,11 +73,17 @@ impl fmt::Debug for Request {
                 .field("archive", archive)
                 .field("password", &format_args!("<redacted>"))
                 .finish(),
-            Request::Add { archive, paths, cwd } => f
+            Request::Add {
+                archive,
+                paths,
+                cwd,
+                replace,
+            } => f
                 .debug_struct("Add")
                 .field("archive", archive)
                 .field("paths", paths)
                 .field("cwd", cwd)
+                .field("replace", replace)
                 .finish(),
             Request::Checkout { archive, duration } => f
                 .debug_struct("Checkout")
@@ -114,6 +122,11 @@ pub enum OpResult {
         /// Sources not deleted because they no longer matched the archived content; the CLI
         /// names each one and exits 1.
         kept: Vec<KeptSource>,
+        /// In argument order, up to a cap on their encoded size: every entry added under its own
+        /// name, and every input stored under its keep-both name.
+        entries: Vec<AddedEntry>,
+        /// Entries past the cap, not listed.
+        more: u64,
     },
     CheckedOut {
         id: String,
@@ -145,6 +158,16 @@ pub enum OpResult {
         more: u64,
     },
     Status(StatusReport),
+}
+
+/// An entry name `add` reports, so the user sees the name to use with `rm`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddedEntry {
+    /// The name the archive holds.
+    pub name: String,
+    /// The name asked for, when it already held different bytes and `name` is its keep-both
+    /// name.
+    pub kept_both_of: Option<String>,
 }
 
 /// A source `add` archived but did not delete.

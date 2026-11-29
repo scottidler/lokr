@@ -34,9 +34,14 @@ enum Command {
     /// Move files into an archive and delete the sources after verification
     Add {
         archive: PathBuf,
-        /// Paths or quoted globs
+        /// Paths or quoted globs; a file is stored as its file name, a directory as its own name
+        /// and the paths under it
         #[arg(required = true)]
         paths: Vec<String>,
+        /// Replace an entry of the same name that holds different bytes, instead of keeping both
+        /// (the new one as <stem>.lokr-<hash><.ext>)
+        #[arg(long)]
+        replace: bool,
     },
     /// Decrypt an archive to tmpfs until it expires; prints the checkout dir
     Checkout {
@@ -98,10 +103,14 @@ fn main() -> Result<()> {
             cmd_unlock(&mut transport, passwords.as_mut(), archive)
         }
         Command::Status => cmd_status(&mut transport()?),
-        Command::Add { archive, paths } => {
+        Command::Add {
+            archive,
+            paths,
+            replace,
+        } => {
             let mut transport = transport()?;
             let mut passwords = password_source(cli.password_stdin)?;
-            cmd_add(&mut transport, passwords.as_mut(), archive, paths)
+            cmd_add(&mut transport, passwords.as_mut(), archive, paths, *replace)
         }
         Command::Checkout { archive, duration } => {
             let mut transport = transport()?;
@@ -151,13 +160,14 @@ fn cmd_unlock(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource,
 }
 
 /// Expand globs and absolutize every path before anything is sent: a glob with no match fails
-/// here, before the daemon writes anything. Sources the daemon archived but did not delete are
-/// named, and the exit is 1.
+/// here, before the daemon writes anything. The entry names added or kept both ways are listed
+/// under the counts. Sources the daemon archived but did not delete are named, and the exit is 1.
 fn cmd_add(
     transport: &mut dyn Transport,
     passwords: &mut dyn PasswordSource,
     archive: &Path,
     args: &[String],
+    replace: bool,
 ) -> Result<()> {
     let cwd = std::env::current_dir().context("cannot read the current directory")?;
     let paths = lokr::args::expand(args, &cwd)?;
@@ -166,6 +176,7 @@ fn cmd_add(
         archive: utf8(&archive)?,
         paths,
         cwd: utf8(&cwd)?,
+        replace,
     };
     match client::request_with_password(transport, passwords, &request)? {
         OpResult::Added {
@@ -173,10 +184,19 @@ fn cmd_add(
             replaced,
             unchanged,
             kept,
+            entries,
+            more,
         } => {
-            println!(
-                "{}: added {added}, replaced {replaced}, unchanged {unchanged}",
-                archive.display()
+            print!(
+                "{}",
+                lokr::added::render(
+                    &archive.display().to_string(),
+                    added,
+                    replaced,
+                    unchanged,
+                    &entries,
+                    more
+                )
             );
             if kept.is_empty() {
                 return Ok(());

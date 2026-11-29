@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use common::corpus;
 use common::stress::{self, Bound, Stress, lokr_ok};
-use common::{Env, text};
+use common::{Env, counts_line, text};
 use lokr_core::collision::{SuffixForm, conflict_name};
 use lokr_core::digest::Sha256Digest;
 use lokr_core::testdata::{self, Generated, Model, ModelEntry};
@@ -130,12 +130,8 @@ fn stress_add_and_checkout_large_files() {
         |env| lokr_ok(env, &["add", "box.7z", "stress"], ""),
     );
     assert_eq!(
-        out,
-        format!(
-            "{}: added {}, replaced 0, unchanged 0\n",
-            archive.display(),
-            model.len()
-        )
+        counts_line(&out),
+        format!("{}: added {}, replaced 0, unchanged 0", archive.display(), model.len())
     );
     assert!(!s.env.work().join("stress").exists(), "add deletes every source");
     s.step("1 add: compare");
@@ -226,12 +222,13 @@ fn stress_replace_large_file() {
     let mut source = Model::new();
     source.generated(BIG, replacement.clone());
     corpus::write_to(&s.env.work(), &source);
+    // A file is named by its file name: the nested name is reached by re-adding the root.
     let out = s.measure("replace the video", Bound::Recorded, &[(&archive, PW)], |env| {
-        lokr_ok(env, &["add", "box.7z", BIG], "")
+        lokr_ok(env, &["add", "--replace", "box.7z", "stress"], "")
     });
     assert_eq!(
         out,
-        format!("{}: added 0, replaced 1, unchanged 0\n", archive.display())
+        format!("{}: added 0, replaced 1, unchanged 2\n", archive.display())
     );
     assert!(!s.env.work().join(BIG).exists(), "add deletes the source");
     model.generated(BIG, replacement);
@@ -416,9 +413,13 @@ fn stress_rm_large_and_shared_blocks() {
     let mut second = Model::new();
     second.generated("stress/clip.bin", lone.clone());
     corpus::write_to(&s.env.work(), &second);
-    let out = s.lokr_ok(&["add", "box.7z", "stress/clip.bin"], "");
-    assert!(out.contains("added 1, replaced 0"), "{out}");
-    fs::remove_dir(s.env.work().join("stress")).expect("the emptied source dir");
+    // Through its directory, so the entry is `stress/clip.bin`, not `clip.bin`.
+    let out = s.lokr_ok(&["add", "box.7z", "stress"], "");
+    assert!(out.contains("added 1, replaced 0, unchanged 1"), "{out}");
+    assert!(
+        !s.env.work().join("stress").exists(),
+        "the emptied source dir is removed"
+    );
     model.generated("stress/clip.bin", lone);
     s.stop();
 
@@ -501,12 +502,8 @@ fn stress_many_files() {
         |env| lokr_ok(env, &["add", "box.7z", "stress"], ""),
     );
     assert_eq!(
-        out,
-        format!(
-            "{}: added {}, replaced 0, unchanged 0\n",
-            archive.display(),
-            model.len()
-        )
+        counts_line(&out),
+        format!("{}: added {}, replaced 0, unchanged 0", archive.display(), model.len())
     );
     assert!(!s.env.work().join("stress").exists(), "add deletes every source");
     s.step("1 add: compare");

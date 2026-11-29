@@ -20,17 +20,15 @@ fn every_request_round_trips() {
     });
     roundtrip_request(Request::Add {
         archive: "/a.7z".into(),
-        paths: vec![
-            AddPath {
-                given: "x".into(),
-                path: "/w/x".into(),
-            },
-            AddPath {
-                given: "/y".into(),
-                path: "/y".into(),
-            },
-        ],
+        paths: vec![AddPath { path: "/w/x".into() }, AddPath { path: "/y".into() }],
         cwd: "/".into(),
+        replace: false,
+    });
+    roundtrip_request(Request::Add {
+        archive: "/a.7z".into(),
+        paths: vec![AddPath { path: "/w/x".into() }],
+        cwd: "/w".into(),
+        replace: true,
     });
     roundtrip_request(Request::Checkout {
         archive: "/a.7z".into(),
@@ -73,6 +71,17 @@ fn every_response_round_trips() {
                 left_at: "/w/.a.txt.lokr-del-42".into(),
                 reason: "changed during add".into(),
             }],
+            entries: vec![
+                AddedEntry {
+                    name: "a.txt".into(),
+                    kept_both_of: None,
+                },
+                AddedEntry {
+                    name: "notes.lokr-ba7816bf.txt".into(),
+                    kept_both_of: Some("notes.txt".into()),
+                },
+            ],
+            more: 4,
         },
     });
     roundtrip_response(Response::Ok {

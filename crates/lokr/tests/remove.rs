@@ -12,6 +12,7 @@ use std::process::{Child, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use common::{Daemon, Env, STARTUP, corpus, text};
+use lokr_core::engine::{self, ArchiveKey, ClashRule, EntrySource, NewEntry, WriteHooks};
 use lokr_core::testdata::{self, Model};
 
 const PW: &str = "Larkspur-Gantry-5521-remove";
@@ -245,22 +246,34 @@ fn rm_directory_removes_its_subtree() {
     model.add_parent_dirs();
     let mut fx = Fixture::new(model);
 
-    // Implicit: a second archive of files only, so `corpus/small` is no entry, just a path.
+    // Implicit: a second archive of files only, so `corpus/small` is no entry, just a path. `lokr
+    // add` names a file by its file name and a directory argument stores its dirs, so the archive
+    // is written through the engine, as another 7z tool would.
     let files = strings(&[
         "corpus/small/note-00.txt",
         "corpus/small/level2/level3/note-12.txt",
         "corpus/small2/x.txt",
     ]);
     let mut implicit = Model::new();
+    let mut entries = Vec::new();
     for name in &files {
-        implicit.file(name.clone(), fx.model.bytes(name).expect("corpus file").to_vec());
+        let bytes = fx.model.bytes(name).expect("corpus file").to_vec();
+        implicit.file(name.clone(), bytes.clone());
+        entries.push(NewEntry::File {
+            name: name.clone(),
+            source: EntrySource::Bytes(bytes),
+        });
     }
-    corpus::write_to(&fx.env.work(), &implicit);
-    let mut add = vec!["--password-stdin", "add", "implicit.7z"];
-    add.extend(files.iter().map(String::as_str));
-    let out = fx.env.lokr(&add, &line());
-    assert!(out.status.success(), "add: {}", text(&out.stderr));
     let implicit_archive = fx.env.work().join("implicit.7z");
+    engine::add(
+        &implicit_archive,
+        &ArchiveKey::new(PW).expect("key"),
+        entries,
+        ClashRule::KeepBoth,
+        &fx.env.locks(),
+        &WriteHooks::none(),
+    )
+    .expect("implicit archive");
     corpus::assert_archive_eq(&implicit_archive, PW, &implicit);
     assert!(implicit.get("corpus/small").is_none(), "no explicit dir entry");
 

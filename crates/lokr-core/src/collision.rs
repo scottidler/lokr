@@ -2,11 +2,13 @@
 //! changed): the incoming entry is renamed `<stem>.lokr-<first 8 hex of sha256><.ext>`. The rename
 //! is deterministic, so a re-merge dedupes. When that name is also taken by different content the
 //! full 64-hex digest is used, and when that is taken too it is an error before anything is
-//! written.
+//! written. A renamed last segment never exceeds [`NAME_MAX`]: the stem is cut at a UTF-8
+//! boundary to make room, and the hex keeps cut names distinct.
 
 use thiserror::Error;
 
 use crate::digest::Sha256Digest;
+use crate::names::NAME_MAX;
 
 /// Which digest suffix [`conflict_name`] uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +45,9 @@ pub enum CollisionError {
 }
 
 /// `<stem>.lokr-<hex><.ext>` for `name`, where `<hex>` is the short or full digest. Only the last
-/// path segment is renamed; a leading dot (`.bashrc`) is part of the stem, not an extension.
+/// path segment is renamed; a leading dot (`.bashrc`) is part of the stem, not an extension. When
+/// the renamed segment would exceed [`NAME_MAX`] bytes, the stem is cut at a UTF-8 boundary until
+/// it fits; an extension too long to leave room is cut from its end the same way.
 pub fn conflict_name(name: &str, sha256: &Sha256Digest, form: SuffixForm) -> String {
     let hex = match form {
         SuffixForm::Short => sha256.short_hex(),
@@ -57,7 +61,23 @@ pub fn conflict_name(name: &str, sha256: &Sha256Digest, form: SuffixForm) -> Str
         Some(dot) if dot > 0 => file.split_at(dot),
         _ => (file, ""),
     };
-    format!("{dir}{stem}.lokr-{hex}{ext}")
+    let marker = format!(".lokr-{hex}");
+    let room = NAME_MAX.saturating_sub(marker.len());
+    let ext = cut_to(ext, room);
+    let stem = cut_to(stem, room - ext.len());
+    format!("{dir}{stem}{marker}{ext}")
+}
+
+/// The longest prefix of `text` of at most `max` bytes that ends on a char boundary.
+fn cut_to(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// Place an incoming entry under the keep-both rule. `slot` reports what occupies a name in the
@@ -124,6 +144,35 @@ mod tests {
             conflict_name("x.pdf", &sha, SuffixForm::Full),
             format!("x.lokr-{}.pdf", sha.to_hex())
         );
+    }
+
+    #[test]
+    fn conflict_name_cuts_a_long_stem_to_fit_name_max() {
+        let sha = Sha256Digest::of(b"abc");
+        let long = format!("dir/{}.pdf", "a".repeat(NAME_MAX - 4));
+        for form in [SuffixForm::Short, SuffixForm::Full] {
+            let renamed = conflict_name(&long, &sha, form);
+            let segment = renamed.strip_prefix("dir/").unwrap();
+            assert_eq!(segment.len(), NAME_MAX, "{form:?}: {renamed}");
+            assert!(segment.ends_with(".pdf"), "{renamed}");
+            assert!(segment.contains(&format!(".lokr-{}", sha.short_hex())), "{renamed}");
+        }
+        // A multi-byte stem is cut on a char boundary, never through a char.
+        let wide = format!("{}.txt", "é".repeat(NAME_MAX / 2));
+        let renamed = conflict_name(&wide, &sha, SuffixForm::Short);
+        assert!(renamed.len() <= NAME_MAX, "{} bytes", renamed.len());
+        assert!(
+            renamed.ends_with(&format!(".lokr-{}.txt", sha.short_hex())),
+            "{renamed}"
+        );
+        // Two digests give two cut names.
+        let other = conflict_name(&long, &Sha256Digest::of(b"other"), SuffixForm::Short);
+        assert_ne!(conflict_name(&long, &sha, SuffixForm::Short), other);
+        // An extension that leaves no room is cut too; the marker stays whole.
+        let all_ext = format!("a.{}", "x".repeat(NAME_MAX));
+        let renamed = conflict_name(&all_ext, &sha, SuffixForm::Full);
+        assert_eq!(renamed.len(), NAME_MAX);
+        assert!(renamed.starts_with(&format!(".lokr-{}", sha.to_hex())), "{renamed}");
     }
 
     #[test]

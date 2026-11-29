@@ -2,7 +2,7 @@
 use std::io;
 
 use lokr_core::digest::Sha256Digest;
-use lokr_core::engine::{EntrySource, LockDir, NewEntry, add, open};
+use lokr_core::engine::{ClashRule, EntrySource, LockDir, NewEntry, add, open};
 
 use super::clock::tests::ManualClock;
 use super::*;
@@ -33,6 +33,7 @@ impl Fixture {
             &fixture.archive(),
             &key(),
             vec![file("a.txt", b"alpha"), file("d/b.txt", b"bravo")],
+            ClashRule::Replace,
             &fixture.locks(),
             &WriteHooks::none(),
         )
@@ -131,6 +132,7 @@ fn live_of_lists_only_that_archives_checkouts() {
             name: "o.txt".to_string(),
             source: EntrySource::Bytes(b"oscar".to_vec()),
         }],
+        ClashRule::Replace,
         &fx.locks(),
         &WriteHooks::none(),
     )
@@ -358,6 +360,7 @@ fn settlement_unlinks_a_legacy_sidecar() {
             name: "secret.txt".into(),
             source: EntrySource::Bytes(b"inner".to_vec()),
         }],
+        ClashRule::Replace,
         &fx.locks(),
         &WriteHooks::none(),
     )
@@ -369,6 +372,7 @@ fn settlement_unlinks_a_legacy_sidecar() {
             name: "inner.7z".into(),
             source: EntrySource::Bytes(fs::read(&inner).unwrap()),
         }],
+        ClashRule::Replace,
         &fx.locks(),
         &WriteHooks::none(),
     )

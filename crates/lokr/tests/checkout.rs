@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use common::{Daemon, Env, contains, text};
 use lokr_core::collision::{SuffixForm, conflict_name};
 use lokr_core::digest::Sha256Digest;
-use lokr_core::engine::{self, ArchiveKey, EntrySource, NewEntry, WriteHooks};
+use lokr_core::engine::{self, ArchiveKey, ClashRule, EntrySource, NewEntry, WriteHooks};
 
 const PASSWORD: &str = "Quarry-Ember-7183-checkout";
 const CLOCK_ENV: &str = "LOKR_TEST_CLOCK";
@@ -62,7 +62,15 @@ fn make_box(env: &Env) -> PathBuf {
         file("dir/empty.dat", b""),
         NewEntry::Dir { name: "hollow".into() },
     ];
-    engine::add(&archive, &key(), entries, &env.locks(), &WriteHooks::none()).expect("make box");
+    engine::add(
+        &archive,
+        &key(),
+        entries,
+        ClashRule::Replace,
+        &env.locks(),
+        &WriteHooks::none(),
+    )
+    .expect("make box");
     archive
 }
 
@@ -302,7 +310,7 @@ fn concurrent_change_keeps_both() {
 
     // Another writer replaces a.txt in the archive while it is checked out.
     fs::write(env.work().join("a.txt"), b"theirs").expect("theirs");
-    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt"], &stdin());
+    let out = env.lokr(&["--password-stdin", "add", "--replace", "box.7z", "a.txt"], &stdin());
     assert!(out.status.success(), "add: {}", text(&out.stderr));
     // And a.txt is edited in the checkout.
     fs::write(dir.join("a.txt"), b"mine").expect("mine");

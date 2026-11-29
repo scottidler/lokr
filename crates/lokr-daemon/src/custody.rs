@@ -149,7 +149,7 @@ pub fn resolve_source_key(keys: &Mutex<KeyStore>, identity: &Path) -> Result<Sou
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use lokr_core::engine::{EntrySource, NewEntry, WriteHooks};
+    use lokr_core::engine::{ClashRule, EntrySource, NewEntry, WriteHooks};
     use sevenz_rust2::encoder_options::AesEncoderOptions;
     use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, Password, SourceReader};
 
@@ -167,6 +167,7 @@ mod tests {
             &path,
             &ArchiveKey::new(password).unwrap(),
             vec![entry],
+            ClashRule::Replace,
             &engine::LockDir::new(dir),
             &WriteHooks::none(),
         )

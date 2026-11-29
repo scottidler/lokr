@@ -8,7 +8,7 @@ use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMet
 
 use super::*;
 use crate::collision::CollisionError;
-use crate::engine::{LockDir, add, open};
+use crate::engine::{ClashRule, LockDir, add, open};
 
 const SRC_PW: &str = "merge-source-password";
 const DST_PW: &str = "merge-destination-password";
@@ -67,7 +67,15 @@ impl Fixture {
     }
 
     fn make(&self, path: &Path, key: &ArchiveKey, entries: Vec<NewEntry>) {
-        add(path, key, entries, &self.locks(), &WriteHooks::none()).unwrap();
+        add(
+            path,
+            key,
+            entries,
+            ClashRule::Replace,
+            &self.locks(),
+            &WriteHooks::none(),
+        )
+        .unwrap();
     }
 
     fn merge(&self) -> Result<MergeReport, EngineError> {

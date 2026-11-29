@@ -11,7 +11,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use common::{Daemon, Env, corpus, text};
+use common::{Daemon, Env, added_names, corpus, counts_line, text};
+use lokr_core::collision::{SuffixForm, conflict_name};
 use lokr_core::digest::Sha256Digest;
 use lokr_core::engine::{self, ArchiveKey, EntryKind};
 use lokr_core::names;
@@ -96,7 +97,10 @@ fn add_removes_sources_after_verify() {
     let archive = work.join("box.7z");
     assert_eq!(
         text(&out.stdout),
-        format!("{}: added 10, replaced 0, unchanged 0\n", archive.display())
+        format!(
+            "{}: added 10, replaced 0, unchanged 0\n  docs\n  docs/a.txt\n  docs/hollow\n  docs/hollow/deeper\n  docs/sub\n  docs/sub/b.txt\n  docs/sub/empty.dat\n  c.txt\n  x.log\n  y.log\n",
+            archive.display()
+        )
     );
 
     let entries = archived(&archive);
@@ -424,9 +428,10 @@ fn add_retry_after_uncertain_publish_deletes_only_after_fsync() {
     drop(daemon);
 }
 
-/// Audit round 3, probe P-A: archive the file `a`, then the file `a/b`. The second add would make
-/// an archive no checkout can extract (file `a` and file `a/b`); it is refused with its source kept,
-/// and the archive still checks out.
+/// Audit round 3, probe P-A: archive the file `a`, then the directory `a` holding `b`. The second
+/// add would make an archive no checkout can extract (file `a` and file `a/b`); it is refused with
+/// its source kept, and the archive still checks out. (A file is named by its file name, so `a/b`
+/// given alone is now the entry `b`; the directory is how the clash is reached.)
 #[test]
 fn add_refuses_an_entry_under_an_archived_file() {
     let env = Env::new();
@@ -439,10 +444,13 @@ fn add_refuses_an_entry_under_an_archived_file() {
     assert!(!work.join("a").exists());
 
     write(&work.join("a/b"), b"two\n");
-    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a/b"], &stdin());
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a"], &stdin());
     assert_eq!(out.status.code(), Some(1), "stdout: {}", text(&out.stdout));
     let err = text(&out.stderr);
-    assert!(err.contains(r#"entry "a/b" needs "a" to be a directory"#), "{err}");
+    assert!(
+        err.contains(r#"directory entry "a" would land on a file of the same name"#),
+        "{err}"
+    );
     assert_eq!(fs::read(work.join("a/b")).expect("source kept"), b"two\n");
 
     let archive = work.join("box.7z");
@@ -484,8 +492,10 @@ fn add_same_content_twice_has_one_entry() {
     drop(daemon);
 }
 
+/// `--replace` restores the replace rule: different bytes under one name replace the entry,
+/// regardless of mtime, and a replaced entry is counted, not listed.
 #[test]
-fn add_older_file_replaces_entry() {
+fn replace_flag_replaces() {
     let env = Env::new();
     let work = env.work();
     let a = work.join("a.txt");
@@ -503,15 +513,14 @@ fn add_older_file_replaces_entry() {
         .expect("open")
         .set_modified(year_ago)
         .expect("set mtime");
-    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt"], &stdin());
+    let out = env.lokr(&["--password-stdin", "add", "--replace", "box.7z", "a.txt"], &stdin());
     assert!(out.status.success(), "second add: {}", text(&out.stderr));
-    assert!(
-        text(&out.stdout).ends_with("added 0, replaced 1, unchanged 0\n"),
-        "{}",
-        text(&out.stdout)
+    let archive = work.join("box.7z");
+    assert_eq!(
+        text(&out.stdout),
+        format!("{}: added 0, replaced 1, unchanged 0\n", archive.display())
     );
 
-    let archive = work.join("box.7z");
     assert_eq!(archived(&archive).len(), 1);
     assert!(holds(&archive, "a.txt", b"older content"));
     assert!(!a.exists());
@@ -519,7 +528,7 @@ fn add_older_file_replaces_entry() {
 }
 
 #[test]
-fn add_rejects_dotdot_and_symlink() {
+fn add_rejects_symlinks_and_root() {
     let env = Env::new();
     let work = env.work();
     let a = work.join("a.txt");
@@ -530,7 +539,7 @@ fn add_rejects_dotdot_and_symlink() {
     let daemon = env.start_daemon();
 
     for (args, says) in [
-        (vec!["../work/a.txt"], "has a `..` segment"),
+        (vec!["/"], "/ has no name to store it under"),
         (vec!["a.txt", "link.txt"], "link.txt is a symlink"),
         (vec!["docs"], "inner-link.txt is a symlink"),
     ] {
@@ -598,32 +607,232 @@ fn add_rejects_archive_internal_and_runtime_paths() {
     drop(daemon);
 }
 
+/// `lokr` run from `cwd` instead of the env's work dir.
+fn lokr_in(env: &Env, cwd: &Path, args: &[&str], stdin: &str) -> std::process::Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = env
+        .command(env!("CARGO_BIN_EXE_lokr"))
+        .current_dir(cwd)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn lokr");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(stdin.as_bytes())
+        .expect("write stdin");
+    child.wait_with_output().expect("wait lokr")
+}
+
+/// G1: a file is stored as its file name, however it is spelled: an absolute path from outside
+/// the cwd, an absolute path under it, an absolute glob, a nested relative path.
 #[test]
-fn add_absolute_path_under_cwd_is_stored_tar_style() {
+fn absolute_file_is_stored_by_its_file_name() {
     let env = Env::new();
     let work = env.work();
-    let a = work.join("docs/a.pdf");
-    write(&a, b"alpha");
+    let outside = env.root().join("src/sub/x.jpg");
+    write(&outside, b"x-ray");
+    let under = work.join("docs/a.pdf");
+    write(&under, b"alpha");
     write(&work.join("docs/b.log"), b"bravo");
-    write(&work.join("c.txt"), b"charlie");
+    write(&work.join("deep/er/c.txt"), b"charlie");
     let daemon = env.start_daemon();
 
-    // An absolute literal and an absolute glob, both under the cwd, plus a relative one.
-    let absolute = a.display().to_string();
-    let absolute_glob = format!("{}/docs/*.log", work.display());
+    let outside_arg = outside.display().to_string();
+    let under_arg = under.display().to_string();
+    let glob = format!("{}/docs/*.log", work.display());
     let out = env.lokr(
-        &["--password-stdin", "add", "x.7z", &absolute, &absolute_glob, "c.txt"],
+        &[
+            "--password-stdin",
+            "add",
+            "box.7z",
+            &outside_arg,
+            &under_arg,
+            &glob,
+            "deep/er/c.txt",
+        ],
         &stdin(),
     );
     assert!(out.status.success(), "add: {}", text(&out.stderr));
+    let archive = work.join("box.7z");
+    assert_eq!(
+        text(&out.stdout),
+        format!(
+            "{}: added 4, replaced 0, unchanged 0\n  x.jpg\n  a.pdf\n  b.log\n  c.txt\n",
+            archive.display()
+        )
+    );
+    assert_eq!(
+        archived(&archive).into_keys().collect::<Vec<_>>(),
+        ["a.pdf", "b.log", "c.txt", "x.jpg"]
+    );
+    assert!(holds(&archive, "x.jpg", b"x-ray"));
+    assert!(!outside.exists() && !under.exists(), "the sources are deleted");
+    drop(daemon);
+}
 
-    let tar_style = |path: &Path| path.display().to_string().trim_start_matches('/').to_string();
-    let names: Vec<String> = archived(&work.join("x.7z")).into_keys().collect();
-    let mut expected = vec![tar_style(&a), tar_style(&work.join("docs/b.log")), "c.txt".to_string()];
-    expected.sort();
-    assert_eq!(names, expected);
-    assert!(holds(&work.join("x.7z"), &tar_style(&a), b"alpha"));
-    assert!(!a.exists());
+/// G1: a directory keeps its own name, spelled absolute, with a trailing slash, or as `.`.
+#[test]
+fn directory_keeps_its_own_name() {
+    let env = Env::new();
+    let work = env.work();
+    let trip = env.root().join("pictures/trip");
+    write(&trip.join("IMG_0001.jpg"), b"one");
+    write(&trip.join("sub/x.jpg"), b"x");
+    write(&work.join("docs/a.txt"), b"alpha");
+    write(&work.join("here/n.txt"), b"note");
+    let daemon = env.start_daemon();
+
+    let trip_arg = trip.display().to_string();
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", &trip_arg, "docs/"], &stdin());
+    assert!(out.status.success(), "add: {}", text(&out.stderr));
+    let archive = work.join("box.7z");
+    assert_eq!(
+        added_names(&text(&out.stdout)),
+        [
+            "trip",
+            "trip/IMG_0001.jpg",
+            "trip/sub",
+            "trip/sub/x.jpg",
+            "docs",
+            "docs/a.txt"
+        ]
+    );
+    assert_eq!(
+        archived(&archive).into_keys().collect::<Vec<_>>(),
+        [
+            "docs",
+            "docs/a.txt",
+            "trip",
+            "trip/IMG_0001.jpg",
+            "trip/sub",
+            "trip/sub/x.jpg"
+        ]
+    );
+    assert!(holds(&archive, "trip/sub/x.jpg", b"x"));
+    assert!(!trip.exists(), "the directory argument is removed once empty");
+
+    // `.` takes the cwd's own name; the cwd itself stays.
+    let here = work.join("here");
+    let out = lokr_in(&env, &here, &["--password-stdin", "add", "../dot.7z", "."], &stdin());
+    assert!(out.status.success(), "add .: {}", text(&out.stderr));
+    assert_eq!(
+        archived(&work.join("dot.7z")).into_keys().collect::<Vec<_>>(),
+        ["here", "here/n.txt"]
+    );
+    assert!(here.is_dir() && !here.join("n.txt").exists());
+    drop(daemon);
+}
+
+/// One add, two sources with one file name: refused, naming both, nothing written or deleted.
+#[test]
+fn same_name_from_two_dirs_in_one_add_is_refused() {
+    let env = Env::new();
+    let work = env.work();
+    let a = work.join("a/notes.txt");
+    let b = work.join("b/notes.txt");
+    write(&a, b"first");
+    write(&b, b"second");
+    let daemon = env.start_daemon();
+
+    // No password on stdin: the plan refuses before one is asked for.
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a/notes.txt", "b/notes.txt"], "");
+    assert_eq!(out.status.code(), Some(1), "stdout: {}", text(&out.stdout));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains(&format!(
+            "{} and {} would both be stored as \"notes.txt\"",
+            a.display(),
+            b.display()
+        )),
+        "{err}"
+    );
+    assert!(!work.join("box.7z").exists());
+    assert_eq!(fs::read(&a).expect("a kept"), b"first");
+    assert_eq!(fs::read(&b).expect("b kept"), b"second");
+    drop(daemon);
+}
+
+/// D1: two adds of one file name with different bytes keep both entries, each with its own bytes;
+/// both sources are deleted and the output names the kept name.
+#[test]
+fn second_add_of_a_different_same_named_file_keeps_both() {
+    let env = Env::new();
+    let work = env.work();
+    let a = work.join("a/notes.txt");
+    let b = work.join("b/notes.txt");
+    write(&a, b"first");
+    write(&b, b"second");
+    let daemon = env.start_daemon();
+    let archive = work.join("box.7z");
+
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a/notes.txt"], &stdin());
+    assert!(out.status.success(), "first add: {}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        format!("{}: added 1, replaced 0, unchanged 0\n  notes.txt\n", archive.display())
+    );
+
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "b/notes.txt"], &stdin());
+    assert!(out.status.success(), "second add: {}", text(&out.stderr));
+    let kept_as = conflict_name("notes.txt", &Sha256Digest::of(b"second"), SuffixForm::Short);
+    assert!(
+        kept_as.starts_with("notes.lokr-") && kept_as.ends_with(".txt"),
+        "{kept_as}"
+    );
+    assert_eq!(
+        text(&out.stdout),
+        format!(
+            "{}: added 1, replaced 0, unchanged 0\n  {kept_as}  (kept both: notes.txt already held different bytes)\n",
+            archive.display()
+        )
+    );
+    assert_eq!(archived(&archive).len(), 2);
+    assert!(holds(&archive, "notes.txt", b"first"));
+    assert!(holds(&archive, &kept_as, b"second"));
+    assert!(!a.exists() && !b.exists(), "both sources are deleted");
+    assert!(leftovers(&env.root()).is_empty());
+    drop(daemon);
+}
+
+/// D1 length rule: the keep-both name of a 255-byte file name is cut to fit 255 bytes, and the
+/// entry extracts.
+#[test]
+fn keep_both_name_of_a_255_byte_file_fits_255_bytes() {
+    let env = Env::new();
+    let work = env.work();
+    let name = format!("{}.txt", "a".repeat(names::NAME_MAX - 4));
+    assert_eq!(name.len(), names::NAME_MAX);
+    write(&work.join("one").join(&name), b"first");
+    write(&work.join("two").join(&name), b"second");
+    let daemon = env.start_daemon();
+    let archive = work.join("box.7z");
+
+    for dir in ["one", "two"] {
+        let arg = format!("{dir}/{name}");
+        let out = env.lokr(&["--password-stdin", "add", "box.7z", &arg], &stdin());
+        assert!(out.status.success(), "add {dir}: {}", text(&out.stderr));
+    }
+    let entries: Vec<String> = archived(&archive).into_keys().collect();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    let kept_as = entries.iter().find(|e| **e != name).expect("the kept name");
+    assert!(kept_as.len() <= names::NAME_MAX, "{} bytes", kept_as.len());
+    assert!(
+        kept_as.ends_with(&format!(".lokr-{}.txt", Sha256Digest::of(b"second").short_hex())),
+        "{kept_as}"
+    );
+    assert!(holds(&archive, kept_as, b"second"));
+
+    let out = env.lokr(&["--password-stdin", "checkout", "box.7z", "--for", "5m"], &stdin());
+    assert!(out.status.success(), "checkout: {}", text(&out.stderr));
+    let dir = PathBuf::from(text(&out.stdout).trim());
+    assert_eq!(fs::read(dir.join(kept_as)).expect("the kept entry extracts"), b"second");
+    assert_eq!(fs::read(dir.join(&name)).expect("the first entry extracts"), b"first");
     drop(daemon);
 }
 
@@ -644,7 +853,7 @@ fn add_255_byte_name_deletes_the_source() {
     let archive = work.join("long.7z");
     assert_eq!(
         text(&out.stdout),
-        format!("{}: added 1, replaced 0, unchanged 0\n", archive.display())
+        format!("{}: added 1, replaced 0, unchanged 0\n  {name}\n", archive.display())
     );
     assert!(holds(&archive, &name, &bytes));
     assert!(!work.join(&name).exists(), "the source is deleted");
@@ -672,10 +881,12 @@ fn add_2000_files_under_a_1024_fd_soft_limit() {
     let out = env.lokr(&["--password-stdin", "add", "many.7z", "many"], &stdin());
     assert!(out.status.success(), "add: {}{}", text(&out.stdout), text(&out.stderr));
     let archive = work.join("many.7z");
+    let stdout = text(&out.stdout);
     assert_eq!(
-        text(&out.stdout),
-        format!("{}: added 2001, replaced 0, unchanged 0\n", archive.display())
+        counts_line(&stdout),
+        format!("{}: added 2001, replaced 0, unchanged 0", archive.display())
     );
+    assert_eq!(added_names(&stdout).len(), 2001, "every name fits under the reply cap");
     corpus::assert_archive_eq(&archive, PASSWORD, &model);
     assert!(!work.join("many").exists(), "every source is deleted");
     let limits =

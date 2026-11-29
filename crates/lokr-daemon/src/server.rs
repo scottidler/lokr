@@ -19,9 +19,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eyre::{Result, bail, eyre};
-use lokr_core::engine::{self, EngineError, LockDir, MergeAction, PolicyViolation, Publish, WriteHooks};
+use lokr_core::engine::{self, ClashRule, EngineError, LockDir, MergeAction, PolicyViolation, Publish, WriteHooks};
 use lokr_ipc::{
-    AddPath, KeptSource, MAX_LINE_BYTES, OpResult, Request, Response, SavedAs, StatusReport, decode_line, encode_line,
+    AddPath, AddedEntry, KeptSource, MAX_LINE_BYTES, OpResult, Request, Response, SavedAs, StatusReport, decode_line,
+    encode_line,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -231,9 +232,12 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Response {
             })
             .await
         }
-        Request::Add { archive, paths, cwd } => {
-            on_worker(daemon, move |daemon| add(daemon, &archive, &paths, &cwd)).await
-        }
+        Request::Add {
+            archive,
+            paths,
+            cwd,
+            replace,
+        } => on_worker(daemon, move |daemon| add(daemon, &archive, &paths, &cwd, replace)).await,
         Request::Checkout { archive, duration } => {
             on_worker(daemon, move |daemon| checkout(daemon, &archive, duration.as_deref())).await
         }
@@ -354,7 +358,7 @@ fn checkin(daemon: &Daemon, id: &str) -> Result<Response> {
 
 /// Plan first, so a rejected path fails before any password is asked for; then the key; then the
 /// write and the source deletes.
-fn add(daemon: &Daemon, archive: &str, paths: &[AddPath], cwd: &str) -> Result<Response> {
+fn add(daemon: &Daemon, archive: &str, paths: &[AddPath], cwd: &str, replace: bool) -> Result<Response> {
     let identity = custody::identity_of(archive)?;
     check_archive_destination(&identity, &daemon.runtime_dir)?;
     let plan = add::plan(&identity, paths, cwd, &daemon.runtime_dir)?;
@@ -367,7 +371,20 @@ fn add(daemon: &Daemon, archive: &str, paths: &[AddPath], cwd: &str) -> Result<R
             });
         }
     };
-    let outcome = add::run(&identity, &key, plan, &daemon.locks()?, &daemon.add_seams)?;
+    let clash = if replace {
+        ClashRule::Replace
+    } else {
+        ClashRule::KeepBoth
+    };
+    let outcome = add::run(&identity, &key, plan, clash, &daemon.locks()?, &daemon.add_seams)?;
+    let (listed, more) = add::listed(&outcome.named, NAME_PREVIEW_BYTES);
+    let entries = listed
+        .into_iter()
+        .map(|named| AddedEntry {
+            name: named.stored,
+            kept_both_of: named.kept_both_of,
+        })
+        .collect();
     let kept = outcome
         .kept
         .into_iter()
@@ -383,6 +400,8 @@ fn add(daemon: &Daemon, archive: &str, paths: &[AddPath], cwd: &str) -> Result<R
             replaced: outcome.replaced,
             unchanged: outcome.unchanged,
             kept,
+            entries,
+            more,
         },
     })
 }

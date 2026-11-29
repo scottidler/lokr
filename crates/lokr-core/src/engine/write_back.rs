@@ -202,7 +202,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::engine::{add, open};
+    use crate::engine::{ClashRule, add, open};
 
     const PW: &str = "write-back-test-password";
 
@@ -230,6 +230,7 @@ mod tests {
                 &fixture.archive(),
                 &key(),
                 entries,
+                ClashRule::Replace,
                 &fixture.locks(),
                 &WriteHooks::none(),
             )

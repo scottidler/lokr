@@ -1,6 +1,7 @@
-//! Archive entry names: the path as the user gave it, normalized like tar. A leading `/` is
-//! stripped and `.` segments are removed; a `..` segment is a loud error before anything is
-//! written.
+//! Archive entry names: `/`-separated relative paths. Normalizing strips a leading `/` and removes
+//! `.` and empty segments; a `..` segment is a loud error before anything is written. `add`
+//! derives names from canonical paths (a file's name, a directory's name and the paths under it);
+//! `rm` normalizes its operands with the same rule.
 
 use thiserror::Error;
 
@@ -16,7 +17,7 @@ pub enum EntryNameError {
     NotNormalized { given: String, normalized: String },
 }
 
-/// Normalize a user-given path into an entry name: `/home/x/./a.pdf` -> `home/x/a.pdf`.
+/// Normalize a path-like string into an entry name: `/home/x/./a.pdf` -> `home/x/a.pdf`.
 pub fn normalize_entry_name(given: &str) -> Result<String, EntryNameError> {
     if given.contains('\0') || given.contains('\\') {
         return Err(EntryNameError::BadCharacter(given.to_string()));

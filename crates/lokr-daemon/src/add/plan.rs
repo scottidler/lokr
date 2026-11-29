@@ -1,18 +1,18 @@
 //! Turn the absolute paths of an `Add` request into archive entries, rejecting loudly before
-//! anything is written: a symlink, a `..` segment, the archive itself, a lokr temp, lock or delete
-//! staging file, anything under lokr's runtime dir, and anything that is not a regular file or a
-//! directory. Directories recurse; each file found is checked the same way.
+//! anything is written: a symlink, the archive itself, a lokr temp, lock or delete staging file,
+//! anything under lokr's runtime dir, and anything that is not a regular file or a directory.
+//! Directories recurse; each file found is checked the same way.
 //!
-//! An entry name is the path as the user gave it (`AddPath::given`), normalized like tar: leading
-//! `/` stripped, `.` segments removed. `/home/x/a.pdf` is stored as `home/x/a.pdf` wherever the
-//! cwd is; `a.pdf` is stored as `a.pdf`. A file under a directory argument is named by the
-//! directory's name plus its path under it. The given spelling must resolve, against the cwd, to
-//! the absolute path the daemon opens.
+//! An entry name comes from the canonical path, never from how the path was typed: a file is
+//! stored as its file name (`~/Downloads/IMG_0006.jpg` -> `IMG_0006.jpg`), a directory as its own
+//! name plus the path under it (`~/Pictures/trip` -> `trip/...`). `.`, `docs/` and `../notes.txt`
+//! are named from what they resolve to, so `..` needs no refusing; `/` has no name and is refused.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use lokr_core::entry::{EntryNameError, normalize_entry_name};
 use lokr_core::identity::archive_identity;
@@ -25,8 +25,8 @@ use thiserror::Error;
 pub enum Rejection {
     #[error("{0} is not an absolute path")]
     NotAbsolute(String),
-    #[error("{0} has a `..` segment")]
-    DotDot(PathBuf),
+    #[error("{0} has no name to store it under")]
+    NoName(PathBuf),
     #[error("{0} is a symlink; lokr adds only regular files and directories")]
     Symlink(PathBuf),
     #[error("{0} is not a regular file or a directory")]
@@ -39,8 +39,8 @@ pub enum Rejection {
     UnderRuntimeDir { path: PathBuf, runtime_dir: PathBuf },
     #[error("{0} is not valid UTF-8")]
     NotUtf8(PathBuf),
-    #[error("{given:?} does not resolve to {path} from {cwd}")]
-    GivenMismatch { given: String, path: PathBuf, cwd: PathBuf },
+    #[error("{0} changed while it was being resolved")]
+    Moved(PathBuf),
     #[error("{path} is given twice, as {first:?} and as {second:?}")]
     TwoNames {
         path: PathBuf,
@@ -96,11 +96,12 @@ impl PlannedEntry {
     }
 }
 
-/// Every entry of one `Add`, in argument order, each directory before its contents.
+/// Every entry of one `Add`, in argument order, each directory before its contents. Every path is
+/// canonical.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AddPlan {
     pub entries: Vec<PlannedEntry>,
-    /// The client's cwd: never removed, even when it ends up empty.
+    /// The client's cwd, canonical when it resolves: never removed, even when it ends up empty.
     pub cwd: PathBuf,
 }
 
@@ -109,6 +110,8 @@ pub struct AddPlan {
 pub fn plan(archive: &Path, paths: &[AddPath], cwd: &str, runtime_dir: &Path) -> Result<AddPlan, Rejection> {
     log::debug!("plan: {} paths into {}", paths.len(), archive.display());
     let cwd = absolute(cwd)?;
+    // A cwd that no longer resolves matches no planned directory, so nothing is protected wrongly.
+    let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
     let mut planner = Planner {
         archive,
         runtime_dir,
@@ -118,42 +121,15 @@ pub fn plan(archive: &Path, paths: &[AddPath], cwd: &str, runtime_dir: &Path) ->
     };
     for arg in paths {
         let path = absolute(&arg.path)?;
-        if path.components().any(|c| c == Component::ParentDir) {
-            return Err(Rejection::DotDot(path));
-        }
-        let resolves_to = std::path::absolute(cwd.join(&arg.given)).map_err(|source| Rejection::Io {
-            path: path.clone(),
-            source,
-        })?;
-        if resolves_to != path {
-            return Err(Rejection::GivenMismatch {
-                given: arg.given.clone(),
-                path,
-                cwd: cwd.clone(),
-            });
-        }
-        let name = given_name(&arg.given, &path)?;
-        planner.visit(&path, name)?;
+        let canonical = canonical_source(&path)?;
+        let name = base_name(&canonical, &path)?;
+        planner.visit(&canonical, name)?;
     }
     log::debug!("plan: {} entries", planner.entries.len());
     Ok(AddPlan {
         entries: planner.entries,
         cwd,
     })
-}
-
-/// The entry name of an argument as given; `None` when it normalizes to nothing (`.`, `/`), so
-/// its contents are named without a prefix.
-fn given_name(given: &str, path: &Path) -> Result<Option<String>, Rejection> {
-    match normalize_entry_name(given) {
-        Ok(name) => Ok(Some(name)),
-        Err(EntryNameError::Empty(_)) => Ok(None),
-        Err(EntryNameError::DotDot(_)) => Err(Rejection::DotDot(path.to_path_buf())),
-        Err(source) => Err(Rejection::BadName {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
 }
 
 fn absolute(path: &str) -> Result<PathBuf, Rejection> {
@@ -164,17 +140,47 @@ fn absolute(path: &str) -> Result<PathBuf, Rejection> {
     Ok(path)
 }
 
-/// `<parent name>/<file name>`, or the bare file name under an unnamed parent.
-fn child_name(parent: Option<&str>, child: &Path) -> Result<String, Rejection> {
+/// The canonical path of an argument. The argument itself must not be a symlink (what it points
+/// at would be added under the target's name), and the canonical path must be the same inode the
+/// argument named when it was checked.
+fn canonical_source(path: &Path) -> Result<PathBuf, Rejection> {
+    let io_error = |source| Rejection::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let given = fs::symlink_metadata(path).map_err(io_error)?;
+    if given.file_type().is_symlink() {
+        return Err(Rejection::Symlink(path.to_path_buf()));
+    }
+    let canonical = fs::canonicalize(path).map_err(io_error)?;
+    let resolved = fs::symlink_metadata(&canonical).map_err(io_error)?;
+    if (resolved.dev(), resolved.ino()) != (given.dev(), given.ino()) {
+        return Err(Rejection::Moved(path.to_path_buf()));
+    }
+    log::trace!("canonical_source: {} -> {}", path.display(), canonical.display());
+    Ok(canonical)
+}
+
+/// The entry name of an argument: the last segment of its canonical path. `/` has none.
+fn base_name(canonical: &Path, given: &Path) -> Result<String, Rejection> {
+    let name = canonical
+        .file_name()
+        .ok_or_else(|| Rejection::NoName(given.to_path_buf()))?
+        .to_str()
+        .ok_or_else(|| Rejection::NotUtf8(canonical.to_path_buf()))?;
+    normalize_entry_name(name).map_err(|source| Rejection::BadName {
+        path: canonical.to_path_buf(),
+        source,
+    })
+}
+
+/// `<parent name>/<file name>`.
+fn child_name(parent: &str, child: &Path) -> Result<String, Rejection> {
     let file_name = child
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| Rejection::NotUtf8(child.to_path_buf()))?;
-    let joined = match parent {
-        Some(parent) => format!("{parent}/{file_name}"),
-        None => file_name.to_string(),
-    };
-    normalize_entry_name(&joined).map_err(|source| Rejection::BadName {
+    normalize_entry_name(&format!("{parent}/{file_name}")).map_err(|source| Rejection::BadName {
         path: child.to_path_buf(),
         source,
     })
@@ -190,10 +196,7 @@ struct Planner<'a> {
 
 impl Planner<'_> {
     /// Check `path` and add it as `name`; a directory recurses, naming each child `name/<child>`.
-    fn visit(&mut self, path: &Path, name: Option<String>) -> Result<(), Rejection> {
-        if path.components().any(|c| c == Component::ParentDir) {
-            return Err(Rejection::DotDot(path.to_path_buf()));
-        }
+    fn visit(&mut self, path: &Path, name: String) -> Result<(), Rejection> {
         let io_error = |source| Rejection::Io {
             path: path.to_path_buf(),
             source,
@@ -217,19 +220,15 @@ impl Planner<'_> {
             });
         }
         if file_type.is_file() {
-            let name = name.ok_or_else(|| Rejection::NotRegular(path.to_path_buf()))?;
             self.push(PlannedEntry::File {
                 path: path.to_path_buf(),
                 name,
             })
         } else if file_type.is_dir() {
-            // `.` or `/` given has no entry name: its contents are named relative to it.
-            if let Some(name) = &name {
-                self.push(PlannedEntry::Dir {
-                    path: path.to_path_buf(),
-                    name: name.clone(),
-                })?;
-            }
+            self.push(PlannedEntry::Dir {
+                path: path.to_path_buf(),
+                name: name.clone(),
+            })?;
             let mut children = fs::read_dir(path)
                 .map_err(io_error)?
                 .map(|entry| entry.map(|entry| entry.path()))
@@ -237,8 +236,8 @@ impl Planner<'_> {
                 .map_err(io_error)?;
             children.sort();
             for child in children {
-                let child_name = child_name(name.as_deref(), &child)?;
-                self.visit(&child, Some(child_name))?;
+                let child_name = child_name(&name, &child)?;
+                self.visit(&child, child_name)?;
             }
             Ok(())
         } else {
@@ -246,8 +245,9 @@ impl Planner<'_> {
         }
     }
 
-    /// Add an entry. The same path under the same name (a file and its directory both given) is
-    /// one entry; one path under two names, or two paths under one name, is an error.
+    /// Add an entry. The same path under the same name (one directory given twice) is one entry;
+    /// one path under two names (a file given alone and through its directory), or two paths
+    /// under one name, is an error.
     fn push(&mut self, entry: PlannedEntry) -> Result<(), Rejection> {
         if let Some(first) = self.by_path.get(entry.path())
             && first != entry.name()
@@ -321,19 +321,18 @@ mod tests {
             path
         }
 
-        /// Each argument as the CLI sends it: the typed spelling plus its absolute path.
-        fn arg(&self, given: &str) -> AddPath {
+        /// Each argument as the CLI sends it: absolute against `work/`, `..` and all.
+        fn arg(&self, typed: &str) -> AddPath {
             AddPath {
-                given: given.to_string(),
-                path: std::path::absolute(self.work().join(given))
+                path: std::path::absolute(self.work().join(typed))
                     .unwrap()
                     .display()
                     .to_string(),
             }
         }
 
-        fn plan(&self, given: &[&str]) -> Result<AddPlan, Rejection> {
-            let paths: Vec<AddPath> = given.iter().map(|g| self.arg(g)).collect();
+        fn plan(&self, typed: &[&str]) -> Result<AddPlan, Rejection> {
+            let paths: Vec<AddPath> = typed.iter().map(|t| self.arg(t)).collect();
             plan(
                 &self.archive(),
                 &paths,
@@ -352,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn names_follow_the_given_spelling_and_directories_recurse() {
+    fn a_file_is_named_by_its_file_name_and_a_directory_keeps_its_own_name() {
         let fx = Fixture::new();
         fx.write("a.txt", b"a");
         fx.write("docs/b.txt", b"b");
@@ -374,60 +373,104 @@ mod tests {
         assert_eq!(plan.cwd, fx.work());
     }
 
+    /// G1: the typed spelling never reaches the name. A nested or absolute file is its file name;
+    /// an absolute directory is its own name.
     #[test]
-    fn absolute_argument_is_stored_tar_style_even_under_the_cwd() {
+    fn nested_and_absolute_arguments_are_named_from_the_canonical_path() {
         let fx = Fixture::new();
-        let a = fx.write("sub/a.pdf", b"a");
-        let plan = fx.plan(&[&text(&a), "sub/a.pdf"]).unwrap_err();
-        // Two spellings of one file give two names for one path: a clash, never a silent pick.
-        assert!(matches!(plan, Rejection::TwoNames { .. }), "{plan}");
-
-        let plan = fx.plan(&[&text(&a)]).unwrap();
-        assert_eq!(names(&plan), vec![text(&a).trim_start_matches('/')]);
+        let a = fx.write("sub/deeper/a.pdf", b"a");
+        assert_eq!(names(&fx.plan(&[&text(&a)]).unwrap()), vec!["a.pdf"]);
+        assert_eq!(names(&fx.plan(&["sub/deeper/a.pdf"]).unwrap()), vec!["a.pdf"]);
         let plan = fx.plan(&[&text(&fx.work().join("sub"))]).unwrap();
-        let dir = text(&fx.work().join("sub"));
-        let dir = dir.trim_start_matches('/');
-        assert_eq!(names(&plan), vec![dir.to_string(), format!("{dir}/a.pdf")]);
+        assert_eq!(names(&plan), vec!["sub", "sub/deeper", "sub/deeper/a.pdf"]);
+        // Two spellings of one file are one entry: the name no longer depends on the spelling.
+        let plan = fx.plan(&[&text(&a), "sub/deeper/a.pdf"]).unwrap();
+        assert_eq!(names(&plan), vec!["a.pdf"]);
     }
 
     #[test]
-    fn dot_has_no_entry_but_its_files_do() {
+    fn dot_takes_the_directory_s_own_name() {
         let fx = Fixture::new();
         fx.write("a.txt", b"a");
         let plan = fx.plan(&["."]).unwrap();
-        assert_eq!(names(&plan), vec!["a.txt"]);
+        assert_eq!(names(&plan), vec!["work", "work/a.txt"]);
+        assert_eq!(plan.entries[0].path(), plan.cwd, "the cwd is planned, and protected");
     }
 
     #[test]
-    fn given_spelling_must_resolve_to_the_path() {
+    fn dotdot_resolves_and_is_named_by_where_it_lands() {
         let fx = Fixture::new();
-        let a = fx.write("a.txt", b"a");
-        fx.write("b.txt", b"b");
-        let paths = vec![AddPath {
-            given: "b.txt".to_string(),
-            path: text(&a),
-        }];
-        let err = plan(&fx.archive(), &paths, &text(&fx.work()), &fx.runtime()).unwrap_err();
-        assert!(matches!(err, Rejection::GivenMismatch { .. }), "{err}");
+        let notes = fx.root().join("notes.txt");
+        fs::write(&notes, b"n").unwrap();
+        let plan = fx.plan(&["../notes.txt"]).unwrap();
+        assert_eq!(names(&plan), vec!["notes.txt"]);
+        assert_eq!(plan.entries[0].path(), notes);
+        fx.write("x/a.txt", b"a");
+        assert_eq!(names(&fx.plan(&["x/../x/a.txt"]).unwrap()), vec!["a.txt"]);
     }
 
     #[test]
-    fn rejects_dotdot_symlink_and_relative_paths() {
+    fn root_has_no_name_and_is_refused() {
+        let fx = Fixture::new();
+        let err = plan(
+            &fx.archive(),
+            &[AddPath { path: "/".to_string() }],
+            &text(&fx.work()),
+            &fx.runtime(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Rejection::NoName(_)), "{err}");
+    }
+
+    #[test]
+    fn a_file_given_directly_and_through_its_directory_has_two_names() {
+        let fx = Fixture::new();
+        fx.write("docs/a.txt", b"a");
+        let err = fx.plan(&["docs/a.txt", "docs"]).unwrap_err();
+        assert!(
+            matches!(&err, Rejection::TwoNames { first, second, .. } if first == "a.txt" && second == "docs/a.txt"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn same_file_name_from_two_dirs_is_a_name_clash() {
+        let fx = Fixture::new();
+        fx.write("a/notes.txt", b"1");
+        fx.write("b/notes.txt", b"2");
+        let err = fx.plan(&["a/notes.txt", "b/notes.txt"]).unwrap_err();
+        assert!(
+            matches!(&err, Rejection::NameClash { name, .. } if name == "notes.txt"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rejects_symlink_and_relative_paths() {
         let fx = Fixture::new();
         let a = fx.write("a.txt", b"a");
-        assert!(matches!(fx.plan(&["../work/a.txt"]), Err(Rejection::DotDot(_))));
-
         symlink(&a, fx.work().join("link.txt")).unwrap();
         assert!(matches!(fx.plan(&["link.txt"]), Err(Rejection::Symlink(_))));
+        // A trailing slash does not travel, so a symlink to a directory is refused too.
+        fs::create_dir_all(fx.work().join("real")).unwrap();
+        symlink(fx.work().join("real"), fx.work().join("dirlink")).unwrap();
+        assert!(matches!(fx.plan(&["dirlink"]), Err(Rejection::Symlink(_))));
 
-        let relative = vec![AddPath {
-            given: "a.txt".into(),
-            path: "a.txt".into(),
-        }];
+        let relative = vec![AddPath { path: "a.txt".into() }];
         let err = plan(&fx.archive(), &relative, "/", &fx.runtime()).unwrap_err();
         assert!(matches!(err, Rejection::NotAbsolute(_)), "{err}");
         let err = plan(&fx.archive(), &[fx.arg("a.txt")], "work", &fx.runtime()).unwrap_err();
         assert!(matches!(err, Rejection::NotAbsolute(_)), "{err}");
+    }
+
+    #[test]
+    fn a_path_through_a_symlinked_dir_is_stored_from_its_canonical_path() {
+        let fx = Fixture::new();
+        let a = fx.write("real/a.txt", b"a");
+        symlink(fx.work().join("real"), fx.work().join("dirlink")).unwrap();
+        let plan = fx.plan(&["dirlink/a.txt"]).unwrap();
+        assert_eq!(names(&plan), vec!["a.txt"]);
+        assert_eq!(plan.entries[0].path(), a, "the source deleted is the real file");
     }
 
     #[test]
@@ -477,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_fifo_missing_path_and_name_clash() {
+    fn rejects_fifo_and_missing_path() {
         let fx = Fixture::new();
         let fifo = fx.work().join("pipe");
         assert!(
@@ -489,19 +532,9 @@ mod tests {
         );
         assert!(matches!(fx.plan(&["pipe"]), Err(Rejection::NotRegular(_))));
         assert!(matches!(fx.plan(&["nope"]), Err(Rejection::Io { .. })));
-
-        // `/<root>/f.txt` given absolute is stored as `<root>/f.txt`; the relative
-        // `<root>/f.txt` under the cwd gets the same name from a different file.
-        let outside = fx.root().join("f.txt");
-        fs::write(&outside, b"2").unwrap();
-        let root = text(&fx.root());
-        let relative = format!("{}/f.txt", root.trim_start_matches('/'));
-        fx.write(&relative, b"1");
-        let err = fx.plan(&[&relative, &text(&outside)]).unwrap_err();
-        assert!(matches!(&err, Rejection::NameClash { .. }), "{err}");
-
         // The same path twice is one entry.
-        let plan = fx.plan(&[&relative, &relative]).unwrap();
+        fx.write("f.txt", b"1");
+        let plan = fx.plan(&["f.txt", "f.txt"]).unwrap();
         assert_eq!(plan.entries.len(), 1);
     }
 }

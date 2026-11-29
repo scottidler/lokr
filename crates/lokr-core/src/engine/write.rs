@@ -100,6 +100,14 @@ pub enum NewEntry {
 }
 
 impl NewEntry {
+    /// The same input under `name`.
+    pub fn renamed(self, name: String) -> Self {
+        match self {
+            Self::File { source, .. } => Self::File { name, source },
+            Self::Dir { .. } => Self::Dir { name },
+        }
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::File { name, .. } | Self::Dir { name } => name,

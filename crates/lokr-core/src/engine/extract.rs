@@ -167,7 +167,7 @@ mod tests {
 
     use super::*;
     use crate::engine::crypto::WriteCrypto;
-    use crate::engine::{EntrySource, NewEntry, WriteHooks, add};
+    use crate::engine::{ClashRule, EntrySource, NewEntry, WriteHooks, add};
 
     const PW: &str = "extract-test-password";
 
@@ -201,6 +201,7 @@ mod tests {
             &archive,
             &key(),
             vec![file("a.txt", b"alpha"), file("d/b.txt", b"bravo"), file("d/empty", b"")],
+            ClashRule::Replace,
             &LockDir::new(&real),
             &WriteHooks::none(),
         )
@@ -209,6 +210,7 @@ mod tests {
             &archive,
             &key(),
             vec![NewEntry::Dir { name: "hollow".into() }, file("c.txt", b"charlie")],
+            ClashRule::Replace,
             &LockDir::new(&real),
             &WriteHooks::none(),
         )
@@ -274,6 +276,7 @@ mod tests {
             &archive,
             &key(),
             vec![file("a.txt", b"alpha"), file("b.txt", b"bravo")],
+            ClashRule::Replace,
             &LockDir::new(&real),
             &WriteHooks::none(),
         )
@@ -294,6 +297,7 @@ mod tests {
             &archive,
             &key(),
             vec![file("a.txt", b"alpha")],
+            ClashRule::Replace,
             &LockDir::new(&real),
             &WriteHooks::none(),
         )

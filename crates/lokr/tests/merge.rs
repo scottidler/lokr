@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use common::{Env, text};
 use lokr_core::collision::{SuffixForm, conflict_name};
 use lokr_core::digest::Sha256Digest;
-use lokr_core::engine::{self, ArchiveKey, EngineError, EntrySource, NewEntry, WriteHooks};
+use lokr_core::engine::{self, ArchiveKey, ClashRule, EngineError, EntrySource, NewEntry, WriteHooks};
 use sevenz_rust2::encoder_options::AesEncoderOptions;
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, Password, SourceReader};
 
@@ -37,7 +37,15 @@ fn file(name: &str, bytes: &[u8]) -> NewEntry {
 /// A lokr archive `name` in the work dir.
 fn make(env: &Env, name: &str, password: &str, entries: Vec<NewEntry>) -> PathBuf {
     let path = env.work().join(name);
-    engine::add(&path, &key(password), entries, &env.locks(), &WriteHooks::none()).expect("make archive");
+    engine::add(
+        &path,
+        &key(password),
+        entries,
+        ClashRule::Replace,
+        &env.locks(),
+        &WriteHooks::none(),
+    )
+    .expect("make archive");
     path
 }
 
@@ -53,6 +61,7 @@ fn merge_refuses_a_dst_under_the_runtime_dir() {
         &dst,
         &key(DST_PW),
         vec![file("b.txt", b"bravo")],
+        ClashRule::Replace,
         &env.locks(),
         &WriteHooks::none(),
     )

@@ -23,7 +23,7 @@ use lokr_core::engine::EntryInfo;
 use lokr_core::entry::{EntryNameError, normalize_entry_name};
 use thiserror::Error;
 
-/// Cap on the encoded JSON size of the removed names a reply lists. The client reads at most
+/// Cap on the encoded JSON size of the names a reply lists (rm's removed names, add's entries). The client reads at most
 /// `MAX_LINE_BYTES` (1 MiB) of a reply, so a count cannot bound the line; bytes do.
 pub const NAME_PREVIEW_BYTES: usize = 64 * 1024;
 
@@ -243,7 +243,7 @@ pub fn preview(removed: &BTreeSet<String>, cap: usize) -> (Vec<String>, u64) {
 }
 
 /// The length of `name` as a JSON string, quotes included, escaped the way serde_json escapes.
-fn json_len(name: &str) -> usize {
+pub(crate) fn json_len(name: &str) -> usize {
     2 + name
         .chars()
         .map(|c| match c {

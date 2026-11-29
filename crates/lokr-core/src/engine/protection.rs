@@ -92,7 +92,7 @@ mod tests {
     use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, SourceReader};
 
     use super::*;
-    use crate::engine::{EntrySource, NewEntry, WriteHooks, add};
+    use crate::engine::{ClashRule, EntrySource, NewEntry, WriteHooks, add};
 
     const PW: &str = "protection-test-password";
 
@@ -132,6 +132,7 @@ mod tests {
             &lokr,
             &ArchiveKey::new(PW).unwrap(),
             vec![entry],
+            ClashRule::Replace,
             &LockDir::new(&real),
             &WriteHooks::none(),
         )
