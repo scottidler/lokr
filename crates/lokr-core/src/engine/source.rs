@@ -283,6 +283,24 @@ pub(crate) fn header_inventory(archive: &Archive) -> Vec<EntryInfo> {
         .collect()
 }
 
+/// Each header entry's ordinal among the entries with data in its block, aligned with
+/// [`header_inventory`]: `None` for an entry without data. A raw copy keeps a block's entries in
+/// this order, so the inventory gate binds a raw-copied name to its source position with it.
+pub(crate) fn block_ordinals(archive: &Archive) -> Vec<Option<usize>> {
+    let mut next: BTreeMap<usize, usize> = BTreeMap::new();
+    header_inventory(archive)
+        .into_iter()
+        .map(|entry| {
+            entry.block.map(|block| {
+                let slot = next.entry(block).or_insert(0);
+                let ordinal = *slot;
+                *slot += 1;
+                ordinal
+            })
+        })
+        .collect()
+}
+
 /// The one place a block is decoded; each call is counted.
 #[derive(Debug, Default)]
 pub(crate) struct BlockDecodes {

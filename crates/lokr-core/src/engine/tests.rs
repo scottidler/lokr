@@ -235,6 +235,7 @@ fn inventory_mismatch_fails_write() {
                 &key(),
                 WriteSpec {
                     remove: BTreeSet::new(),
+                    rename: BTreeMap::new(),
                     add: vec![bytes_entry("a.txt", b"alpha")],
                 },
                 &locks,
@@ -596,6 +597,7 @@ fn write_remove_drops_entry_and_reencodes_survivors() {
     );
     let spec = WriteSpec {
         remove: ["a.txt".to_string(), "e".to_string()].into(),
+        rename: BTreeMap::new(),
         add: vec![],
     };
     let report = write(&archive, &key(), spec, &fx.locks(), &WriteHooks::none()).unwrap();
@@ -614,6 +616,7 @@ fn write_rejects_bad_specs_before_writing() {
         (
             WriteSpec {
                 remove: BTreeSet::new(),
+                rename: BTreeMap::new(),
                 add: vec![bytes_entry("a.txt", b"x")],
             },
             SpecProblem::NameExists("a.txt".into()),
@@ -621,6 +624,7 @@ fn write_rejects_bad_specs_before_writing() {
         (
             WriteSpec {
                 remove: ["nope".to_string()].into(),
+                rename: BTreeMap::new(),
                 add: vec![],
             },
             SpecProblem::RemoveMissing("nope".into()),
@@ -628,6 +632,7 @@ fn write_rejects_bad_specs_before_writing() {
         (
             WriteSpec {
                 remove: BTreeSet::new(),
+                rename: BTreeMap::new(),
                 add: vec![bytes_entry("n", b"1"), bytes_entry("n", b"2")],
             },
             SpecProblem::DuplicateName("n".into()),
@@ -707,6 +712,7 @@ fn write_refuses_a_file_and_its_child_in_one_batch() {
     let archive = fx.archive();
     let spec = WriteSpec {
         remove: BTreeSet::new(),
+        rename: BTreeMap::new(),
         add: vec![bytes_entry("a", b"1"), bytes_entry("a/b", b"2")],
     };
     assert_file_is_parent(
@@ -724,6 +730,7 @@ fn write_allows_replacing_a_file_by_a_subtree() {
     add_ok(&fx, &archive, vec![bytes_entry("a", b"one")]);
     let spec = WriteSpec {
         remove: ["a".to_string()].into(),
+        rename: BTreeMap::new(),
         add: vec![bytes_entry("a/b", b"two")],
     };
     write(&archive, &key(), spec, &fx.locks(), &WriteHooks::none()).unwrap();

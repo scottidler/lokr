@@ -12,7 +12,7 @@ use super::crypto::ArchiveKey;
 use super::error::{EngineError, SpecProblem};
 use super::hooks::WriteHooks;
 use super::lock::{LockDir, with_archive_lock};
-use super::source::{EntryInfo, open_accepted};
+use super::source::{EntryInfo, OpenArchive, open_accepted};
 use super::write::{Publish, WriteSpec, write_locked};
 use crate::entry::validate_entry_name;
 use crate::identity::archive_identity;
@@ -71,19 +71,8 @@ fn remove_locked<E>(
 where
     E: From<EngineError>,
 {
-    match fs::symlink_metadata(archive) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(EngineError::NoArchive {
-                archive: archive.to_path_buf(),
-            }
-            .into());
-        }
-        Err(e) => return Err(EngineError::io("cannot stat archive", archive, e).into()),
-    }
-    let open = open_accepted(archive, key)?;
+    let open = open_for_selection(archive, key)?;
     let entries = open.entries();
-    check_inventory(archive, &entries)?;
 
     let removed = select(&entries)?;
     log::debug!("remove: {} selected {} entries", archive.display(), removed.len());
@@ -96,7 +85,7 @@ where
     }
     let spec = WriteSpec {
         remove: removed.clone(),
-        add: Vec::new(),
+        ..WriteSpec::default()
     };
     let report = write_locked(archive, key, Some(open), spec, hooks)?;
     Ok(RemoveReport {
@@ -108,8 +97,25 @@ where
     })
 }
 
+/// The existing archive a selector picks entries of, opened under the caller's archive lock: a
+/// missing archive is [`EngineError::NoArchive`], and its inventory must pass [`check_inventory`].
+pub(super) fn open_for_selection(archive: &Path, key: &ArchiveKey) -> Result<OpenArchive, EngineError> {
+    match fs::symlink_metadata(archive) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(EngineError::NoArchive {
+                archive: archive.to_path_buf(),
+            });
+        }
+        Err(e) => return Err(EngineError::io("cannot stat archive", archive, e)),
+    }
+    let open = open_accepted(archive, key)?;
+    check_inventory(archive, &open.entries())?;
+    Ok(open)
+}
+
 /// Refuse an inventory a selector cannot address one name at a time: an invalid name, or a name
-/// held twice (removing it by name would drop both).
+/// held twice (removing or renaming it by name would act on both).
 fn check_inventory(archive: &Path, entries: &[EntryInfo]) -> Result<(), EngineError> {
     let mut seen = BTreeSet::new();
     for entry in entries {

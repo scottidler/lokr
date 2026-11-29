@@ -5,6 +5,8 @@
 //! entries are re-encoded; a block whose every entry is removed is dropped without a decode.
 //! Survivors and added files with data become one new solid block.
 //! Empty files and directories belong to no block and are pushed on their own.
+//! A rename map renames kept entries wherever they land (a raw-copied block's header names, a
+//! re-encoded survivor, an entry without data) and never decodes a block on its own.
 //!
 //! Just before the rename, the archive path must still carry the stamp the write opened it with
 //! (`stamp`); a new archive is published with `RENAME_NOREPLACE`. Either check failing is
@@ -115,12 +117,22 @@ impl NewEntry {
     }
 }
 
-/// One write: entries to remove from the archive, then entries to add. Replacing an entry is
-/// removing and adding the same name.
+/// One write: entries to remove from the archive, kept entries to rename, then entries to add.
+/// Replacing an entry is removing and adding the same name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WriteSpec {
     pub remove: BTreeSet<String>,
+    /// Old name to new name, for entries the archive holds and keeps. The inventory gate expects
+    /// each under its new name, at its source position.
+    pub rename: BTreeMap<String, String>,
     pub add: Vec<NewEntry>,
+}
+
+impl WriteSpec {
+    /// The name a kept entry `name` is written under.
+    fn renamed<'a>(&'a self, name: &'a str) -> &'a str {
+        self.rename.get(name).map_or(name, String::as_str)
+    }
 }
 
 /// Whether the rename's durability is confirmed.
@@ -190,9 +202,10 @@ pub(crate) fn write_locked(
     hooks: &WriteHooks,
 ) -> Result<WriteReport, EngineError> {
     log::debug!(
-        "write: {} remove={} add={} existing={}",
+        "write: {} remove={} rename={} add={} existing={}",
         archive.display(),
         spec.remove.len(),
+        spec.rename.len(),
         spec.add.len(),
         existing.is_some()
     );
@@ -271,6 +284,23 @@ fn validate_spec(archive: &Path, existing: Option<&OpenArchive>, spec: &WriteSpe
     if let Some(missing) = spec.remove.iter().find(|name| !present.contains(*name)) {
         return Err(problem(SpecProblem::RemoveMissing(missing.clone())));
     }
+    for (old, new) in &spec.rename {
+        if !present.contains(old) {
+            return Err(problem(SpecProblem::RenameMissing(old.clone())));
+        }
+        if spec.remove.contains(old) {
+            return Err(problem(SpecProblem::RenameRemoved(old.clone())));
+        }
+        validate_entry_name(new)?;
+    }
+    // The kept entries under the names they are written with: two landing on one name is refused.
+    let mut kept = BTreeSet::new();
+    for name in present.iter().filter(|name| !spec.remove.contains(*name)) {
+        let renamed = spec.renamed(name);
+        if !kept.insert(renamed) {
+            return Err(problem(SpecProblem::NameExists(renamed.to_string())));
+        }
+    }
     let mut adding = BTreeSet::new();
     for entry in &spec.add {
         let name = entry.name();
@@ -278,7 +308,7 @@ fn validate_spec(archive: &Path, existing: Option<&OpenArchive>, spec: &WriteSpe
         if !adding.insert(name) {
             return Err(problem(SpecProblem::DuplicateName(name.to_string())));
         }
-        if present.contains(name) && !spec.remove.contains(name) {
+        if kept.contains(name) {
             return Err(problem(SpecProblem::NameExists(name.to_string())));
         }
     }
@@ -295,7 +325,7 @@ fn check_tree_extractable(existing: Option<&OpenArchive>, spec: &WriteSpec) -> R
         .unwrap_or_default()
         .into_iter()
         .filter(|entry| !spec.remove.contains(&entry.name))
-        .map(|entry| (entry.name, entry.kind != EntryKind::Dir));
+        .map(|entry| (spec.renamed(&entry.name).to_string(), entry.kind != EntryKind::Dir));
     let added = spec
         .add
         .iter()
@@ -325,7 +355,9 @@ struct Pending {
 /// Write the temp archive, fsync it, and run the inventory gate on it.
 ///
 /// The expected set is built from the source header and the spec, not from what is pushed, so an
-/// entry the push steps drop is caught by the gate as missing.
+/// entry the push steps drop is caught by the gate as missing. A kept entry is expected under its
+/// new name; a raw-copied one also at its source position, read from the source header and not
+/// from the rename closure.
 fn build_verified(
     archive: &Path,
     temp: &Path,
@@ -372,6 +404,7 @@ fn build_verified(
     if let Some(open) = existing.as_deref_mut() {
         let (source_archive, source_file, password) = open.parts_mut();
         let inventory = source::header_inventory(source_archive);
+        let ordinals = source::block_ordinals(source_archive);
         let plan = BlockPlan::of(&inventory, &spec.remove);
         dropped_blocks = plan.dropped.len();
         let decoded_blocks = plan.decoded;
@@ -379,9 +412,13 @@ fn build_verified(
         for block in (0..source_archive.blocks.len()).filter(|b| !plan.touched.contains(b)) {
             raw_block_of.insert(block, expected.push_raw_block(block));
         }
-        for entry in inventory.iter().filter(|entry| !spec.remove.contains(&entry.name)) {
-            match entry.block {
-                Some(block) => {
+        for (entry, ordinal) in inventory.iter().zip(&ordinals) {
+            if spec.remove.contains(&entry.name) {
+                continue;
+            }
+            let name = spec.renamed(&entry.name);
+            match (entry.block, ordinal) {
+                (Some(block), Some(ordinal)) => {
                     if let Some(new_block) = raw_block_of.get(&block) {
                         let crc32 = entry
                             .crc32
@@ -389,11 +426,12 @@ fn build_verified(
                         let content = ExpectedContent::Raw {
                             crc32,
                             block: *new_block,
+                            ordinal: *ordinal,
                         };
-                        expect(&mut expected, &entry.name, EntryKind::File, entry.size, content)?;
+                        expect(&mut expected, name, EntryKind::File, entry.size, content)?;
                     }
                 }
-                None => expect(&mut expected, &entry.name, entry.kind, 0, ExpectedContent::NoData)?,
+                _ => expect(&mut expected, name, entry.kind, 0, ExpectedContent::NoData)?,
             }
         }
 
@@ -405,7 +443,9 @@ fn build_verified(
             }
             if !decoded_blocks.contains(&block) {
                 writer
-                    .push_raw_block(source_archive, block, source_file, |entry| hooks.raw_name(entry.name()))
+                    .push_raw_block(source_archive, block, source_file, |entry| {
+                        hooks.raw_name(spec.renamed(entry.name()))
+                    })
                     .map_err(encode)?;
                 continue;
             }
@@ -431,11 +471,13 @@ fn build_verified(
             if !in_decoded_block || spec.remove.contains(&entry.name) {
                 continue;
             }
-            let (archive_entry, bytes) = survivors
+            let (mut archive_entry, bytes) = survivors
                 .remove(&entry.name)
                 .ok_or_else(|| mismatch(InventoryMismatch::NotDecoded(entry.name.clone())))?;
+            let name = spec.renamed(&entry.name);
             let content = ExpectedContent::Encoded(Sha256Digest::of(&bytes));
-            expect(&mut expected, &entry.name, EntryKind::File, bytes.len() as u64, content)?;
+            expect(&mut expected, name, EntryKind::File, bytes.len() as u64, content)?;
+            archive_entry.name = name.to_string();
             pending.push(Pending {
                 entry: archive_entry,
                 reader: Box::new(Cursor::new(bytes)),
@@ -443,7 +485,10 @@ fn build_verified(
         }
         for entry in &source_archive.files {
             if !entry.has_stream() && !spec.remove.contains(entry.name()) {
-                no_data.push(entry.clone());
+                no_data.push(ArchiveEntry {
+                    name: spec.renamed(entry.name()).to_string(),
+                    ..entry.clone()
+                });
             }
         }
     }

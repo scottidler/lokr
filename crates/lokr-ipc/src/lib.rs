@@ -82,6 +82,19 @@ pub enum Request {
         /// The output directory, canonicalized by the client.
         dir: String,
     },
+    /// Rename entries, `mv` style, without decoding a block. When `to` ends in `/` or names a
+    /// directory of the archive, each `from` moves into it under its last segment; otherwise there
+    /// is exactly one `from`, renamed to `to`. A directory takes its subtree, and missing parent
+    /// directories are created as directory entries. Refused before any write: a target that
+    /// exists, `from == to`, a directory moved into itself, two sources on one target, and a live
+    /// checkout of the archive.
+    Move {
+        archive: String,
+        /// Entry names as typed; the daemon normalizes and matches them literally.
+        from: Vec<String>,
+        /// As typed: a trailing `/` is read before normalization strips it.
+        to: String,
+    },
     /// Drop cached keys and mark their identities locked, so no sibling's key re-opens them by
     /// probing until an unlock. Exactly one of `archive` and `all` is set.
     Lock {
@@ -142,6 +155,12 @@ impl fmt::Debug for Request {
                 .field("archive", archive)
                 .field("names", names)
                 .field("dir", dir)
+                .finish(),
+            Request::Move { archive, from, to } => f
+                .debug_struct("Move")
+                .field("archive", archive)
+                .field("from", from)
+                .field("to", to)
                 .finish(),
             Request::Lock { archive, all } => f
                 .debug_struct("Lock")
@@ -223,6 +242,14 @@ pub enum OpResult {
         /// Written paths past the cap, not listed.
         more: u64,
     },
+    Moved {
+        /// Entries renamed: every entry of each moved subtree.
+        moved: u64,
+        /// Old and new name of each, sorted by old name, up to a cap on their encoded size.
+        entries: Vec<MovedEntry>,
+        /// Renamed entries past the cap, not listed.
+        more: u64,
+    },
     Locked {
         /// The identities locked, sorted: the one named, or every one whose key `--all` dropped
         /// (empty when nothing was cached).
@@ -245,6 +272,13 @@ pub struct ListedEntry {
 pub enum ListedKind {
     File,
     Dir,
+}
+
+/// One entry `mv` renamed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MovedEntry {
+    pub from: String,
+    pub to: String,
 }
 
 /// An entry name `add` reports, so the user sees the name to use with `rm`.

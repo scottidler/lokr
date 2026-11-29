@@ -1,6 +1,9 @@
 //! The inventory gate: the proof required before any source is deleted. The expected set has one
 //! `(name, kind, size, digest)` per entry. Raw-copied entries carry the source header's CRC32 and
-//! must sit in the raw-copied block they came from; added and re-encoded entries carry the
+//! must sit in the raw-copied block they came from, at the same ordinal inside it as in the
+//! source: a raw copy keeps a block's entry order, so a name bound to another entry of its block
+//! (a rename map misapplied, even between two entries of equal size and CRC32) is caught by its
+//! position. Added and re-encoded entries carry the
 //! SHA-256 taken while reading their sources and must sit in the new block, which is decoded in
 //! full. Raw-copied blocks are proven byte-identical by hashing their packed streams, without a
 //! decode. Any difference fails the write.
@@ -19,8 +22,9 @@ use crate::digest::Sha256Digest;
 /// What an expected entry's content must match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExpectedContent {
-    /// Raw-copied: the source header's CRC32, in this block of the new archive.
-    Raw { crc32: u32, block: usize },
+    /// Raw-copied: the source header's CRC32, in this block of the new archive, at this ordinal
+    /// among the block's entries with data (the entry's ordinal in its source block).
+    Raw { crc32: u32, block: usize, ordinal: usize },
     /// Added or re-encoded: SHA-256 of the bytes fed to the encoder, in the new block.
     Encoded(Sha256Digest),
     /// A directory or an empty file.
@@ -95,6 +99,12 @@ pub enum InventoryMismatch {
         expected: Option<usize>,
         actual: Option<usize>,
     },
+    #[error("entry {name:?} is entry {actual:?} of its block, expected entry {expected}")]
+    WrongPosition {
+        name: String,
+        expected: usize,
+        actual: Option<usize>,
+    },
     #[error("entry {name:?} has SHA-256 {actual}, expected {expected}")]
     Sha256Differs {
         name: String,
@@ -164,8 +174,9 @@ pub(crate) fn verify(
     }
 
     let new_block = expected.has_new_block.then_some(expected.raw_blocks.len());
+    let ordinals = source::block_ordinals(written.archive());
     let mut seen = BTreeSet::new();
-    for entry in source::header_inventory(written.archive()) {
+    for (entry, ordinal) in source::header_inventory(written.archive()).into_iter().zip(ordinals) {
         if !seen.insert(entry.name.clone()) {
             return Err(fail(InventoryMismatch::DuplicateName(entry.name)));
         }
@@ -187,8 +198,8 @@ pub(crate) fn verify(
                 actual: entry.size,
             }));
         }
-        let want_block = match want.content {
-            ExpectedContent::Raw { crc32, block } => {
+        let (want_block, want_ordinal) = match want.content {
+            ExpectedContent::Raw { crc32, block, ordinal } => {
                 if entry.crc32 != Some(crc32) {
                     return Err(fail(InventoryMismatch::Crc32Differs {
                         name: entry.name,
@@ -196,16 +207,25 @@ pub(crate) fn verify(
                         actual: Crc32Display(entry.crc32),
                     }));
                 }
-                Some(block)
+                (Some(block), Some(ordinal))
             }
-            ExpectedContent::Encoded(_) => new_block,
-            ExpectedContent::NoData => None,
+            ExpectedContent::Encoded(_) => (new_block, None),
+            ExpectedContent::NoData => (None, None),
         };
         if entry.block != want_block {
             return Err(fail(InventoryMismatch::WrongBlock {
                 name: entry.name,
                 expected: want_block,
                 actual: entry.block,
+            }));
+        }
+        if let Some(expected) = want_ordinal
+            && ordinal != Some(expected)
+        {
+            return Err(fail(InventoryMismatch::WrongPosition {
+                name: entry.name,
+                expected,
+                actual: ordinal,
             }));
         }
     }

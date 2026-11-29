@@ -1,8 +1,8 @@
 //! The archive engine over sevenz-rust2: open with a password, list, stream-hash entries, the
 //! archive policy, append a batch as one solid block with raw copy of existing blocks, replace
 //! entries, and the inventory gate, all behind an atomic, locked write; plus extract, the
-//! selective `get`, the checkout write-back, the merge of one archive into another, and the
-//! removal of selected entries.
+//! selective `get`, the checkout write-back, the merge of one archive into another, the
+//! removal of selected entries, and the renaming of entries without a decode.
 
 mod add;
 mod crypto;
@@ -15,6 +15,7 @@ mod lock;
 mod merge;
 mod protection;
 mod remove;
+mod rename;
 mod source;
 mod stamp;
 mod write;
@@ -31,6 +32,7 @@ pub use lock::{LockDir, with_archive_lock};
 pub use merge::{MergeAction, MergeItem, MergeReport, merge};
 pub use protection::{Protection, check_block_password, protection};
 pub use remove::{RemoveReport, remove};
+pub use rename::{RenamePlan, RenameReport, rename};
 pub use source::{
     EntryInfo, EntryKind, HashedEntries, OpenArchive, check_policy, header_is_encrypted, open, open_accepted,
 };

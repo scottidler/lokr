@@ -1,4 +1,4 @@
-//! The operands of `rm` and `get`, the entry names they select, and where `get` writes them.
+//! The operands of `rm`, `get` and `mv`, the entry names they select, and where `get` writes them.
 //!
 //! - Classification is syntactic: without `--glob` every operand is a literal name (`*`, `?` and
 //!   `[` are ordinary characters); with `--glob` (rm only) every operand is a glob pattern. What
@@ -200,6 +200,20 @@ impl Operands {
         Ok(removed)
     }
 
+    /// Each operand with the path it selects, in the order given: `mv`'s sources. Parsed without
+    /// `--glob`, an operand selects exactly one path; the first that selects nothing is an error.
+    pub fn paths(&self, archive: &Path, entries: &[EntryInfo]) -> Result<Vec<(String, String)>, NoMatch> {
+        let names: BTreeSet<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        let paths = selectable_paths(&names);
+        let mut out = Vec::with_capacity(self.operands.len());
+        for operand in &self.operands {
+            for path in self.selected_paths(archive, operand, &paths)? {
+                out.push((operand.typed.clone(), path.to_string()));
+            }
+        }
+        Ok(out)
+    }
+
     /// `get`'s placements, the `cp -r` layout: each selected path's subtree lands under the
     /// path's last segment, so `trip/x.jpg` is written to `x.jpg`, `trip/sub/y.jpg` (operand
     /// `trip/sub`) to `sub/y.jpg`, and `trip/sub/y.jpg` (operand `trip`) to `trip/sub/y.jpg`. Two
@@ -289,7 +303,7 @@ impl Operands {
 }
 
 /// Why `normalize_entry_name` refused an operand, without repeating the operand.
-fn name_reason(error: &EntryNameError) -> String {
+pub(crate) fn name_reason(error: &EntryNameError) -> String {
     match error {
         EntryNameError::DotDot(_) => "it has a `..` segment".to_string(),
         EntryNameError::Empty(_) => "it is empty after normalization".to_string(),
@@ -348,7 +362,7 @@ fn glob_matches(segments: &[Segment], path: &[&str]) -> bool {
 }
 
 /// `P`: every entry name plus each proper prefix of one that ends before a `/`.
-fn selectable_paths<'a>(names: &BTreeSet<&'a str>) -> BTreeSet<&'a str> {
+pub(crate) fn selectable_paths<'a>(names: &BTreeSet<&'a str>) -> BTreeSet<&'a str> {
     let mut paths = BTreeSet::new();
     for name in names {
         paths.insert(*name);
@@ -361,7 +375,7 @@ fn selectable_paths<'a>(names: &BTreeSet<&'a str>) -> BTreeSet<&'a str> {
 
 /// The entry `path`, if there is one, and every entry under `path/`. Slash-bounded: `docs` never
 /// takes `docs2/x`.
-fn subtree<'a>(names: &BTreeSet<&'a str>, path: &str) -> Vec<&'a str> {
+pub(crate) fn subtree<'a>(names: &BTreeSet<&'a str>, path: &str) -> Vec<&'a str> {
     let prefix = format!("{path}/");
     let under = names
         .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))

@@ -157,6 +157,10 @@ pub enum SpecProblem {
     NameExists(String),
     #[error("entry {0:?} is to be removed but is not in the archive")]
     RemoveMissing(String),
+    #[error("entry {0:?} is to be renamed but is not in the archive")]
+    RenameMissing(String),
+    #[error("entry {0:?} is to be both removed and renamed")]
+    RenameRemoved(String),
     #[error("directory entry {0:?} would land on a file of the same name; remove or rename one of them first")]
     DirOverFile(String),
     /// `add` without `--replace`: the file stays unless the user says to replace it.

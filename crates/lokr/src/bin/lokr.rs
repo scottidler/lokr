@@ -77,6 +77,18 @@ enum Command {
         #[arg(long)]
         glob: bool,
     },
+    /// Rename or move entries inside an archive, as mv does; no block is decoded
+    Mv {
+        archive: PathBuf,
+        /// Entry names or directory paths, taken literally, as `lokr ls` prints them; a directory
+        /// takes its subtree
+        #[arg(required = true, value_name = "FROM")]
+        from: Vec<String>,
+        /// The new name, or a directory to move into: a trailing / or an existing directory moves
+        /// each FROM into it under its last segment
+        #[arg(value_name = "TO")]
+        to: String,
+    },
     /// Hand the daemon the password for an archive without doing an operation
     Unlock { archive: PathBuf },
     /// Drop an archive's cached key now; it needs `lokr unlock` again, even when another archive
@@ -137,6 +149,7 @@ impl Command {
             Command::Checkin { .. } => "checkin",
             Command::Merge { .. } => "merge",
             Command::Rm { .. } => "rm",
+            Command::Mv { .. } => "mv",
             Command::Unlock { .. } => "unlock",
             Command::Lock { .. } => "lock",
             Command::Ls { .. } => "ls",
@@ -218,6 +231,11 @@ fn run() -> Result<()> {
             let mut transport = transport()?;
             let mut passwords = password_source(cli.password_stdin)?;
             cmd_rm(&mut transport, passwords.as_mut(), archive, names, *glob)
+        }
+        Command::Mv { archive, from, to } => {
+            let mut transport = transport()?;
+            let mut passwords = password_source(cli.password_stdin)?;
+            cmd_mv(&mut transport, passwords.as_mut(), archive, from, to)
         }
     }
 }
@@ -455,6 +473,30 @@ fn cmd_rm(
             Ok(())
         }
         other => bail!("unexpected response to rm: {other:?}"),
+    }
+}
+
+/// Operands go out as typed, `TO`'s trailing `/` included: the daemon reads it before it
+/// normalizes. Each renamed entry is listed as `old -> new`.
+fn cmd_mv(
+    transport: &mut dyn Transport,
+    passwords: &mut dyn PasswordSource,
+    archive: &Path,
+    from: &[String],
+    to: &str,
+) -> Result<()> {
+    let archive = identity(archive)?;
+    let request = Request::Move {
+        archive: utf8(&archive)?,
+        from: from.to_vec(),
+        to: to.to_string(),
+    };
+    match client::request_with_password(transport, passwords, &request)? {
+        OpResult::Moved { moved, entries, more } => {
+            print!("{}", lokr::moved::render(&shown(&archive), moved, &entries, more));
+            Ok(())
+        }
+        other => bail!("unexpected response to mv: {other:?}"),
     }
 }
 
@@ -769,6 +811,19 @@ mod tests {
             render_locked(&["/srv/a.7z".to_string(), "/srv/b.7z".to_string()]),
             "locked /srv/a.7z\nlocked /srv/b.7z\n"
         );
+    }
+
+    #[test]
+    fn mv_takes_one_or_more_sources_and_a_target() {
+        let Command::Mv { from, to, .. } = Cli::try_parse_from(["lokr", "mv", "b.7z", "a", "b", "dir/"])
+            .expect("parse")
+            .command
+        else {
+            panic!("not mv");
+        };
+        assert_eq!((from, to.as_str()), (vec!["a".to_string(), "b".to_string()], "dir/"));
+        assert!(Cli::try_parse_from(["lokr", "mv", "b.7z", "a"]).is_err());
+        assert!(Cli::try_parse_from(["lokr", "mv", "b.7z"]).is_err());
     }
 
     #[test]

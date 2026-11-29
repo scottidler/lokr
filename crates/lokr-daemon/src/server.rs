@@ -6,7 +6,7 @@
 //!   read into one zeroed, never-reallocated `Zeroizing` buffer, because an `Unlock` line holds a
 //!   password.
 //! - Every connection is its own task, and archive work (the KDF of `Unlock`, key probing, `add`,
-//!   `checkout`, `checkin`, `merge`, `rm`, `ls`, `get`, `lock`, and hashing checkouts for `status`) runs
+//!   `checkout`, `checkin`, `merge`, `rm`, `mv`, `ls`, `get`, `lock`, and hashing checkouts for `status`) runs
 //!   on a blocking worker, so the accept loop and `status` answer during a long operation.
 //! - Every `Response::Error` is logged at warn with the request kind and its archive (or
 //!   checkout id), never a password: a failed operation leaves a line in the daemon log.
@@ -38,6 +38,7 @@ use crate::custody::{self, KeyResolution, SourceKey, lock_keys};
 use crate::destination::check_archive_destination;
 use crate::get::{Watched, check_unwatched};
 use crate::keystore::KeyStore;
+use crate::mv::{self, MoveOperands};
 use crate::peer::PeerCredentials;
 use crate::remove::{NAME_PREVIEW_BYTES, list_preview, preview};
 use crate::seams::AddSeams;
@@ -251,6 +252,9 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Response {
         Request::Remove { archive, names, glob } => {
             on_worker(daemon, move |daemon| remove(daemon, &archive, &names, glob)).await
         }
+        Request::Move { archive, from, to } => {
+            on_worker(daemon, move |daemon| move_entries(daemon, &archive, &from, &to)).await
+        }
         Request::List { archive } => on_worker(daemon, move |daemon| list(daemon, &archive)).await,
         Request::Get { archive, names, dir } => {
             on_worker(daemon, move |daemon| get(daemon, &archive, &names, Path::new(&dir))).await
@@ -274,6 +278,7 @@ pub fn request_subject(request: &Request) -> String {
         Request::Checkin { id_or_archive } => format!("checkin {id_or_archive}"),
         Request::Merge { src, dst } => format!("merge {src} into {dst}"),
         Request::Remove { archive, .. } => format!("rm {archive}"),
+        Request::Move { archive, .. } => format!("mv {archive}"),
         Request::List { archive } => format!("ls {archive}"),
         Request::Get { archive, .. } => format!("get {archive}"),
         Request::Lock {
@@ -579,6 +584,64 @@ fn remove(daemon: &Daemon, archive: &str, names: &[String], glob: bool) -> Resul
         result: OpResult::Removed {
             removed: u64::try_from(report.removed.len()).unwrap_or(u64::MAX),
             names: listed,
+            more,
+        },
+    })
+}
+
+/// `mv` in `rm`'s shape: everything that can fail without a key fails first (a bad destination, a
+/// refused operand, a missing archive, a plaintext header), then the key. Then, under the archive
+/// lock, the live-checkout check and the plan, then the write, which renames without a decode.
+fn move_entries(daemon: &Daemon, archive: &str, from: &[String], to: &str) -> Result<Response> {
+    let identity = custody::identity_of(archive)?;
+    check_archive_destination(&identity, &daemon.runtime_dir)?;
+    if from.is_empty() {
+        bail!("mv needs at least one entry to move");
+    }
+    let operands = MoveOperands::parse(from, to)?;
+    if !identity.is_file() {
+        bail!("no archive at {}", shown(&identity));
+    }
+    if !engine::header_is_encrypted(&identity)? {
+        bail!("{} has a plaintext header; lokr does not write to it", shown(&identity));
+    }
+    let key = match custody::resolve_key(&daemon.keys, &identity)? {
+        KeyResolution::Ready(key) => key,
+        KeyResolution::NeedPassword { create } => {
+            return Ok(Response::NeedPassword {
+                archive: identity.display().to_string(),
+                create,
+            });
+        }
+    };
+    let plan = |entries: &[engine::EntryInfo]| -> Result<engine::RenamePlan> {
+        let live = daemon.checkouts.live_of(&identity)?;
+        if !live.is_empty() {
+            bail!(
+                "{} has a live checkout ({}); check it in first",
+                shown(&identity),
+                live.join(", ")
+            );
+        }
+        Ok(operands.plan(&identity, entries)?)
+    };
+    let report = engine::rename(&identity, &key, plan, &daemon.locks()?, &WriteHooks::none())?;
+    if let Publish::PublishedUncertain { error } = &report.publish {
+        bail!("archive written, durability not confirmed: {error}");
+    }
+    log::info!(
+        "move: {}: renamed {}, created {} dirs ({} decoded, {} raw-copied blocks)",
+        identity.display(),
+        report.renamed.len(),
+        report.dirs.len(),
+        report.source_blocks_decoded,
+        report.raw_copied_blocks
+    );
+    let (entries, more) = mv::preview(&report.renamed, NAME_PREVIEW_BYTES)?;
+    Ok(Response::Ok {
+        result: OpResult::Moved {
+            moved: u64::try_from(report.renamed.len()).unwrap_or(u64::MAX),
+            entries,
             more,
         },
     })

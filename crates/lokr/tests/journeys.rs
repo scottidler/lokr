@@ -1,7 +1,7 @@
 //! User journeys: a person's day with lokr, driven only through the `lokr` binary against a real
 //! `lokr-daemon`, on small files. Each journey is the bar for done of the features it walks:
 //! file-name entries, `ls`, `get`, checkout reuse and checkin by archive, honest watch state, the
-//! no-daemon message after a restart, and the errors a mistake gets. Every daemon is owned by the
+//! no-daemon message after a restart, the errors a mistake gets, and reorganizing with `mv`. Every daemon is owned by the
 //! [`common::Daemon`] drop guard; run with `--test-threads=1`, as `otto ci` does.
 
 mod common;
@@ -412,5 +412,57 @@ fn journey_6_paths_under_home_read_with_a_tilde_and_scripts_get_canonical_paths(
             env.work().join("side.7z").display()
         )
     );
+    drop(daemon);
+}
+
+/// Reorganize an archive: move a folder into a new year folder, rename one photo, and get it back
+/// out byte for byte under its new name. The old names are gone from `ls`.
+#[test]
+fn journey_7_reorganize_with_mv() {
+    let env = Env::new();
+    let trip = env.root().join("pictures/trip");
+    let first = photo(7, 32 * 1024);
+    write(&trip.join("IMG_0001.jpg"), &first);
+    write(&trip.join("IMG_0002.jpg"), &photo(8, 16 * 1024));
+    let daemon = env.start_daemon();
+    let trip_arg = trip.display().to_string();
+    ok(
+        "add folder",
+        env.lokr(&["--password-stdin", "add", "box.7z", &trip_arg], &new_archive()),
+    );
+
+    let out = ok("mv into a year", env.lokr(&["mv", "box.7z", "trip", "2024/"], ""));
+    assert!(out.starts_with("~/work/box.7z: moved 3\n"), "{out}");
+    assert!(out.contains("  trip/IMG_0001.jpg -> 2024/trip/IMG_0001.jpg\n"), "{out}");
+    let out = ok(
+        "mv rename",
+        env.lokr(&["mv", "box.7z", "2024/trip/IMG_0001.jpg", "2024/trip/beach.jpg"], ""),
+    );
+    assert_eq!(
+        out,
+        "~/work/box.7z: moved 1\n  2024/trip/IMG_0001.jpg -> 2024/trip/beach.jpg\n"
+    );
+    assert_eq!(
+        ls(&env, "box.7z"),
+        ["2024", "2024/trip", "2024/trip/IMG_0002.jpg", "2024/trip/beach.jpg"]
+    );
+
+    let err = failed(
+        "mv onto a taken name",
+        &env.lokr(&["mv", "box.7z", "2024/trip/beach.jpg", "2024/trip/IMG_0002.jpg"], ""),
+    );
+    assert_eq!(
+        err,
+        "Error: 2024/trip/IMG_0002.jpg already exists in ~/work/box.7z; nothing was moved\n"
+    );
+
+    let dest = env.work().join("out");
+    fs::create_dir(&dest).expect("mkdir out");
+    let dest_arg = dest.display().to_string();
+    ok(
+        "get renamed",
+        env.lokr(&["get", "-o", &dest_arg, "box.7z", "2024/trip/beach.jpg"], ""),
+    );
+    assert_eq!(fs::read(dest.join("beach.jpg")).expect("read beach.jpg"), first);
     drop(daemon);
 }

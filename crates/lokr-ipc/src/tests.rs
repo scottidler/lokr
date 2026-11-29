@@ -408,3 +408,37 @@ fn checkout_ids_are_eight_lowercase_hex_digits() {
         assert!(!is_checkout_id(bad), "{bad}");
     }
 }
+
+#[test]
+fn move_round_trips_and_its_wire_shape_is_tagged() {
+    let request = Request::Move {
+        archive: "/a.7z".into(),
+        from: vec!["trip/a.jpg".into(), "notes".into()],
+        to: "2024/".into(),
+    };
+    roundtrip_request(request.clone());
+    assert_eq!(
+        format!("{request:?}"),
+        r#"Move { archive: "/a.7z", from: ["trip/a.jpg", "notes"], to: "2024/" }"#
+    );
+    assert_eq!(
+        encode_line(request).unwrap(),
+        "{\"version\":1,\"type\":\"move\",\"archive\":\"/a.7z\",\"from\":[\"trip/a.jpg\",\"notes\"],\"to\":\"2024/\"}\n"
+    );
+    let moved = Response::Ok {
+        result: OpResult::Moved {
+            moved: 2,
+            entries: vec![MovedEntry {
+                from: "trip/a.jpg".into(),
+                to: "2024/a.jpg".into(),
+            }],
+            more: 1,
+        },
+    };
+    roundtrip_response(moved.clone());
+    assert!(
+        encode_line(moved).unwrap().contains(
+            r#""result":{"op":"moved","moved":2,"entries":[{"from":"trip/a.jpg","to":"2024/a.jpg"}],"more":1}"#
+        )
+    );
+}

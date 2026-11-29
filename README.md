@@ -35,6 +35,7 @@ lokr checkout <ARCHIVE> [--for <DURATION>]
 lokr checkin <ID|ARCHIVE>
 lokr merge <SRC> <DST>
 lokr rm [--glob] <ARCHIVE> <NAME|PATTERN>...
+lokr mv <ARCHIVE> <FROM>... <TO>
 lokr unlock <ARCHIVE>
 lokr lock <ARCHIVE> | --all
 lokr status [--format yaml|json]
@@ -119,6 +120,8 @@ An archive has at most one live checkout. A second `lokr checkout` of the same a
 - Prints `<archive>: removed N` and the removed names, up to 64 KiB of them, then `... and M more`.
 - Removing the last entry leaves a valid empty archive; the archive file is never deleted.
 - No secure erase. The old archive's encrypted bytes stay in free space until overwritten, same as deleted sources.
+
+**mv.** Renames or moves entries inside an archive, as `mv` does, without decoding a block: only the header names change, and the verify-after-write gate checks every entry against its source position. When `TO` ends in `/` or names a directory of the archive, each `FROM` moves into it under its last segment (`lokr mv box.7z trip/a.jpg 2024/` gives `2024/a.jpg`); otherwise there is one `FROM`, renamed to `TO`. A directory takes its subtree, and missing parent directories are created. Refused before any write: a target that already exists, `FROM` equal to its target, a directory moved into itself, two sources landing on one target, overlapping sources (`a` and `a/b`), and a live checkout. Prints `<archive>: moved N` and one `<old> -> <new>` line per entry, up to 64 KiB of them.
 
 **unlock.** Hands the daemon a key without doing an operation. This is how a watch archive gets its key. It also works for an archive that does not exist yet: the key is cached and used when the archive is created. A missing archive prints `unlocked <archive> (new: the first add creates it with this password)`, and `--password-stdin` reads its password twice (two lines that must match).
 

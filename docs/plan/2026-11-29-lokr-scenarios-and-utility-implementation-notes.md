@@ -119,3 +119,29 @@
 
 ### Open questions
 - None.
+
+## Phase 7: `lokr mv`
+### Design decisions
+- `WriteSpec.rename: BTreeMap<String, String>` (`crates/lokr-core/src/engine/write.rs`), applied through `WriteSpec::renamed` at every place a kept entry is written: the `push_raw_block` rename closure (rename first, then the `hooks.raw_name` seam), a decoded survivor's `ArchiveEntry.name`, and each no-data entry. The expected inventory is keyed on the new name. A rename never touches `BlockPlan`, so it decodes no block on its own; beside a remove, a renamed survivor of a decoded block is re-encoded under its new name.
+- `validate_spec` checks the post-rename tree: a rename of a name the archive lacks is `SpecProblem::RenameMissing`, of a removed name `RenameRemoved`, an invalid new name is the `EntryName` error, two kept entries landing on one name or an added name landing on a kept one is `NameExists`, and `check_tree_extractable` runs on post-rename names.
+- Source position: `ExpectedContent::Raw` gains `ordinal`, the entry's index among the data entries of its source block, from `source::block_ordinals` over the source header (not from the rename closure). `inventory::verify` computes the same ordinals over the temp archive's header and fails with the new `InventoryMismatch::WrongPosition` after the CRC32 and block checks. Re-encoded and added entries keep their SHA-256 check and get no ordinal.
+- `engine::rename` (`crates/lokr-core/src/engine/rename.rs`) is `rm`'s shape: under the archive lock, `remove::open_for_selection` (factored out of `remove_locked`: no archive is `NoArchive`, then `open_accepted`, then `check_inventory`), then the caller's planner on the inventory, then `write_locked` with the renames plus a `NewEntry::Dir` per missing parent. An empty plan is `NothingSelected`.
+- The `mv` semantics live in the daemon, `crates/lokr-daemon/src/mv.rs` `MoveOperands`: `parse` reads `TO`'s trailing `/` before `normalize_entry_name`, and `FROM` goes through `select::Operands::parse(.., false)`, so a source matches as `rm`'s literal does, with the same `did you mean` hint (new `Operands::paths`, plus `selectable_paths`, `subtree` and `name_reason` made `pub(crate)`). `plan` then: refuses overlapping sources, decides into-dir mode (`TO/` or `TO` naming a dir, explicit or implicit), refuses several sources without a dir target, a source equal to its target, a dir into its own subtree, two sources on one target, and a target that is any path of the unmoved entries; it renames every entry of each subtree and creates each target ancestor that no unmoved entry provides.
+- `Request::Move { archive, from, to }`, `OpResult::Moved { moved, entries: Vec<MovedEntry>, more }`, with `mv::preview` cutting the pairs to `NAME_PREVIEW_BYTES` of encoded JSON, as `list_preview` does. The server's `move_entries` follows `remove`: destination, operands, missing archive and plaintext header fail before the key; the live-checkout refusal runs inside the planner, under the archive lock.
+- CLI `lokr mv <ARCHIVE> <FROM>... <TO>`; output via `lokr::moved::render`, names escaped with `removed::escape_control`, the archive through `shown`.
+- A journey step (`journey_7_reorganize_with_mv` in `crates/lokr/tests/journeys.rs`), per the repo's rule that a user-visible feature gets one. README gets the usage line and a short **mv.** paragraph; the full pass is Phase 11.
+
+### Deviations
+- Output is `<archive>: moved N` rather than the doc's bare `moved N`, to match `rm`'s `<archive>: removed N` and carry the `~` archive path; the `  <old> -> <new>` lines are as specified.
+- "Names an existing dir entry" also counts an implicit dir (a prefix of entry names with no dir entry of its own): archives built by older adds or by other tools often have none, and moving a file "into" such a prefix with a rename would otherwise fail as a target that exists.
+- Only raw-copied entries carry a position; the doc says each expected entry does. A re-encoded or added entry is bound to its bytes by SHA-256, which a name swap cannot pass, so an ordinal there would add nothing.
+- The equal-CRC swap test forges the CRC32 collision (`with_crc` in `engine/rename/tests.rs` runs the last 4 CRC steps backwards), so the two entries hold different bytes; identical bytes would make the swap harmless and prove nothing.
+- Missing parent dirs are created as dir entries for every ancestor of a target that no unmoved entry provides, even though the new names would make it an implicit dir anyway. That is the doc's rule taken literally.
+
+### Tradeoffs
+- `mv` planner in the daemon vs in `lokr-core`: the operand matching and `did you mean` hints already live in `select.rs`; the engine stays a rename-map executor.
+- Refuse overlapping sources vs fold the inner one into the outer: refusing is fail-closed and matches the error a shell `mv` gives on the second operand.
+- A target that exists is refused even when it is an empty dir, vs `mv`'s rule of replacing an empty dir: one refusal rule with no exceptions, and a move never replaces anything in the archive.
+
+### Open questions
+- None.

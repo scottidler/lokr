@@ -13,6 +13,7 @@ pub mod harden;
 pub mod instance;
 pub mod keystore;
 pub mod merge;
+pub mod mv;
 pub mod peer;
 pub mod remove;
 pub mod seams;
