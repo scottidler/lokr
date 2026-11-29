@@ -1,8 +1,9 @@
 //! User journeys: a person's day with lokr, driven only through the `lokr` binary against a real
 //! `lokr-daemon`, on small files. Each journey is the bar for done of the features it walks:
 //! file-name entries, `ls`, `get`, checkout reuse and checkin by archive, honest watch state, the
-//! no-daemon message after a restart, the errors a mistake gets, and reorganizing with `mv`. Every daemon is owned by the
-//! [`common::Daemon`] drop guard; run with `--test-threads=1`, as `otto ci` does.
+//! no-daemon message after a restart, the errors a mistake gets, reorganizing with `mv`, and
+//! changing a password with `passwd`. Every daemon is owned by the [`common::Daemon`] drop guard;
+//! run with `--test-threads=1`, as `otto ci` does.
 
 mod common;
 
@@ -464,5 +465,50 @@ fn journey_7_reorganize_with_mv() {
         env.lokr(&["get", "-o", &dest_arg, "box.7z", "2024/trip/beach.jpg"], ""),
     );
     assert_eq!(fs::read(dest.join("beach.jpg")).expect("read beach.jpg"), first);
+    drop(daemon);
+}
+
+/// Rotate a password after it may have leaked: after a restart nothing is cached, so `passwd`
+/// asks for the current password, then the new one twice. Afterwards only the new password opens
+/// the archive, and the photo comes back out byte for byte.
+#[test]
+fn journey_8_change_the_password() {
+    const NEW: &str = "Thistle-Harbor-2093-rotated";
+    let env = Env::new();
+    let first = photo(9, 24 * 1024);
+    write(&env.work().join("passport.jpg"), &first);
+    let daemon = env.start_daemon();
+    ok(
+        "add",
+        env.lokr(&["--password-stdin", "add", "box.7z", "passport.jpg"], &new_archive()),
+    );
+    assert!(daemon.terminate().success(), "the daemon stops cleanly");
+
+    let daemon = env.start_daemon();
+    let out = ok(
+        "passwd on a cold cache",
+        env.lokr(
+            &["--password-stdin", "passwd", "box.7z"],
+            &format!("{PASSWORD}\n{NEW}\n{NEW}\n"),
+        ),
+    );
+    assert_eq!(out, "changed the password of ~/work/box.7z\n");
+    assert_eq!(ls(&env, "box.7z"), ["passport.jpg"], "the new key is cached");
+    ok("lock", env.lokr(&["lock", "box.7z"], ""));
+
+    let err = failed(
+        "ls with the old password",
+        &env.lokr(&["--password-stdin", "ls", "box.7z"], &stdin()),
+    );
+    assert_eq!(err, "Error: wrong password for ~/work/box.7z\n");
+    ok(
+        "unlock with the new password",
+        env.lokr(&["--password-stdin", "unlock", "box.7z"], &format!("{NEW}\n")),
+    );
+    let dest = env.work().join("out");
+    fs::create_dir(&dest).expect("mkdir out");
+    let dest_arg = dest.display().to_string();
+    ok("get", env.lokr(&["get", "-o", &dest_arg, "box.7z", "passport.jpg"], ""));
+    assert_eq!(fs::read(dest.join("passport.jpg")).expect("read passport.jpg"), first);
     drop(daemon);
 }

@@ -4,8 +4,8 @@
 //! source: a raw copy keeps a block's entry order, so a name bound to another entry of its block
 //! (a rename map misapplied, even between two entries of equal size and CRC32) is caught by its
 //! position. Added and re-encoded entries carry the
-//! SHA-256 taken while reading their sources and must sit in the new block, which is decoded in
-//! full. Raw-copied blocks are proven byte-identical by hashing their packed streams, without a
+//! SHA-256 taken while reading their sources (a rekey: while decoding the old archive) and must sit
+//! in their new block, which is decoded in full. Raw-copied blocks are proven byte-identical by hashing their packed streams, without a
 //! decode. Any difference fails the write.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,8 +25,9 @@ pub(crate) enum ExpectedContent {
     /// Raw-copied: the source header's CRC32, in this block of the new archive, at this ordinal
     /// among the block's entries with data (the entry's ordinal in its source block).
     Raw { crc32: u32, block: usize, ordinal: usize },
-    /// Added or re-encoded: SHA-256 of the bytes fed to the encoder, in the new block.
-    Encoded(Sha256Digest),
+    /// Added or re-encoded: the SHA-256 of the bytes, in this new block of the new archive (new
+    /// blocks follow the raw-copied ones).
+    Encoded { sha256: Sha256Digest, block: usize },
     /// A directory or an empty file.
     NoData,
 }
@@ -44,7 +45,8 @@ pub(crate) struct ExpectedInventory {
     entries: BTreeMap<String, ExpectedEntry>,
     /// For each raw-copied block of the new archive, in order, its index in the source archive.
     raw_blocks: Vec<usize>,
-    has_new_block: bool,
+    /// Blocks encoded by this write, after the raw-copied ones.
+    new_blocks: usize,
 }
 
 impl ExpectedInventory {
@@ -65,8 +67,11 @@ impl ExpectedInventory {
         self.raw_blocks.len()
     }
 
-    pub(crate) fn set_new_block(&mut self) {
-        self.has_new_block = true;
+    /// Record a block encoded by this write, after every raw-copied block; returns its index in
+    /// the new archive.
+    pub(crate) fn push_new_block(&mut self) -> usize {
+        self.new_blocks += 1;
+        self.raw_blocks.len() + self.new_blocks - 1
     }
 }
 
@@ -137,7 +142,7 @@ impl fmt::Display for Crc32Display {
 }
 
 /// Re-open the temp archive and prove it holds exactly the expected set. Returns how many blocks
-/// of the temp archive were decoded (the new block only).
+/// of the temp archive were decoded (the new blocks only).
 pub(crate) fn verify(
     temp: &Path,
     key: &ArchiveKey,
@@ -155,7 +160,7 @@ pub(crate) fn verify(
     };
     let mut written = source::open(temp, key)?;
 
-    let expected_blocks = expected.raw_blocks.len() + usize::from(expected.has_new_block);
+    let expected_blocks = expected.raw_blocks.len() + expected.new_blocks;
     let actual_blocks = written.archive().blocks.len();
     if actual_blocks != expected_blocks {
         return Err(fail(InventoryMismatch::BlockCount {
@@ -173,7 +178,6 @@ pub(crate) fn verify(
         }
     }
 
-    let new_block = expected.has_new_block.then_some(expected.raw_blocks.len());
     let ordinals = source::block_ordinals(written.archive());
     let mut seen = BTreeSet::new();
     for (entry, ordinal) in source::header_inventory(written.archive()).into_iter().zip(ordinals) {
@@ -209,7 +213,7 @@ pub(crate) fn verify(
                 }
                 (Some(block), Some(ordinal))
             }
-            ExpectedContent::Encoded(_) => (new_block, None),
+            ExpectedContent::Encoded { block, .. } => (Some(block), None),
             ExpectedContent::NoData => (None, None),
         };
         if entry.block != want_block {
@@ -234,27 +238,27 @@ pub(crate) fn verify(
     }
 
     let mut decodes = BlockDecodes::default();
-    if let Some(block) = new_block {
-        let mut decoded = BTreeMap::new();
-        let (archive, file, password) = written.parts_mut();
+    let mut decoded = BTreeMap::new();
+    let (archive, file, password) = written.parts_mut();
+    for block in expected.raw_blocks.len()..expected_blocks {
         decodes.decode(temp, archive, file, password, block, |entry, reader| {
             decoded.insert(entry.name().to_string(), Sha256Digest::of_reader(reader)?);
             Ok(())
         })?;
-        for (name, want) in &expected.entries {
-            let ExpectedContent::Encoded(want_sha) = want.content else {
-                continue;
-            };
-            let actual = *decoded
-                .get(name)
-                .ok_or_else(|| fail(InventoryMismatch::NotDecoded(name.clone())))?;
-            if actual != want_sha {
-                return Err(fail(InventoryMismatch::Sha256Differs {
-                    name: name.clone(),
-                    expected: want_sha,
-                    actual,
-                }));
-            }
+    }
+    for (name, want) in &expected.entries {
+        let ExpectedContent::Encoded { sha256: want_sha, .. } = want.content else {
+            continue;
+        };
+        let actual = *decoded
+            .get(name)
+            .ok_or_else(|| fail(InventoryMismatch::NotDecoded(name.clone())))?;
+        if actual != want_sha {
+            return Err(fail(InventoryMismatch::Sha256Differs {
+                name: name.clone(),
+                expected: want_sha,
+                actual,
+            }));
         }
     }
     log::debug!("verify: {} passed, {} blocks decoded", temp.display(), decodes.count());

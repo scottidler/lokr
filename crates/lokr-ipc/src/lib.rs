@@ -103,6 +103,20 @@ pub enum Request {
         /// Every cached key is dropped and each dropped identity marked.
         all: bool,
     },
+    /// Resolve the archive's key without doing an operation: `OpResult::Ready` when a key is cached
+    /// or a cached key opens it, otherwise `NeedPassword`. `passwd` sends it first, so the current
+    /// password is asked for before the new one.
+    Ready {
+        archive: String,
+    },
+    /// Re-encrypt the archive under `new_password`, keeping its block boundaries, and cache the
+    /// new key for this archive only once the result is published. Sent only after `Ready`
+    /// succeeded; a `NeedPassword` answer means a `lock` dropped the key meanwhile.
+    Passwd {
+        archive: String,
+        /// Zeroed on drop on both sides of the socket.
+        new_password: Zeroizing<String>,
+    },
     Status,
 }
 
@@ -166,6 +180,12 @@ impl fmt::Debug for Request {
                 .debug_struct("Lock")
                 .field("archive", archive)
                 .field("all", all)
+                .finish(),
+            Request::Ready { archive } => f.debug_struct("Ready").field("archive", archive).finish(),
+            Request::Passwd { archive, .. } => f
+                .debug_struct("Passwd")
+                .field("archive", archive)
+                .field("new_password", &format_args!("<redacted>"))
                 .finish(),
             Request::Status => f.write_str("Status"),
         }
@@ -255,6 +275,10 @@ pub enum OpResult {
         /// (empty when nothing was cached).
         archives: Vec<String>,
     },
+    /// A key for the archive is cached.
+    Ready,
+    /// The archive was re-encrypted under the new password, which is now its cached key.
+    Rekeyed,
     Status(StatusReport),
 }
 

@@ -7,6 +7,8 @@
 //! must grow by less than `B + L/2`. After every step the archive or the checkout tree is compared
 //! to the model, streamed, never against lokr's own output.
 //!
+//! `passwd` re-encrypts the whole phone batch, staged on tmpfs.
+//!
 //! Every stress test is `#[ignore]`d. The harness's own checks at the bottom run in `otto test`.
 
 mod common;
@@ -607,6 +609,37 @@ fn stress_many_files() {
     s.step("4 rm: compare");
     corpus::assert_archive_eq(&archive, PW, &model);
     corpus::assert_archive_eq(&second_archive, SECOND_PW, &second);
+    s.finish();
+}
+
+/// `passwd` decodes every block to tmpfs and re-encodes it, streaming: the daemon's growth stays
+/// under `B + L/2` with the video in the archive. The key is cached, so stdin is the new password
+/// twice.
+#[test]
+#[ignore = "stress: run by `otto stress`"]
+fn stress_passwd_large_file() {
+    let mut s = Stress::new("stress_passwd_large_file", tmpfs_need);
+    let model = phone_batch(s.large);
+    let archive = s.env.work().join("box.7z");
+    s.start_setup();
+    add_in_setup(&mut s, &model, "box.7z", "stress", PW);
+    s.stop();
+
+    let out = s.measure(
+        "passwd: re-encrypt the video, document, photos and notes",
+        Bound::Streaming,
+        &[(&archive, PW)],
+        |env| lokr_ok(env, &["passwd", "box.7z"], &new_archive(SECOND_PW)),
+    );
+    assert_eq!(out, format!("changed the password of {}\n", s.env.shown(&archive)));
+    s.step("passwd: compare");
+    let staging = s.env.root().join("run/lokr/merge");
+    let left: Vec<_> = fs::read_dir(&staging)
+        .expect("staging root")
+        .map(|e| e.expect("entry").path())
+        .collect();
+    assert!(left.is_empty(), "staging left behind: {left:?}");
+    corpus::assert_archive_eq(&archive, SECOND_PW, &model);
     s.finish();
 }
 

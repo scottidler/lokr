@@ -59,6 +59,38 @@ impl fmt::Debug for WriteHooks {
     }
 }
 
+/// Measures the free bytes of the filesystem holding a dir; production reads `statvfs`.
+pub type FreeSpaceHook = Box<dyn Fn(&Path) -> io::Result<u64> + Send + Sync>;
+
+/// Failure-injection seams for [`super::rekey`]. Production passes [`RekeyHooks::none`].
+#[derive(Default)]
+pub struct RekeyHooks {
+    /// Passed to the write of the re-encrypted archive.
+    pub write: WriteHooks,
+    /// Runs on the staging dir after every entry is staged and hashed, before the encode. It may
+    /// change a staged file to prove the gate checks the decode-time hashes; an error fails the
+    /// rekey.
+    pub after_staged: Option<PathHook>,
+    /// Replaces the `statvfs` read of the staging root's free space.
+    pub free_space: Option<FreeSpaceHook>,
+}
+
+impl RekeyHooks {
+    pub fn none() -> Self {
+        Self::default()
+    }
+}
+
+impl fmt::Debug for RekeyHooks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RekeyHooks")
+            .field("write", &self.write)
+            .field("after_staged", &self.after_staged.is_some())
+            .field("free_space", &self.free_space.is_some())
+            .finish()
+    }
+}
+
 /// Failure-injection seam for [`super::extract`]. Production passes [`ExtractHooks::none`].
 #[derive(Default)]
 pub struct ExtractHooks {

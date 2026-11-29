@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used)]
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use sevenz_rust2::encoder_options::AesEncoderOptions;

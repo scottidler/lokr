@@ -225,31 +225,45 @@ pub(crate) fn write_locked(
             return Err(not_published(cause));
         }
     };
-    if let Err(e) = WriteHooks::run(&hooks.before_rename, &temp) {
-        discard_temp(&temp);
-        return Err(not_published(EngineError::io(
-            "before-rename hook failed for",
-            &temp,
-            e,
-        )));
-    }
-    if let Err(cause) = publish(&temp, archive, opened.as_ref()) {
-        discard_temp(&temp);
-        return Err(not_published(cause));
-    }
-
-    let publish = match WriteHooks::run(&hooks.after_rename, archive).and_then(|()| sync_parent_dir(archive)) {
-        Ok(()) => Publish::Published,
-        Err(error) => {
-            log::error!(
-                "write: {} renamed, durability not confirmed: {error}",
-                archive.display()
-            );
-            Publish::PublishedUncertain { error }
-        }
-    };
+    let publish = publish_verified(archive, &temp, opened.as_ref(), hooks)?;
     log::debug!("write: {} done, {:?}", archive.display(), publish);
     Ok(WriteReport { publish, ..built })
+}
+
+/// Publish a temp archive that passed the inventory gate: the before-rename hook, the rename (over
+/// `archive` only while it still carries `opened`; a new archive with `RENAME_NOREPLACE`), then
+/// the directory fsync. A failure before the rename removes the temp and is
+/// [`EngineError::NotPublished`]; a failure after it is [`Publish::PublishedUncertain`].
+pub(super) fn publish_verified(
+    archive: &Path,
+    temp: &Path,
+    opened: Option<&ArchiveStamp>,
+    hooks: &WriteHooks,
+) -> Result<Publish, EngineError> {
+    let not_published = |cause: EngineError| EngineError::NotPublished {
+        archive: archive.to_path_buf(),
+        cause: Box::new(cause),
+    };
+    if let Err(e) = WriteHooks::run(&hooks.before_rename, temp) {
+        discard_temp(temp);
+        return Err(not_published(EngineError::io("before-rename hook failed for", temp, e)));
+    }
+    if let Err(cause) = publish(temp, archive, opened) {
+        discard_temp(temp);
+        return Err(not_published(cause));
+    }
+    Ok(
+        match WriteHooks::run(&hooks.after_rename, archive).and_then(|()| sync_parent_dir(archive)) {
+            Ok(()) => Publish::Published,
+            Err(error) => {
+                log::error!(
+                    "write: {} renamed, durability not confirmed: {error}",
+                    archive.display()
+                );
+                Publish::PublishedUncertain { error }
+            }
+        },
+    )
 }
 
 /// Rename `temp` onto `archive`. Over an existing archive, only when the path still carries
@@ -400,6 +414,8 @@ fn build_verified(
     let mut no_data: Vec<ArchiveEntry> = Vec::new();
     let mut written = BTreeMap::new();
     let mut dropped_blocks = 0;
+    // Survivors re-encoded into the new block: name, size, SHA-256 of the decoded bytes.
+    let mut reencoded: Vec<(String, u64, Sha256Digest)> = Vec::new();
 
     if let Some(open) = existing.as_deref_mut() {
         let (source_archive, source_file, password) = open.parts_mut();
@@ -475,8 +491,7 @@ fn build_verified(
                 .remove(&entry.name)
                 .ok_or_else(|| mismatch(InventoryMismatch::NotDecoded(entry.name.clone())))?;
             let name = spec.renamed(&entry.name);
-            let content = ExpectedContent::Encoded(Sha256Digest::of(&bytes));
-            expect(&mut expected, name, EntryKind::File, bytes.len() as u64, content)?;
+            reencoded.push((name.to_string(), bytes.len() as u64, Sha256Digest::of(&bytes)));
             archive_entry.name = name.to_string();
             pending.push(Pending {
                 entry: archive_entry,
@@ -534,15 +549,27 @@ fn build_verified(
             .map(|Pending { entry, reader }| (entry, SourceReader::new(reader)))
             .unzip();
         writer.push_archive_entries(entries, readers).map_err(encode)?;
-        expected.set_new_block();
-    }
-    for (name, slot) in added_slots {
-        let hashed = slot
-            .get()
-            .ok_or_else(|| mismatch(InventoryMismatch::NotEncoded(name.clone())))?;
-        let content = ExpectedContent::Encoded(hashed.sha256);
-        expect(&mut expected, &name, EntryKind::File, hashed.size, content)?;
-        written.insert(name, Some(hashed.sha256));
+        let block = expected.push_new_block();
+        for (name, size, sha256) in reencoded {
+            expect(
+                &mut expected,
+                &name,
+                EntryKind::File,
+                size,
+                ExpectedContent::Encoded { sha256, block },
+            )?;
+        }
+        for (name, slot) in added_slots {
+            let hashed = slot
+                .get()
+                .ok_or_else(|| mismatch(InventoryMismatch::NotEncoded(name.clone())))?;
+            let content = ExpectedContent::Encoded {
+                sha256: hashed.sha256,
+                block,
+            };
+            expect(&mut expected, &name, EntryKind::File, hashed.size, content)?;
+            written.insert(name, Some(hashed.sha256));
+        }
     }
 
     for entry in no_data {
@@ -703,11 +730,11 @@ fn empty_file_entry(mut entry: ArchiveEntry) -> ArchiveEntry {
 /// bytes; unbuffered, each piece is a syscall and an inotify modify event. A watch whose archive
 /// sits in its own watched dir queued every one of those events while its thread ran the add:
 /// 538,266 events and about 290 MiB of daemon memory for one 64 MiB batch (the stress suite).
-const TEMP_WRITE_BUFFER: usize = 1024 * 1024;
+pub(super) const TEMP_WRITE_BUFFER: usize = 1024 * 1024;
 
 /// Create the temp archive exclusively. A leftover temp of this pid is stale (the caller holds the
 /// archive lock), so it is removed first.
-fn create_temp(temp: &Path, mode: u32) -> Result<File, EngineError> {
+pub(super) fn create_temp(temp: &Path, mode: u32) -> Result<File, EngineError> {
     match fs::remove_file(temp) {
         Ok(()) => log::warn!("write: removed stale temp archive {}", temp.display()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -725,7 +752,7 @@ fn create_temp(temp: &Path, mode: u32) -> Result<File, EngineError> {
     Ok(file)
 }
 
-fn discard_temp(temp: &Path) {
+pub(super) fn discard_temp(temp: &Path) {
     match fs::remove_file(temp) {
         Ok(()) => log::debug!("write: removed temp archive {}", temp.display()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}

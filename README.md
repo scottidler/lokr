@@ -37,6 +37,7 @@ lokr merge <SRC> <DST>
 lokr rm [--glob] <ARCHIVE> <NAME|PATTERN>...
 lokr mv <ARCHIVE> <FROM>... <TO>
 lokr unlock <ARCHIVE>
+lokr passwd <ARCHIVE>
 lokr lock <ARCHIVE> | --all
 lokr status [--format yaml|json]
 lokr daemon install|uninstall|status
@@ -125,6 +126,8 @@ An archive has at most one live checkout. A second `lokr checkout` of the same a
 
 **unlock.** Hands the daemon a key without doing an operation. This is how a watch archive gets its key. It also works for an archive that does not exist yet: the key is cached and used when the archive is created. A missing archive prints `unlocked <archive> (new: the first add creates it with this password)`, and `--password-stdin` reads its password twice (two lines that must match).
 
+**passwd.** Changes an archive's password and prints `changed the password of <archive>`. It asks for the current password first, only when no key is cached, then for the new one twice; with `--password-stdin` that is the lines old (only when not cached), new, new, and a mismatch is refused with `passwords do not match`. Every block is decoded to a private staging dir under `$XDG_RUNTIME_DIR/lokr/` (tmpfs), hashed, re-encrypted under the new password one block per source block, and checked against those hashes before the new archive replaces the old one; a failure leaves the old archive and its old key. The staging needs the archive's unpacked size free, or it is refused with `not enough space in <dir> ...`. Refused while the archive has a live checkout. Only this archive's cached key changes: other archives that shared the old password keep it.
+
 **lock.** Drops an archive's cached key now, instead of at daemon exit, and prints `locked <archive>`. The archive needs `lokr unlock` again before its next operation, even when another unlocked archive shares its password; those other archives keep their keys. `lokr lock --all` drops every key (`nothing to lock` when none is cached). A watcher or checkout of a locked archive goes to `waiting for key`, as after a restart.
 
 **status.** Lists unlocked archives (names only), checkouts (id, archive, expiry in local time, `unsaved-edits`), and watchers. Same format rule as `ls`: YAML on a terminal, JSON when piped, `--format yaml|json` overrides. Each watcher has a `state`, a `pending` count of files waiting to be archived, and a `reason` line when it is `key error` or `inactive`, and a `fix` line when one applies:
@@ -183,7 +186,7 @@ Watch behavior:
 - Only one daemon runs per user: it takes an exclusive lock on `daemon.lock` first.
 - On a cache miss for an archive, the daemon tries its cached keys against the archive header before it asks you. A match is cached for that archive. Otherwise you are prompted once. A wrong password is an error, not a retry loop.
 - The key lives as long as the daemon. There is no idle timeout and no `lock` command. Stop the daemon to drop every key.
-- The password is never logged. `Debug` output of an unlock request prints `<redacted>`, and a test checks the log files for the password bytes.
+- The password is never logged. `Debug` output of an unlock or passwd request prints `<redacted>`, and a test checks the log files for the password bytes.
 - Threat model: other local users and stray plaintext. Root, and a debugger attached as you, are out of scope.
 
 ### Shared archives are not supported

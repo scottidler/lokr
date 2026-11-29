@@ -91,6 +91,9 @@ enum Command {
     },
     /// Hand the daemon the password for an archive without doing an operation
     Unlock { archive: PathBuf },
+    /// Change an archive's password: every block is re-encrypted under the new one, staged on
+    /// tmpfs; asks for the current password (when no key is cached), then the new one twice
+    Passwd { archive: PathBuf },
     /// Drop an archive's cached key now; it needs `lokr unlock` again, even when another archive
     /// shares its password
     #[command(group = clap::ArgGroup::new("target").required(true).args(["archive", "all"]))]
@@ -151,6 +154,7 @@ impl Command {
             Command::Rm { .. } => "rm",
             Command::Mv { .. } => "mv",
             Command::Unlock { .. } => "unlock",
+            Command::Passwd { .. } => "passwd",
             Command::Lock { .. } => "lock",
             Command::Ls { .. } => "ls",
             Command::Get { .. } => "get",
@@ -189,6 +193,11 @@ fn run() -> Result<()> {
             transport.ensure_running()?;
             let mut passwords = password_source(cli.password_stdin)?;
             cmd_unlock(&mut transport, passwords.as_mut(), archive)
+        }
+        Command::Passwd { archive } => {
+            let mut transport = transport()?;
+            let mut passwords = password_source(cli.password_stdin)?;
+            cmd_passwd(&mut transport, passwords.as_mut(), archive)
         }
         Command::Lock { archive, all } => cmd_lock(&mut transport()?, archive.as_deref(), *all),
         Command::Status { format } => cmd_status(&mut transport()?, *format),
@@ -266,6 +275,15 @@ fn cmd_unlock(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource,
     } else {
         println!("unlocked {}", shown(&archive));
     }
+    Ok(())
+}
+
+/// The current password first (only when no key is cached), then the new one twice; see
+/// [`client::passwd`].
+fn cmd_passwd(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource, archive: &Path) -> Result<()> {
+    let archive = identity(archive)?;
+    client::passwd(transport, passwords, &utf8(&archive)?)?;
+    println!("changed the password of {}", shown(&archive));
     Ok(())
 }
 

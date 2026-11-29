@@ -6,7 +6,7 @@
 //!   read into one zeroed, never-reallocated `Zeroizing` buffer, because an `Unlock` line holds a
 //!   password.
 //! - Every connection is its own task, and archive work (the KDF of `Unlock`, key probing, `add`,
-//!   `checkout`, `checkin`, `merge`, `rm`, `mv`, `ls`, `get`, `lock`, and hashing checkouts for `status`) runs
+//!   `checkout`, `checkin`, `merge`, `rm`, `mv`, `ls`, `get`, `lock`, `ready`, `passwd`, and hashing checkouts for `status`) runs
 //!   on a blocking worker, so the accept loop and `status` answer during a long operation.
 //! - Every `Response::Error` is logged at warn with the request kind and its archive (or
 //!   checkout id), never a password: a failed operation leaves a line in the daemon log.
@@ -21,7 +21,8 @@ use std::time::Duration;
 use eyre::{Result, bail, eyre};
 use lokr_core::display::shown;
 use lokr_core::engine::{
-    self, ClashRule, EngineError, ExtractHooks, LockDir, MergeAction, PolicyViolation, Publish, WriteHooks,
+    self, ArchiveKey, ClashRule, EngineError, ExtractHooks, LockDir, MergeAction, PolicyViolation, Publish, RekeyHooks,
+    RekeyKeys, WriteHooks,
 };
 use lokr_ipc::{
     AddPath, AddedEntry, KeptSource, MAX_LINE_BYTES, OpResult, Request, Response, SavedAs, StatusReport, decode_line,
@@ -63,6 +64,7 @@ pub struct Daemon {
     /// lokr's runtime dir, canonicalized: `add` refuses anything under it.
     runtime_dir: PathBuf,
     add_seams: AddSeams,
+    rekey_hooks: RekeyHooks,
     checkouts: Arc<Checkouts>,
     watchers: Arc<Watchers>,
 }
@@ -89,6 +91,7 @@ impl Daemon {
             io_timeout,
             runtime_dir,
             add_seams: AddSeams::none(),
+            rekey_hooks: RekeyHooks::none(),
             checkouts: Arc::new(checkouts),
             watchers: Arc::new(Watchers::none()),
         }
@@ -118,6 +121,12 @@ impl Daemon {
 
     pub fn with_add_seams(mut self, seams: AddSeams) -> Self {
         self.add_seams = seams;
+        self
+    }
+
+    /// Failure-injection seams for `passwd`'s rekey; production keeps [`RekeyHooks::none`].
+    pub fn with_rekey_hooks(mut self, hooks: RekeyHooks) -> Self {
+        self.rekey_hooks = hooks;
         self
     }
 
@@ -260,6 +269,10 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Response {
             on_worker(daemon, move |daemon| get(daemon, &archive, &names, Path::new(&dir))).await
         }
         Request::Lock { archive, all } => on_worker(daemon, move |daemon| lock(daemon, archive.as_deref(), all)).await,
+        Request::Ready { archive } => on_worker(daemon, move |daemon| ready(daemon, &archive)).await,
+        Request::Passwd { archive, new_password } => {
+            on_worker(daemon, move |daemon| passwd(daemon, &archive, &new_password)).await
+        }
     };
     outcome.unwrap_or_else(|e| {
         let message = format!("{e:#}");
@@ -285,6 +298,8 @@ pub fn request_subject(request: &Request) -> String {
             archive: Some(archive), ..
         } => format!("lock {archive}"),
         Request::Lock { archive: None, .. } => "lock --all".to_string(),
+        Request::Ready { archive } => format!("ready {archive}"),
+        Request::Passwd { archive, .. } => format!("passwd {archive}"),
         Request::Status => "status".to_string(),
     }
 }
@@ -773,6 +788,125 @@ fn lock(daemon: &Daemon, archive: Option<&str>, all: bool) -> Result<Response> {
             archives: locked.iter().map(|path| path.display().to_string()).collect(),
         },
     })
+}
+
+/// The checks `passwd` makes before any key: a bad destination, a missing archive, a plaintext
+/// header.
+fn check_rekeyable(daemon: &Daemon, identity: &Path) -> Result<()> {
+    check_archive_destination(identity, &daemon.runtime_dir)?;
+    if !identity.is_file() {
+        bail!("no archive at {}", shown(identity));
+    }
+    refuse_plaintext_header(identity)
+}
+
+/// `ready`: `passwd`'s first request. The same checks as `passwd` itself, then the key: cached,
+/// probed, or asked for, so the current password is asked for before the new one.
+fn ready(daemon: &Daemon, archive: &str) -> Result<Response> {
+    let identity = custody::identity_of(archive)?;
+    check_rekeyable(daemon, &identity)?;
+    match custody::resolve_key(&daemon.keys, &identity)? {
+        KeyResolution::Ready(_) => Ok(Response::Ok {
+            result: OpResult::Ready,
+        }),
+        KeyResolution::NeedPassword { create } => Ok(Response::NeedPassword {
+            archive: identity.display().to_string(),
+            create,
+        }),
+    }
+}
+
+/// `passwd`: everything that can fail without a key fails first, then the key, which the client's
+/// `ready` resolved; `NeedPassword` here means a `lock` dropped it since, and the client stops.
+/// Then, under the archive lock: the live-checkout refusal, the free-space check, the rekey with
+/// plaintext staged only under the runtime dir, and, once published, this archive's key replaced
+/// by the new one. Archives that shared the old password keep it. A failed publish leaves the old
+/// archive and its old key.
+fn passwd(daemon: &Daemon, archive: &str, new_password: &str) -> Result<Response> {
+    let identity = custody::identity_of(archive)?;
+    check_rekeyable(daemon, &identity)?;
+    let new_key = ArchiveKey::new(new_password)?;
+    let old_key = match custody::resolve_key(&daemon.keys, &identity)? {
+        KeyResolution::Ready(key) => key,
+        KeyResolution::NeedPassword { create } => {
+            log::info!("passwd: {} has no key now; a lock ran after ready", identity.display());
+            return Ok(Response::NeedPassword {
+                archive: identity.display().to_string(),
+                create,
+            });
+        }
+    };
+    let staging = merge::prepare_staging(&daemon.runtime_dir, daemon.own_uid)?;
+    let guard = || -> Result<()> {
+        let live = daemon.checkouts.live_of(&identity)?;
+        if !live.is_empty() {
+            bail!(
+                "{} has a live checkout ({}); check it in first",
+                shown(&identity),
+                live.join(", ")
+            );
+        }
+        Ok(())
+    };
+    let published = |publish: &Publish| -> Result<()> { cache_new_key(daemon, &identity, new_password, publish) };
+    let report = engine::rekey(
+        &identity,
+        RekeyKeys {
+            old: &old_key,
+            new: &new_key,
+        },
+        &staging,
+        &daemon.locks()?,
+        &daemon.rekey_hooks,
+        guard,
+        published,
+    )?;
+    log::info!(
+        "passwd: {}: re-encrypted {} files in {} blocks ({} bytes staged)",
+        identity.display(),
+        report.files,
+        report.blocks,
+        report.staged_bytes
+    );
+    Ok(Response::Ok {
+        result: OpResult::Rekeyed,
+    })
+}
+
+/// After `passwd`'s publish, under the archive lock: the new key replaces this archive's key, and
+/// only this archive's. A publish whose durability is not confirmed caches neither key, since
+/// either archive may be the one on disk after a crash. A `lock` that ran during the rekey stands:
+/// the new key is not cached.
+fn cache_new_key(daemon: &Daemon, identity: &Path, new_password: &str, publish: &Publish) -> Result<()> {
+    let mut store = lock_keys(&daemon.keys)?;
+    match publish {
+        Publish::Published if store.is_locked(identity) => {
+            log::info!(
+                "passwd: {} was locked during the rekey; its new key is not cached",
+                identity.display()
+            );
+            Ok(())
+        }
+        Publish::Published => {
+            if let Err(e) = store.insert(identity.to_path_buf(), new_password) {
+                store.remove(identity);
+                return Err(e.wrap_err(format!(
+                    "changed the password of {}, but its new key is not cached; run lokr unlock {}",
+                    shown(identity),
+                    shown(identity)
+                )));
+            }
+            Ok(())
+        }
+        Publish::PublishedUncertain { error } => {
+            store.remove(identity);
+            bail!(
+                "archive written, durability not confirmed: {error}; the key for {} was dropped, so run lokr unlock {} with the password that opens it",
+                shown(identity),
+                shown(identity)
+            )
+        }
+    }
 }
 
 /// Run blocking archive work off the accept loop and the connection's task.

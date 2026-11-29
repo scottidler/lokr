@@ -723,3 +723,195 @@ async fn lock_drops_keys_and_marks_identities() {
     }
     drop(dir);
 }
+
+const NEW_PW: &str = "server-test-new-password";
+
+fn ready_request(archive: &std::path::Path) -> Request {
+    Request::Ready {
+        archive: archive.display().to_string(),
+    }
+}
+
+fn passwd_request(archive: &std::path::Path, new_password: &str) -> Request {
+    Request::Passwd {
+        archive: archive.display().to_string(),
+        new_password: Zeroizing::new(new_password.to_string()),
+    }
+}
+
+fn opens_with(archive: &std::path::Path, password: &str) -> bool {
+    engine::open(archive, &ArchiveKey::new(password).unwrap()).is_ok()
+}
+
+/// The cached key's password, checked by opening the archive with it.
+fn cached_opens(daemon: &Daemon, archive: &std::path::Path) -> bool {
+    let key = lock_keys(&daemon.keys)
+        .unwrap()
+        .key(archive)
+        .unwrap()
+        .expect("a cached key");
+    engine::open(archive, &key).is_ok()
+}
+
+/// `ready` asks for the password of an archive with no key, and answers `Ready` once one is
+/// cached; `passwd` then re-encrypts it and replaces only its key: another archive that shared the
+/// old password keeps it.
+#[tokio::test]
+async fn ready_then_passwd_rekeys_and_replaces_only_this_archives_key() {
+    let (dir, real) = scratch();
+    let (archive, sibling) = (real.join("box.7z"), real.join("sibling.7z"));
+    make_archive(&archive, &["a.txt", "docs/b.txt"]);
+    make_archive(&sibling, &["s.txt"]);
+    let d = daemon_in(&real);
+    assert_eq!(
+        exchange(&d, ready_request(&archive)).await,
+        Response::NeedPassword {
+            archive: archive.display().to_string(),
+            create: false
+        }
+    );
+    exchange(&d, unlock_request(&archive)).await;
+    exchange(&d, unlock_request(&sibling)).await;
+    assert_eq!(
+        exchange(&d, ready_request(&archive)).await,
+        Response::Ok {
+            result: OpResult::Ready
+        }
+    );
+    assert_eq!(
+        exchange(&d, passwd_request(&archive, NEW_PW)).await,
+        Response::Ok {
+            result: OpResult::Rekeyed
+        }
+    );
+    assert!(opens_with(&archive, NEW_PW) && !opens_with(&archive, PW));
+    assert!(cached_opens(&d, &archive), "the new key is cached for the archive");
+    assert!(cached_opens(&d, &sibling), "the sibling keeps the old key");
+    assert!(opens_with(&sibling, PW));
+    let staging = real.join("run").join(crate::merge::MERGE_STAGING_DIR);
+    assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0, "staging left behind");
+    drop(dir);
+}
+
+/// A key a `lock` dropped after `ready` is `NeedPassword`, and nothing is written.
+#[tokio::test]
+async fn passwd_without_a_key_needs_a_password_and_writes_nothing() {
+    let (dir, real) = scratch();
+    let archive = real.join("box.7z");
+    make_archive(&archive, &["a.txt"]);
+    let before = std::fs::read(&archive).unwrap();
+    let d = daemon_in(&real);
+    assert_eq!(
+        exchange(&d, passwd_request(&archive, NEW_PW)).await,
+        Response::NeedPassword {
+            archive: archive.display().to_string(),
+            create: false
+        }
+    );
+    assert_eq!(std::fs::read(&archive).unwrap(), before);
+    drop(dir);
+}
+
+/// Phase 8 (Codex's addition): a publish that fails leaves the old archive, and the cache still
+/// holds the old key for it.
+#[tokio::test]
+async fn a_failed_passwd_publish_keeps_the_old_archive_and_the_old_key() {
+    let (dir, real) = scratch();
+    let archive = real.join("box.7z");
+    make_archive(&archive, &["a.txt"]);
+    let before = std::fs::read(&archive).unwrap();
+    let runtime_dir = real.join("run");
+    crate::instance::prepare_runtime_dir(&runtime_dir, own_uid()).unwrap();
+    let hooks = RekeyHooks {
+        write: WriteHooks {
+            before_rename: Some(Box::new(|_| Err(io::Error::other("injected publish failure")))),
+            ..WriteHooks::none()
+        },
+        ..RekeyHooks::none()
+    };
+    let d = Arc::new(
+        Daemon::new(
+            KeyStore::default(),
+            own_uid(),
+            Box::new(SoPeerCred),
+            Duration::from_secs(5),
+            runtime_dir,
+        )
+        .with_rekey_hooks(hooks),
+    );
+    exchange(&d, unlock_request(&archive)).await;
+    let message = error_message(exchange(&d, passwd_request(&archive, NEW_PW)).await);
+    assert!(
+        message.contains("not published") && message.contains("injected publish failure"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(&archive).unwrap(), before, "the archive changed");
+    assert!(opens_with(&archive, PW));
+    assert!(cached_opens(&d, &archive), "the cache lost the old key");
+    drop(dir);
+}
+
+/// Refused while the archive has a live checkout, the same rule as `rm`; and an empty new
+/// password, a missing archive and a plaintext header are refused before any key.
+#[tokio::test]
+async fn passwd_refusals() {
+    let (dir, real) = scratch();
+    let archive = real.join("box.7z");
+    make_archive(&archive, &["a.txt"]);
+    let before = std::fs::read(&archive).unwrap();
+    let d = daemon_in(&real);
+    exchange(&d, unlock_request(&archive)).await;
+
+    let message = error_message(exchange(&d, passwd_request(&archive, "")).await);
+    assert_eq!(message, "an archive password must not be empty");
+
+    let missing = real.join("none.7z");
+    let message = error_message(exchange(&d, ready_request(&missing)).await);
+    assert_eq!(message, format!("no archive at {}", missing.display()));
+    let message = error_message(exchange(&d, passwd_request(&missing, NEW_PW)).await);
+    assert_eq!(message, format!("no archive at {}", missing.display()));
+
+    let plain = real.join("plain.7z");
+    let mut writer = sevenz_rust2::ArchiveWriter::create(&plain).unwrap();
+    writer
+        .push_archive_entry(sevenz_rust2::ArchiveEntry::new_file("a.txt"), Some(&b"alpha"[..]))
+        .unwrap();
+    writer.finish().unwrap();
+    let message = error_message(exchange(&d, ready_request(&plain)).await);
+    assert!(message.contains("its header is not encrypted"), "{message}");
+
+    let Response::Ok {
+        result: OpResult::CheckedOut { id, .. },
+    } = exchange(
+        &d,
+        Request::Checkout {
+            archive: archive.display().to_string(),
+            duration: Some("5m".into()),
+        },
+    )
+    .await
+    else {
+        panic!("expected a checkout");
+    };
+    let message = error_message(exchange(&d, passwd_request(&archive, NEW_PW)).await);
+    assert_eq!(
+        message,
+        format!("{} has a live checkout ({id}); check it in first", archive.display())
+    );
+    assert_eq!(std::fs::read(&archive).unwrap(), before);
+    assert!(cached_opens(&d, &archive));
+    drop(dir);
+}
+
+#[test]
+fn passwd_subject_and_log_line_never_carry_the_new_password() {
+    let request = passwd_request(std::path::Path::new("/a.7z"), "hunter2-new-secret");
+    assert_eq!(request_subject(&request), "passwd /a.7z");
+    let line = request_log_line(&request);
+    assert!(!line.contains("hunter2-new-secret"), "{line}");
+    assert!(line.contains("new_password: <redacted>"), "{line}");
+    assert_eq!(
+        request_subject(&ready_request(std::path::Path::new("/a.7z"))),
+        "ready /a.7z"
+    );
+}

@@ -442,3 +442,38 @@ fn move_round_trips_and_its_wire_shape_is_tagged() {
         )
     );
 }
+
+#[test]
+fn ready_and_passwd_round_trip() {
+    roundtrip_request(Request::Ready {
+        archive: "/a.7z".into(),
+    });
+    roundtrip_request(Request::Passwd {
+        archive: "/a.7z".into(),
+        new_password: Zeroizing::new("new-pw".to_string()),
+    });
+    roundtrip_response(Response::Ok {
+        result: OpResult::Ready,
+    });
+    roundtrip_response(Response::Ok {
+        result: OpResult::Rekeyed,
+    });
+    let line = encode_line(Request::Ready {
+        archive: "/a.7z".into(),
+    })
+    .unwrap();
+    assert_eq!(line, "{\"version\":1,\"type\":\"ready\",\"archive\":\"/a.7z\"}\n");
+}
+
+#[test]
+fn passwd_debug_is_redacted() {
+    let request = Request::Passwd {
+        archive: "/a.7z".into(),
+        new_password: Zeroizing::new("hunter2-new-secret".to_string()),
+    };
+    let shown = format!("{request:?}");
+    assert!(!shown.contains("hunter2-new-secret"), "{shown}");
+    assert_eq!(shown, r#"Passwd { archive: "/a.7z", new_password: <redacted> }"#);
+    let pretty = format!("{request:#?}");
+    assert!(!pretty.contains("hunter2-new-secret"), "{pretty}");
+}

@@ -144,6 +144,32 @@ pub fn request_with_password(
     }
 }
 
+/// `passwd`: `Ready` first, through the usual loop, so the current password is asked for (only
+/// when no key is cached) before the new one; then the new password, twice; then `Passwd`. A
+/// `NeedPassword` answer to `Passwd` means a `lock` dropped the key after `Ready`: an error, and
+/// the new password is never resent.
+pub fn passwd(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource, archive: &str) -> Result<()> {
+    let ready = Request::Ready {
+        archive: archive.to_string(),
+    };
+    match request_with_password(transport, passwords, &ready)? {
+        OpResult::Ready => {}
+        other => bail!("unexpected response to ready: {other:?}"),
+    }
+    let request = Request::Passwd {
+        archive: archive.to_string(),
+        new_password: passwords.new_password(&shown(archive))?,
+    };
+    match transport.send(&request)? {
+        Response::Ok {
+            result: OpResult::Rekeyed,
+        } => Ok(()),
+        Response::NeedPassword { .. } => bail!("the key for {} was dropped; run lokr passwd again", shown(archive)),
+        Response::Error { message } => bail!(message),
+        other => bail!("unexpected response to passwd: {other:?}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -171,6 +197,7 @@ mod tests {
         fn send(&mut self, request: &Request) -> Result<Response> {
             self.sent.push(match request {
                 Request::Unlock { archive, password } => format!("unlock {archive} {}", password.as_str()),
+                Request::Passwd { archive, new_password } => format!("passwd {archive} {}", new_password.as_str()),
                 other => format!("{other:?}"),
             });
             Ok(self.replies.pop_front().expect("unscripted request"))
@@ -279,5 +306,64 @@ mod tests {
         drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
         let err = SocketTransport::new(socket.clone()).send(&Request::Status).unwrap_err();
         assert_eq!(err.to_string(), no_daemon(&socket));
+    }
+
+    fn ready() -> Response {
+        Response::Ok {
+            result: OpResult::Ready,
+        }
+    }
+
+    fn rekeyed() -> Response {
+        Response::Ok {
+            result: OpResult::Rekeyed,
+        }
+    }
+
+    /// Cold cache: `Ready` asks, the current password unlocks, `Ready` again, then the new
+    /// password (two lines) goes out in `Passwd`.
+    #[test]
+    fn passwd_asks_for_the_current_password_first_then_the_new_one_twice() {
+        let mut transport = Scripted::new(vec![need("/a.7z"), unlocked(), ready(), rekeyed()]);
+        let mut passwords = StdinPasswords::new(&b"old\nnew\nnew\n"[..]);
+        passwd(&mut transport, &mut passwords, "/a.7z").unwrap();
+        assert_eq!(
+            transport.sent,
+            vec![
+                r#"Ready { archive: "/a.7z" }"#.to_string(),
+                "unlock /a.7z old".to_string(),
+                r#"Ready { archive: "/a.7z" }"#.to_string(),
+                "passwd /a.7z new".to_string(),
+            ]
+        );
+    }
+
+    /// A cached key: no current password is read, only the new one.
+    #[test]
+    fn passwd_with_a_cached_key_reads_only_the_new_password() {
+        let mut transport = Scripted::new(vec![ready(), rekeyed()]);
+        let mut passwords = StdinPasswords::new(&b"new\nnew\n"[..]);
+        passwd(&mut transport, &mut passwords, "/a.7z").unwrap();
+        assert_eq!(transport.sent[1], "passwd /a.7z new");
+    }
+
+    /// A `lock` raced the `Ready`: the CLI stops and never resends the new password.
+    #[test]
+    fn passwd_answered_with_need_password_stops_without_resending() {
+        let mut transport = Scripted::new(vec![ready(), need("/a.7z")]);
+        let mut passwords = StdinPasswords::new(&b"new\nnew\nnever-read\n"[..]);
+        let err = passwd(&mut transport, &mut passwords, "/a.7z").unwrap_err();
+        assert_eq!(err.to_string(), "the key for /a.7z was dropped; run lokr passwd again");
+        assert_eq!(transport.sent.len(), 2);
+    }
+
+    /// A mismatched new password is refused before `Passwd` is sent.
+    #[test]
+    fn passwd_with_mismatched_new_passwords_sends_nothing() {
+        let mut transport = Scripted::new(vec![ready()]);
+        let mut passwords = StdinPasswords::new(&b"new\nwen\n"[..]);
+        let err = passwd(&mut transport, &mut passwords, "/a.7z").unwrap_err();
+        assert_eq!(err.to_string(), "passwords do not match");
+        assert_eq!(transport.sent.len(), 1);
     }
 }

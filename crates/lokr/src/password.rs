@@ -1,5 +1,6 @@
-//! Where passwords come from: the tty (rpassword, confirmed twice for a new archive) or
-//! `--password-stdin` (one line per prompt, in prompt order; a new archive reads the line twice, like the tty).
+//! Where passwords come from: the tty (rpassword, confirmed twice for a new archive and for
+//! `passwd`'s new password) or `--password-stdin` (one line per prompt, in prompt order; a new
+//! archive and a new password read the line twice, like the tty).
 //! Every password lives in a `Zeroizing` buffer.
 
 use std::io::{self, Read};
@@ -14,6 +15,9 @@ const PASSWORD_CAPACITY: usize = 4096;
 pub trait PasswordSource {
     /// The password for `archive`; `create` when the archive does not exist yet.
     fn password(&mut self, archive: &str, create: bool) -> Result<Zeroizing<String>>;
+
+    /// `passwd`'s new password for `archive`, asked twice; the two must match.
+    fn new_password(&mut self, archive: &str) -> Result<Zeroizing<String>>;
 }
 
 /// `--password-stdin`: reads one byte at a time from an unbuffered reader, so no buffer outside
@@ -70,21 +74,37 @@ impl<R: Read> StdinPasswords<R> {
     }
 }
 
-impl<R: Read> PasswordSource for StdinPasswords<R> {
-    /// An existing archive takes one line. A new archive takes two, which must match, like the
-    /// tty's confirmation prompt: a typo must not become the archive's password.
-    fn password(&mut self, archive: &str, create: bool) -> Result<Zeroizing<String>> {
-        log::debug!("password: reading stdin for {archive} (create={create})");
+/// What a stdin read is for: the words its errors use.
+enum StdinRead<'a> {
+    Existing,
+    NewArchive,
+    NewPassword(&'a str),
+}
+
+impl<R: Read> StdinPasswords<R> {
+    /// One password line, plus a confirmation line that must match it unless `read` is
+    /// [`StdinRead::Existing`].
+    fn read(&mut self, archive: &str, read: StdinRead<'_>) -> Result<Zeroizing<String>> {
         let (bytes, _) = self.line(archive)?;
         if bytes.is_empty() {
-            bail!("--password-stdin: no password for {archive}");
+            match read {
+                StdinRead::NewPassword(_) => bail!("--password-stdin: no new password for {archive}"),
+                _ => bail!("--password-stdin: no password for {archive}"),
+            }
         }
-        if create {
+        let missing_confirmation = match read {
+            StdinRead::Existing => None,
+            StdinRead::NewArchive => Some(format!(
+                "--password-stdin: no confirmation line for new archive {archive}; a new archive reads its password twice"
+            )),
+            StdinRead::NewPassword(command) => Some(format!(
+                "--password-stdin: no confirmation line for the new password of {archive}; {command} reads the new password twice"
+            )),
+        };
+        if let Some(missing) = missing_confirmation {
             let (confirm, exhausted) = self.line(archive)?;
             if exhausted {
-                bail!(
-                    "--password-stdin: no confirmation line for new archive {archive}; a new archive reads its password twice"
-                );
+                bail!(missing);
             }
             if *confirm != *bytes {
                 bail!("passwords do not match");
@@ -97,6 +117,28 @@ impl<R: Read> PasswordSource for StdinPasswords<R> {
     }
 }
 
+impl<R: Read> PasswordSource for StdinPasswords<R> {
+    /// An existing archive takes one line. A new archive takes two, which must match, like the
+    /// tty's confirmation prompt: a typo must not become the archive's password.
+    fn password(&mut self, archive: &str, create: bool) -> Result<Zeroizing<String>> {
+        log::debug!("password: reading stdin for {archive} (create={create})");
+        self.read(
+            archive,
+            if create {
+                StdinRead::NewArchive
+            } else {
+                StdinRead::Existing
+            },
+        )
+    }
+
+    /// Two lines, which must match, as for a new archive.
+    fn new_password(&mut self, archive: &str) -> Result<Zeroizing<String>> {
+        log::debug!("password: reading stdin for the new password of {archive}");
+        self.read(archive, StdinRead::NewPassword("passwd"))
+    }
+}
+
 /// Why the tty prompt failed. No controlling terminal (a `setsid` child, cron, an agent session)
 /// opens `/dev/tty` with ENXIO; that is the user's cue to unlock in a terminal.
 fn read_error(archive: &str, error: io::Error) -> eyre::Report {
@@ -106,6 +148,16 @@ fn read_error(archive: &str, error: io::Error) -> eyre::Report {
         );
     }
     eyre::Report::new(error).wrap_err("cannot read the password")
+}
+
+/// No terminal for `passwd`'s new password: only `--password-stdin` can supply it.
+fn new_password_read_error(archive: &str, error: io::Error) -> eyre::Report {
+    if error.raw_os_error() == Some(libc::ENXIO) {
+        return eyre::eyre!(
+            "no terminal to ask for the new password of {archive}; run lokr passwd {archive} in a terminal, or pass --password-stdin"
+        );
+    }
+    eyre::Report::new(error).wrap_err("cannot read the new password")
 }
 
 /// The tty prompt. A new archive is prompted twice and the two must match.
@@ -128,6 +180,24 @@ impl PasswordSource for TtyPasswords {
             if *confirm != *password {
                 bail!("passwords do not match");
             }
+        }
+        Ok(password)
+    }
+
+    fn new_password(&mut self, archive: &str) -> Result<Zeroizing<String>> {
+        let password = Zeroizing::new(
+            rpassword::prompt_password(format!("New password for {archive}: "))
+                .map_err(|e| new_password_read_error(archive, e))?,
+        );
+        if password.is_empty() {
+            bail!("an archive password must not be empty");
+        }
+        let confirm = Zeroizing::new(
+            rpassword::prompt_password(format!("Confirm new password for {archive}: "))
+                .map_err(|e| new_password_read_error(archive, e))?,
+        );
+        if *confirm != *password {
+            bail!("passwords do not match");
         }
         Ok(password)
     }
@@ -178,6 +248,44 @@ mod tests {
             .password("/new.7z", true)
             .unwrap_err();
         assert_eq!(err.to_string(), "passwords do not match");
+    }
+
+    /// `passwd`: after the current password (one line, only when no key is cached), the new one
+    /// takes two lines that must match.
+    #[test]
+    fn a_new_password_reads_two_lines_after_the_current_one() {
+        let mut source = StdinPasswords::new(&b"old\nnew\r\nnew\n"[..]);
+        assert_eq!(source.password("/a.7z", false).unwrap().as_str(), "old");
+        assert_eq!(source.new_password("/a.7z").unwrap().as_str(), "new");
+    }
+
+    #[test]
+    fn a_new_password_refuses_a_mismatch_an_empty_line_and_a_missing_confirmation() {
+        let err = StdinPasswords::new(&b"new\nnwe\n"[..])
+            .new_password("/a.7z")
+            .unwrap_err();
+        assert_eq!(err.to_string(), "passwords do not match");
+        let err = StdinPasswords::new(&b"\nnew\n"[..]).new_password("/a.7z").unwrap_err();
+        assert_eq!(err.to_string(), "--password-stdin: no new password for /a.7z");
+        let err = StdinPasswords::new(&b"new\n"[..]).new_password("/a.7z").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "--password-stdin: no confirmation line for the new password of /a.7z; passwd reads the new password twice"
+        );
+    }
+
+    #[test]
+    fn no_terminal_for_a_new_password_names_passwd_and_password_stdin() {
+        let err = new_password_read_error("/a.7z", io::Error::from_raw_os_error(libc::ENXIO));
+        assert_eq!(
+            err.to_string(),
+            "no terminal to ask for the new password of /a.7z; run lokr passwd /a.7z in a terminal, or pass --password-stdin"
+        );
+        let err = new_password_read_error("/a.7z", io::Error::from_raw_os_error(libc::EIO));
+        assert!(
+            format!("{err:#}").starts_with("cannot read the new password: "),
+            "{err:#}"
+        );
     }
 
     #[test]

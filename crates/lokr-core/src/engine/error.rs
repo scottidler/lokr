@@ -101,6 +101,15 @@ pub enum EngineError {
         mismatch: InventoryMismatch,
     },
 
+    /// The staging filesystem has less free space than the plaintext a rekey would stage.
+    #[error("not enough space in {} to stage {}: {free} bytes free, {needed} bytes needed", shown(.dir), shown(.archive))]
+    NoSpace {
+        archive: PathBuf,
+        dir: PathBuf,
+        free: u64,
+        needed: u64,
+    },
+
     /// The write failed before the rename: the original archive is untouched and the temp file
     /// is removed.
     #[error("archive {} not published: {cause}", shown(.archive))]

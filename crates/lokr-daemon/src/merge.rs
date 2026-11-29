@@ -1,7 +1,8 @@
-//! `merge`'s plaintext staging root, `$XDG_RUNTIME_DIR/lokr/merge/` (tmpfs). The engine stages a
-//! merge source's decoded entries in its own fresh dir under this root and removes that dir when
-//! the merge ends. A daemon killed mid-merge leaves its dir behind; the next daemon clears the
-//! root at startup, while it holds the instance lock and before it serves anything.
+//! The plaintext staging root of `merge` and `passwd`, `$XDG_RUNTIME_DIR/lokr/merge/` (tmpfs). The
+//! engine stages a merge source's decoded entries, or the entries of an archive being re-encrypted,
+//! in its own fresh dir under this root and removes that dir when the operation ends. A daemon
+//! killed mid-operation leaves its dir behind; the next daemon clears the root at startup, while
+//! it holds the instance lock and before it serves anything.
 
 use std::fs;
 use std::io;

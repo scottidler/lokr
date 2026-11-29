@@ -16,6 +16,8 @@ const PASSWORD: &str = "Zebra-Quartz-9931-custody";
 const RM_PASSWORD: &str = "Walrus-Ember-4417-remove";
 const LS_PASSWORD: &str = "Heron-Quartz-9063-listing";
 const GET_PASSWORD: &str = "Kestrel-Marble-3378-getting";
+/// `box.7z`'s password after `passwd`.
+const PASSWD_PASSWORD: &str = "Ptarmigan-Slate-6620-passwd";
 
 /// What `lokr` says when nothing answers on `env`'s socket.
 fn no_daemon(env: &Env) -> String {
@@ -145,6 +147,18 @@ fn password_never_logged() {
         "get of an archive the password does not open"
     );
 
+    // `passwd` on a cached archive: the new password goes out in a `Passwd` request, twice on
+    // stdin; neither log may carry it.
+    let out = env.lokr(
+        &["--password-stdin", "passwd", "box.7z"],
+        &format!("{PASSWD_PASSWORD}\n{PASSWD_PASSWORD}\n"),
+    );
+    assert!(out.status.success(), "passwd: {}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        format!("changed the password of {}\n", env.shown(&existing))
+    );
+
     let status = env.lokr(&["status"], "");
     assert!(status.status.success(), "status: {}", text(&status.stderr));
     let shown = text(&status.stdout);
@@ -158,7 +172,8 @@ fn password_never_logged() {
         !shown.contains(PASSWORD)
             && !shown.contains(RM_PASSWORD)
             && !shown.contains(LS_PASSWORD)
-            && !shown.contains(GET_PASSWORD),
+            && !shown.contains(GET_PASSWORD)
+            && !shown.contains(PASSWD_PASSWORD),
         "{shown}"
     );
 
@@ -169,7 +184,18 @@ fn password_never_logged() {
     let rm_utf16: Vec<u8> = RM_PASSWORD.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let ls_utf16: Vec<u8> = LS_PASSWORD.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let get_utf16: Vec<u8> = GET_PASSWORD.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let passwd_utf16: Vec<u8> = PASSWD_PASSWORD.encode_utf16().flat_map(u16::to_le_bytes).collect();
     for (path, bytes) in &logs {
+        assert!(
+            !contains(bytes, PASSWD_PASSWORD.as_bytes()),
+            "passwd's new password in {}",
+            path.display()
+        );
+        assert!(
+            !contains(bytes, &passwd_utf16),
+            "UTF-16 passwd new password in {}",
+            path.display()
+        );
         assert!(
             !contains(bytes, GET_PASSWORD.as_bytes()),
             "get password in {}",
@@ -196,7 +222,12 @@ fn password_never_logged() {
         assert!(!contains(bytes, &rm_utf16), "UTF-16 rm password in {}", path.display());
     }
     // The redacted request lines are in both logs, so logging really ran at this level.
-    for (name, line) in [("lokr-daemon.log", "request: Unlock"), ("lokr.log", "send: Unlock")] {
+    for (name, line) in [
+        ("lokr-daemon.log", "request: Unlock"),
+        ("lokr.log", "send: Unlock"),
+        ("lokr-daemon.log", "request: Passwd"),
+        ("lokr.log", "send: Passwd"),
+    ] {
         let (_, bytes) = logs
             .iter()
             .find(|(path, _)| path.ends_with(name))
