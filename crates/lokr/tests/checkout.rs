@@ -174,7 +174,7 @@ fn checkout_extracts_to_runtime_dir_and_prints_the_durability_boundary() {
     let stderr = text(&out.stderr);
     assert!(
         stderr.contains(&format!(
-            "edits are saved only by `lokr checkin {}` or at expiry; until then they live on tmpfs and are lost on reboot, crash or power loss",
+            "edits are saved only by `lokr checkin {}`, or at expiry while its key is cached (an expiry without the key deletes them); until then they live on tmpfs and are lost on reboot, crash or power loss",
             env.shown(&archive)
         )),
         "{stderr}"
@@ -253,8 +253,10 @@ fn expiry_writes_back_edited_and_new() {
     drop(daemon);
 }
 
+/// No plaintext outlives its expiry: with no key cached at expiry, the checkout is deleted, edits
+/// included, the archive is left alone, and the log names what was lost.
 #[test]
-fn expiry_without_key_keeps_edits() {
+fn expiry_without_key_deletes_the_checkout() {
     let env = Env::new();
     let archive = make_box(&env);
     let first = start(&env);
@@ -267,39 +269,19 @@ fn expiry_without_key_keeps_edits() {
 
     set_clock(&env, LATER);
     let second = start(&env);
-    wait_until("the unchanged files to go", || !dir.join("dir/b.txt").exists());
-
-    assert_eq!(fs::read(dir.join("a.txt")).expect("edit kept"), b"alpha edited");
-    assert_eq!(fs::read(dir.join("new.txt")).expect("new kept"), b"brand new");
-    assert!(!dir.join("dir/empty.dat").exists(), "unchanged empty file unlinked");
-    assert!(manifest_of(&dir).exists(), "manifest kept for the retry");
+    wait_until("the checkout to be deleted", || {
+        !dir.exists() && !manifest_of(&dir).exists()
+    });
     assert_eq!(
         fs::read(&archive).expect("archive"),
         before,
         "nothing written without a key"
     );
     wait_until("the error in the log", || {
-        contains(
-            &daemon_log(&env),
-            format!("checkout {}: no key for", id_of(&dir)).as_bytes(),
-        )
+        contains(&daemon_log(&env), format!("checkout {} of", id_of(&dir)).as_bytes())
+            && contains(&daemon_log(&env), b"deleted it, 2 edited or new files lost")
     });
-    assert!(status(&env).contains("\"unsaved-edits\":true"));
-
-    let out = env.lokr(&["--password-stdin", "unlock", "box.7z"], &stdin());
-    assert!(out.status.success(), "unlock: {}", text(&out.stderr));
-    wait_until("the retry after unlock", || {
-        !dir.exists() && !manifest_of(&dir).exists()
-    });
-    assert_eq!(
-        archived(&archive),
-        expected(&[
-            ("a.txt", b"alpha edited"),
-            ("dir/b.txt", b"bravo"),
-            ("dir/empty.dat", b""),
-            ("new.txt", b"brand new"),
-        ])
-    );
+    assert!(status(&env).contains("\"checkouts\":[]"));
     drop(second);
 }
 

@@ -49,7 +49,7 @@ pub struct Manifest {
     /// The archive's stamp the checkout was extracted from, or last wrote back over. `None` for a
     /// manifest from before stamps: prune refuses.
     pub archive_stamp: Option<ArchiveStamp>,
-    /// lokr removed files from the checkout dir itself (keyless expiry, settlement): what is
+    /// lokr removed files from the checkout dir itself (a settlement that gave up partway): what is
     /// missing may not be the user's deletions, so prune refuses.
     pub lokr_unlinked: bool,
     /// A write-back of this checkout published but its durability was not confirmed: the next

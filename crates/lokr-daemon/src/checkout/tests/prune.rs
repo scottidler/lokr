@@ -172,7 +172,7 @@ fn prune_refuses_an_archive_changed_since_the_checkout_and_changes_nothing() {
     assert!(matches!(checkouts.lookup(&manifest.id).unwrap(), Lookup::Live { .. }));
 }
 
-/// Keyless expiry removed the unchanged files (a partial cleanup: the edit stays) and set
+/// lokr removed the unchanged files (a checkin that gave up partway: the edit stays) and set
 /// `lokr_unlinked` first; a later prune with the key is refused and changes nothing.
 #[test]
 fn prune_refuses_after_lokr_unlinked_files_itself() {
@@ -183,14 +183,7 @@ fn prune_refuses_after_lokr_unlinked_files_itself() {
         .unwrap();
     let dir = checkouts.dir_of(&manifest.id);
     fs::write(dir.join("a.txt"), b"edited").unwrap();
-    let settled = checkouts.settle(&manifest.id, None, SettleMode::Finish).unwrap();
-    assert_eq!(
-        settled,
-        Settled::WaitingForKey {
-            unsaved: 1,
-            unlinked: 1
-        }
-    );
+    lokr_unlinks_the_unchanged_files(&checkouts, &manifest.id);
     let saved = Manifest::load(&manifest_path(checkouts.root(), &manifest.id)).unwrap();
     assert!(saved.lokr_unlinked, "set and saved before the unlink");
 
@@ -222,7 +215,7 @@ fn prune_refuses_after_lokr_unlinked_files_itself() {
     );
 }
 
-/// Staff-engineer audit, P2 (Phase 9): after keyless expiry removed the unchanged files itself, a
+/// Staff-engineer audit, P2 (Phase 9): after lokr removed the unchanged files itself, a
 /// plain checkin cannot tell lokr's removals from the user's deletions, so it names none (a
 /// `lokr rm` hint would remove files the user kept) and says why.
 #[test]
@@ -234,14 +227,7 @@ fn a_plain_checkin_after_lokr_unlinked_files_names_no_deleted_files() {
         .unwrap();
     let dir = checkouts.dir_of(&manifest.id);
     fs::write(dir.join("a.txt"), b"edited").unwrap();
-    let settled = checkouts.settle(&manifest.id, None, SettleMode::Finish).unwrap();
-    assert_eq!(
-        settled,
-        Settled::WaitingForKey {
-            unsaved: 1,
-            unlinked: 1
-        }
-    );
+    lokr_unlinks_the_unchanged_files(&checkouts, &manifest.id);
     assert!(!dir.join("d/b.txt").exists(), "lokr removed the unchanged file");
 
     let settled = checkouts
@@ -289,9 +275,9 @@ fn prune_keeps_an_archived_empty_dir_removed_from_the_checkout() {
     assert_eq!(names(&fx), ["a.txt", "d/b.txt", "empty"]);
 }
 
-/// A prune with no key unlinks nothing (so a resend with the key can still prune) and waits.
+/// A prune with no key unlinks nothing, so a resend with the key can still prune.
 #[test]
-fn prune_without_a_key_waits_and_unlinks_nothing() {
+fn prune_without_a_key_unlinks_nothing() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
@@ -306,13 +292,7 @@ fn prune_without_a_key_waits_and_unlinks_nothing() {
     );
 
     let settled = checkouts.settle(&manifest.id, None, SettleMode::FinishPruning).unwrap();
-    assert_eq!(
-        settled,
-        Settled::WaitingForKey {
-            unsaved: 0,
-            unlinked: 0
-        }
-    );
+    assert_eq!(settled, Settled::NoKey { unsaved: 0 });
     assert!(dir.join("d/b.txt").exists());
     let saved = Manifest::load(&manifest_path(checkouts.root(), &manifest.id)).unwrap();
     assert!(!saved.lokr_unlinked);
@@ -600,4 +580,13 @@ fn an_entry_named_like_a_lokr_helper_is_not_lost_from_an_untouched_checkout() {
     );
     assert_eq!(names(&fx), before, "every entry survives");
     assert!(!dir.exists());
+}
+
+/// What a checkin that gives up partway leaves (`settle_locked` marks, then unlinks, then finds a
+/// file changed three rounds running): `lokr_unlinked` saved, then the unchanged files gone.
+fn lokr_unlinks_the_unchanged_files(checkouts: &Checkouts, id: &str) {
+    let mut manifest = checkouts.state().unwrap().live[id].manifest.clone();
+    checkouts.mark_unlinked(id, &mut manifest).unwrap();
+    let unlinked = tree::unlink_saved(&checkouts.dir_of(id), &manifest.entries).unwrap();
+    assert_eq!(unlinked, 1);
 }

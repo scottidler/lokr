@@ -205,10 +205,10 @@ fn a_second_checkout_reuses_the_live_one_and_extends_to_the_later_deadline() {
     assert_eq!(checkouts.live_ids().unwrap(), [first.id]);
 }
 
-/// G5: an expired checkout, or one whose expiry is waiting for a key, is not live: a checkout
-/// makes a new one beside it.
+/// G5: an expired checkout, or one whose expiry is in flight, is not live: a checkout makes a
+/// new one beside it.
 #[test]
-fn an_expired_or_key_waiting_checkout_is_not_reused() {
+fn an_expired_or_expiring_checkout_is_not_reused() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let stale = checkouts
@@ -223,20 +223,19 @@ fn an_expired_or_key_waiting_checkout_is_not_reused() {
     fx.clock.advance(Duration::from_secs(61));
     let due = checkouts.take_due().unwrap().0;
     assert_eq!(due.len(), 2);
-    for id in &due {
-        checkouts.attempt_done(id, Attempt::NeedsKey).unwrap();
-    }
-    fx.clock.advance(Duration::from_secs(1));
     let newest = checkouts
         .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap();
-    assert!(!due.contains(&newest.id), "a checkout waiting for a key is not reused");
+    assert!(
+        !due.contains(&newest.id),
+        "a checkout whose expiry is in flight is not reused"
+    );
 }
 
-/// G5: `is_reusable` refuses a checkout waiting for a key on its own, not only through its expiry
-/// (the scheduler only parks expired checkouts, so the expiry check alone would also refuse it).
+/// G5: `is_reusable` refuses a checkout whose expiry is in flight or due for a retry on its own,
+/// not only through its expiry.
 #[test]
-fn a_key_waiting_checkout_is_never_reusable() {
+fn an_expiring_checkout_is_never_reusable() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
@@ -245,9 +244,9 @@ fn a_key_waiting_checkout_is_never_reusable() {
     let mut state = checkouts.state().unwrap();
     let tracked = state.live.get_mut(&manifest.id).unwrap();
     assert!(is_reusable(tracked, fx.clock.now()));
-    tracked.waiting = true;
+    tracked.retry_at = Some(fx.clock.now());
     assert!(!is_reusable(tracked, fx.clock.now()));
-    tracked.waiting = false;
+    tracked.retry_at = None;
     tracked.in_flight = true;
     assert!(!is_reusable(tracked, fx.clock.now()));
 }
@@ -749,8 +748,10 @@ fn finish_writes_back_and_removes() {
     );
 }
 
+/// A settle with no key and an edit touches nothing: no file is unlinked and nothing is marked
+/// as removed by lokr, so a later prune is still allowed.
 #[test]
-fn finish_without_key_unlinks_unchanged_and_keeps_edits() {
+fn finish_without_key_touches_nothing() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
@@ -760,16 +761,15 @@ fn finish_without_key_unlinks_unchanged_and_keeps_edits() {
     fs::write(dir.join("a.txt"), b"edited").unwrap();
 
     let settled = checkouts.settle(&manifest.id, None, SettleMode::Finish).unwrap();
-    assert_eq!(
-        settled,
-        Settled::WaitingForKey {
-            unsaved: 1,
-            unlinked: 1
-        }
-    );
-    assert!(!dir.join("d/b.txt").exists());
+    assert_eq!(settled, Settled::NoKey { unsaved: 1 });
     assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"edited");
-    assert!(checkouts.has_unsaved(&manifest.id).unwrap());
+    assert_eq!(
+        fs::read(dir.join("d/b.txt")).unwrap(),
+        b"bravo",
+        "the unchanged file stays"
+    );
+    let saved = Manifest::load(&manifest_path(checkouts.root(), &manifest.id)).unwrap();
+    assert!(!saved.lokr_unlinked);
     assert_eq!(fx.contents()["a.txt"], sha(b"alpha"));
 }
 
@@ -807,7 +807,7 @@ fn save_only_writes_back_keeps_the_checkout_and_records_what_was_saved() {
 }
 
 #[test]
-fn take_due_follows_the_clock_and_skips_in_flight_and_waiting() {
+fn take_due_follows_the_clock_and_skips_in_flight() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
@@ -820,40 +820,11 @@ fn take_due_follows_the_clock_and_skips_in_flight_and_waiting() {
     fx.clock.advance(Duration::from_secs(61));
     assert_eq!(checkouts.take_due().unwrap().0, vec![manifest.id.clone()]);
     assert!(checkouts.take_due().unwrap().0.is_empty(), "in flight");
-    checkouts.attempt_done(&manifest.id, Attempt::NeedsKey).unwrap();
-    assert!(checkouts.take_due().unwrap().0.is_empty(), "waiting for a key");
-    checkouts.retry_waiting().unwrap();
-    assert_eq!(checkouts.take_due().unwrap().0, vec![manifest.id]);
 }
 
-/// Audit round 3 finding 7: an `Unlock` that lands while an expiry is in flight is not lost. The
-/// attempt that then ends for want of a key runs again at once.
+/// A failed discard retries on the scheduler after `ERROR_RETRY`.
 #[test]
-fn an_unlock_during_an_expiry_in_flight_is_not_lost() {
-    let fx = Fixture::new();
-    let checkouts = fx.checkouts();
-    let manifest = checkouts
-        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
-        .unwrap();
-    fx.clock.advance(Duration::from_secs(61));
-    assert_eq!(checkouts.take_due().unwrap().0, vec![manifest.id.clone()]);
-    // The worker resolved no key; the Unlock lands before it reports.
-    checkouts.retry_waiting().unwrap();
-    checkouts.attempt_done(&manifest.id, Attempt::NeedsKey).unwrap();
-    assert_eq!(
-        checkouts.take_due().unwrap().0,
-        vec![manifest.id.clone()],
-        "the unlock during the attempt releases it"
-    );
-    // The next attempt without an unlock waits as before.
-    checkouts.attempt_done(&manifest.id, Attempt::NeedsKey).unwrap();
-    assert!(checkouts.take_due().unwrap().0.is_empty(), "waiting for a key");
-}
-
-/// Audit round 3 finding 7: only a missing key parks a checkout until an `Unlock`; any other
-/// failure retries on the scheduler after `ERROR_RETRY`.
-#[test]
-fn a_failed_expiry_retries_on_the_scheduler_without_an_unlock() {
+fn a_failed_expiry_retries_on_the_scheduler() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
@@ -869,10 +840,10 @@ fn a_failed_expiry_retries_on_the_scheduler_without_an_unlock() {
     assert_eq!(checkouts.take_due().unwrap().0, vec![manifest.id]);
 }
 
-/// Audit round 3 finding 7, through `expire`: an archive that cannot be read is a failure, not a
-/// missing key, so the checkout retries without an unlock.
+/// No plaintext outlives its expiry: an archive that cannot be read fails the settle, so the
+/// expiry deletes the checkout, edit included, and leaves the archive alone.
 #[test]
-fn expire_with_an_unreadable_archive_retries_on_the_scheduler() {
+fn expire_with_an_unreadable_archive_deletes_the_checkout() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
@@ -887,18 +858,64 @@ fn expire_with_an_unreadable_archive_retries_on_the_scheduler() {
 
     assert_eq!(checkouts.take_due().unwrap().0.len(), 1);
     expiry::expire(&keys, &checkouts, &manifest.id);
-    assert!(dir.join("a.txt").exists(), "a failed expiry keeps the checkout");
-    assert!(checkouts.take_due().unwrap().0.is_empty());
-    fx.clock.advance(ERROR_RETRY);
-    assert_eq!(
-        checkouts.take_due().unwrap().0,
-        vec![manifest.id],
-        "retries with no unlock"
-    );
+    assert!(!dir.exists(), "the checkout dir is deleted");
+    assert!(!manifest_path(checkouts.root(), &manifest.id).exists());
+    assert!(matches!(
+        checkouts.lookup(&manifest.id).unwrap(),
+        Lookup::Finished { .. }
+    ));
+    assert_eq!(fs::read(fx.archive()).unwrap(), b"not a 7z any more");
 }
 
 #[test]
-fn expire_with_a_cached_key_checks_in_and_without_one_waits() {
+fn expire_with_a_cached_key_checks_in_and_without_one_deletes() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    // Another password, so the cached key of box.7z does not open it.
+    let other = fx.root().join("other.7z");
+    let other_key = ArchiveKey::new("another-password").unwrap();
+    add(
+        &other,
+        &other_key,
+        vec![NewEntry::File {
+            name: "a.txt".into(),
+            source: EntrySource::Bytes(b"alpha".to_vec()),
+        }],
+        ClashRule::Replace,
+        &fx.locks(),
+        &WriteHooks::none(),
+    )
+    .unwrap();
+    let kept = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let lost = checkouts.checkout(&other, &other_key, Duration::from_secs(60)).unwrap();
+    for id in [&kept.id, &lost.id] {
+        fs::write(checkouts.dir_of(id).join("a.txt"), b"edited").unwrap();
+    }
+    let other_before = fs::read(&other).unwrap();
+    let keys = Mutex::new(KeyStore::default());
+    crate::custody::unlock(&keys, &fx.archive(), PW).unwrap();
+    fx.clock.advance(Duration::from_secs(61));
+
+    assert_eq!(checkouts.take_due().unwrap().0.len(), 2);
+    expiry::expire(&keys, &checkouts, &kept.id);
+    expiry::expire(&keys, &checkouts, &lost.id);
+    assert!(!checkouts.dir_of(&kept.id).exists());
+    assert_eq!(
+        fx.contents()["a.txt"],
+        sha(b"edited"),
+        "the cached key writes the edit back"
+    );
+    assert!(!checkouts.dir_of(&lost.id).exists(), "no key: deleted, edit included");
+    assert!(!manifest_path(checkouts.root(), &lost.id).exists());
+    assert_eq!(fs::read(&other).unwrap(), other_before, "nothing written without a key");
+    assert!(checkouts.live_ids().unwrap().is_empty());
+    assert!(checkouts.take_due().unwrap().0.is_empty(), "nothing left to retry");
+}
+
+#[test]
+fn discard_deletes_the_dir_and_manifest_and_counts_the_edits() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
@@ -906,20 +923,20 @@ fn expire_with_a_cached_key_checks_in_and_without_one_waits() {
         .unwrap();
     let dir = checkouts.dir_of(&manifest.id);
     fs::write(dir.join("a.txt"), b"edited").unwrap();
-    fx.clock.advance(Duration::from_secs(61));
-    let keys = Mutex::new(KeyStore::default());
+    fs::write(dir.join("d/new.txt"), b"new").unwrap();
 
-    assert_eq!(checkouts.take_due().unwrap().0.len(), 1);
-    expiry::expire(&keys, &checkouts, &manifest.id);
-    assert!(dir.join("a.txt").exists(), "no key: the edit stays");
-    assert!(checkouts.take_due().unwrap().0.is_empty(), "waits for an unlock");
-
-    crate::custody::unlock(&keys, &fx.archive(), PW).unwrap();
-    checkouts.retry_waiting().unwrap();
-    assert_eq!(checkouts.take_due().unwrap().0.len(), 1);
-    expiry::expire(&keys, &checkouts, &manifest.id);
+    assert_eq!(checkouts.discard(&manifest.id).unwrap(), 2);
     assert!(!dir.exists());
-    assert_eq!(fx.contents()["a.txt"], sha(b"edited"));
+    assert!(!manifest_path(checkouts.root(), &manifest.id).exists());
+    assert!(matches!(
+        checkouts.lookup(&manifest.id).unwrap(),
+        Lookup::Finished { .. }
+    ));
+    assert_eq!(
+        checkouts.discard(&manifest.id).unwrap(),
+        0,
+        "a second discard is a no-op"
+    );
 }
 
 #[test]
@@ -966,8 +983,8 @@ fn recover_picks_up_manifests_and_clears_half_states() {
     assert!(!root.join("0badc0de").exists(), "dir without manifest removed");
     assert!(!root.join(".0123abcd.json.tmp").exists());
     assert!(
-        root.join("feedface.json").exists() && root.join("feedface").exists(),
-        "unreadable left alone"
+        !root.join("feedface.json").exists() && !root.join("feedface").exists(),
+        "an unreadable manifest is deleted with its dir"
     );
 }
 

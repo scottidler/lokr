@@ -8,7 +8,6 @@ mod common;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use common::{Daemon, Env, text};
 use lokr_core::digest::Sha256Digest;
@@ -16,9 +15,6 @@ use lokr_core::engine::{self, ArchiveKey, ClashRule, EntrySource, NewEntry, Writ
 
 const PASSWORD: &str = "Heron-Basalt-6402-prune";
 const CLOCK_ENV: &str = "LOKR_TEST_CLOCK";
-const WAIT: Duration = Duration::from_secs(20);
-/// Past the default checkout duration.
-const LATER: u64 = 3 * 3600;
 
 fn stdin() -> String {
     format!("{PASSWORD}\n")
@@ -31,10 +27,6 @@ fn key() -> ArchiveKey {
 fn start(env: &Env) -> Daemon {
     let clock = env.root().join("clock");
     env.start_daemon_with(&[(CLOCK_ENV, clock.as_os_str())])
-}
-
-fn set_clock(env: &Env, secs: u64) {
-    fs::write(env.root().join("clock"), format!("{secs}\n")).expect("write clock");
 }
 
 /// `box.7z` in the work dir holding `a.txt`, `one.log` and `dir/b.txt`.
@@ -109,14 +101,6 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         }
     }
     files
-}
-
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + WAIT;
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 /// Phase 9 criterion 1: a file deleted in the checkout is removed by `checkin --prune <archive>`.
@@ -216,56 +200,6 @@ fn checkin_prune_refuses_an_archive_changed_during_the_checkout() {
         "{stdout}"
     );
     drop(daemon);
-}
-
-/// Phase 9 criterion 3: keyless expiry removed the unchanged files; `checkin --prune` then exits 1
-/// (before asking for a password, and after an unlock), and every archived entry survives with
-/// its hash.
-#[test]
-fn checkin_prune_refuses_after_keyless_expiry_removed_files() {
-    let env = Env::new();
-    let archive = make_box(&env);
-    let first = start(&env);
-    let dir = checkout(&env);
-    let id = id_of(&dir);
-    fs::write(dir.join("new.txt"), b"brand new").expect("new");
-    // Killed, not stopped: no shutdown save, and the next daemon holds no key.
-    drop(first);
-    let entries = archived(&archive);
-
-    set_clock(&env, LATER);
-    let second = start(&env);
-    wait_until("keyless expiry to remove the unchanged files", || {
-        !dir.join("a.txt").exists()
-    });
-    assert!(dir.join("new.txt").exists(), "the new file is kept");
-    let manifest = dir.with_extension("json");
-    let dir_before = snapshot(&dir);
-    let manifest_before = fs::read(&manifest).expect("manifest");
-
-    let out = env.lokr(&["--password-stdin", "checkin", "--prune", &id], &stdin());
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
-    assert_eq!(
-        text(&out.stderr),
-        "Error: lokr removed files from this checkout itself; pruned nothing\n"
-    );
-    assert_eq!(snapshot(&dir), dir_before);
-    assert_eq!(fs::read(&manifest).expect("manifest"), manifest_before);
-    assert_eq!(archived(&archive), entries);
-
-    let out = env.lokr(&["--password-stdin", "unlock", "box.7z"], &stdin());
-    assert!(out.status.success(), "unlock: {}", text(&out.stderr));
-    let out = env.lokr(&["checkin", "--prune", &id], "");
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
-    assert!(text(&out.stderr).ends_with("pruned nothing\n"), "{}", text(&out.stderr));
-    // The unlock lets the waiting expiry check the checkout in (without pruning).
-    wait_until("the expiry after the unlock", || !dir.exists());
-    let after = archived(&archive);
-    for (name, digest) in &entries {
-        assert_eq!(after.get(name), Some(digest), "{name} survives with its hash");
-    }
-    assert_eq!(after["new.txt"], Sha256Digest::of(b"brand new"));
-    drop(second);
 }
 
 /// A deletion-only checkout checked in with `--prune` by archive on a cold key: the password is

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # tier: fast
 # 02 Checkout with automatic cleanup: an edit and a new file in a checkout reach the archive at
-# expiry, and the plaintext is gone; then the same through `checkin <archive>`, at once.
+# expiry, and the plaintext is gone; then the same through `checkin <archive>`, at once; then a
+# checkout whose archive is locked at expiry is deleted, edit included, and the archive untouched.
 # shellcheck source=lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 sandbox
@@ -49,5 +50,14 @@ assert_ls "$HOME/box.7z" "$(ls_tree "$W/expect-docs" docs)"
 mkdir out2
 lkn get -o out2 "$HOME/box.7z" docs >/dev/null
 same_tree "$W/expect-docs" out2/docs
+
+step "lock the archive, then let the checkout expire: it is deleted, edit and all"
+cp "$HOME/box.7z" "$W/box-before.7z"
+dir=$(lkn checkout "$HOME/box.7z" --for 5s 2>/dev/null)
+echo "never saved" >"$dir/docs/scratch.txt"
+lkn lock "$HOME/box.7z" >/dev/null
+wait_for "the expired checkout is deleted" 30 gone "$dir"
+wait_for "status shows no checkout" 10 no_checkouts
+cmp -s "$HOME/box.7z" "$W/box-before.7z" || fail "an expiry with no key wrote to the archive"
 
 no_plaintext

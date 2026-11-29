@@ -23,8 +23,8 @@ lokr lock --all
 
 - `lokr lock <archive>` drops that archive's cached key and prints `locked <archive>`. The archive needs `lokr unlock <archive>` before its next operation, even when another unlocked archive shares its password. Those other archives keep their keys.
 - `lokr lock --all` drops every key. With none cached it prints `nothing to lock`.
-- A watcher or checkout of a locked archive goes to `waiting for key`, as after a daemon restart. `lokr status` shows it (`lokr:status`). It resumes after the next `lokr unlock <archive>`.
-- A checkout's plaintext stays on tmpfs until it is checked in or expires. Locking does not remove it: check it in first (`lokr:checkout`) when the user wants nothing readable left behind.
+- A watcher of a locked archive goes to `waiting for key`, as after a daemon restart. `lokr status` shows it (`lokr:status`). It resumes after the next `lokr unlock <archive>`.
+- A checkout of a locked archive is deleted at expiry, edits included, unless the archive is unlocked again first. Check it in before locking (`lokr:checkout`) when the user has edits to keep.
 - Naming neither an archive nor `--all`, or both, is a usage error (exit 2).
 
 ## After locking

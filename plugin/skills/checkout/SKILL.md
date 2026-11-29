@@ -44,7 +44,7 @@ lokr checkin <ARCHIVE>
 ```
 
 - Takes the archive path or the checkout id. An existing file is read as the archive.
-- Unchanged files are removed. Edited and new files are written back. Deleted files stay in the archive by default: checkin lists them (a deleted directory stands for its subtree) and prints the `lokr rm <archive> <name>` line that removes them. If lokr itself removed unchanged files from the checkout (keyless expiry), checkin names none and says it cannot tell which files the user deleted; run `lokr ls` with the user to see what is left. Only files are tracked: an empty directory removed from the checkout stays in the archive, even with `--prune`.
+- Unchanged files are removed. Edited and new files are written back. Deleted files stay in the archive by default: checkin lists them (a deleted directory stands for its subtree) and prints the `lokr rm <archive> <name>` line that removes them. If lokr itself removed unchanged files from the checkout (a checkin that gave up because files kept changing), checkin names none and says it cannot tell which files the user deleted; run `lokr ls` with the user to see what is left. Only files are tracked: an empty directory removed from the checkout stays in the archive, even with `--prune`.
 - If the archive entry also changed since checkout, both are kept and the edit is saved as `<stem>.lokr-<8 hex><.ext>`; the output says so.
 - Output: `checked in <id>: N file(s) written back`.
 
@@ -59,16 +59,16 @@ lokr checkin --prune box.7z
 ```
 
 - Removes the files the user deleted from the checkout, in the same write. Output adds `<archive>: pruned N` and the names. Only use it when the user says those deletions are meant: there is no undo.
-- Refuses, writes nothing back and exits 1 (`... changed since the checkout; pruned nothing`) when the archive changed since the checkout, or when lokr itself removed a file from the checkout (keyless expiry does). Tell the user; do not retry. The checkout stays, so a plain `lokr checkin <archive>` saves the edits, and `lokr rm` removes a deleted file by hand.
+- Refuses, writes nothing back and exits 1 (`... changed since the checkout; pruned nothing`) when the archive changed since the checkout, or when lokr itself removed a file from the checkout. Tell the user; do not retry. The checkout stays, so a plain `lokr checkin <archive>` saves the edits, and `lokr rm` removes a deleted file by hand.
 - A checkout that already finished cannot be pruned (`has no checkout`): the daemon keeps no record of what it lost. Use `lokr rm <archive> <name>`.
 - Expiry and daemon shutdown never prune.
 
-Always check in when done, read-only or not, so the plaintext goes away now rather than at expiry. Until check-in, edits live only on tmpfs and are lost on reboot or crash; `lokr status` shows them as `unsaved-edits: true`.
+Always check in when done, read-only or not, so the plaintext goes away now rather than at expiry. Until check-in, edits live only on tmpfs and are lost on reboot or crash; `lokr status` shows them as `unsaved-edits: true`. At expiry with no key cached (after `lokr lock` or a daemon restart), the checkout is deleted, edits included.
 
 ## Errors
 
 - `no archive at <path>`, `malformed checkout id`, `no checkout <id>`: exit 1, nothing changed.
 - `<archive> has no checkout; run lokr checkout <archive> to make one`.
 - `has a live checkout (<id>); check it in first`: what `lokr rm`, `lokr mv` and `lokr passwd` say while a checkout is open. Run `lokr checkin <archive>`, then retry.
-- `<archive> has N checkouts (<ids>); check one in by id`: an expired checkout waiting for its key sits beside a new one. Check in each by id.
+- `<archive> has N checkouts (<ids>); check one in by id`: an expired checkout still being written back sits beside a new one. Check in each by id.
 - `a checkout duration must be longer than zero` / `... is too long`: fix `--for`.

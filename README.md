@@ -137,6 +137,8 @@ lokr get box.7z notes.txt
 
 Extracts to `$XDG_RUNTIME_DIR/lokr/checkouts/<id>/` (tmpfs). It prints only the directory on stdout, so `cd "$(lokr checkout x.7z)"` works. The id, the expiry (local time) and the durability line go to stderr. `--for` takes a humantime duration (`30m`, `2h 30m`); the default comes from the config. A failed extract removes the partial directory and exits 1.
 
+No plaintext outlives its expiry. At expiry the daemon writes edited and new files back, then deletes the directory. When it cannot write them back (no key cached after `lokr lock` or a daemon restart, or a write-back that fails), it deletes the directory anyway, edits included, and logs how many files were lost. Check in before locking an archive or restarting the daemon to keep the edits.
+
 ```bash example
 lokr add box.7z notes.txt
 dir=$(lokr checkout box.7z --for 30m)
@@ -144,13 +146,13 @@ echo more >>"$dir/notes.txt"
 lokr checkin box.7z
 ```
 
-An archive has at most one live checkout. A second `lokr checkout` of the same archive returns the same directory, edits included, and moves its expiry to the later of the current one and now plus `--for`; it never shortens it. A checkout that has expired, or is waiting for a key, is not reused. `rm`, `mv` and `passwd` refuse an archive that has a live checkout (`has a live checkout (<id>); check it in first`).
+An archive has at most one live checkout. A second `lokr checkout` of the same archive returns the same directory, edits included, and moves its expiry to the later of the current one and now plus `--for`; it never shortens it. A checkout that has expired is not reused. `rm`, `mv` and `passwd` refuse an archive that has a live checkout (`has a live checkout (<id>); check it in first`).
 
 ### lokr checkin
 
-Takes a checkout id, or the archive path: an argument that names an existing file is the archive, an 8-hex-digit argument is an id, and anything else is `no archive at <path>`. An archive with no checkout, or with more than one (an expired one still waiting for its key beside a new one), is an error that says what to run. It runs the expiry action now: unchanged files are unlinked, edited and new files are written back, then the directory is removed. Prints `checked in <id>: N file(s) written back`.
+Takes a checkout id, or the archive path: an argument that names an existing file is the archive, an 8-hex-digit argument is an id, and anything else is `no archive at <path>`. An archive with no checkout, or with more than one (an expired one still being written back beside a new one), is an error that says what to run. It runs the expiry action now: unchanged files are unlinked, edited and new files are written back, then the directory is removed. Prints `checked in <id>: N file(s) written back`.
 
-Files you deleted from the checkout stay in the archive: checkin lists them (a deleted directory stands for its subtree) and prints the `lokr rm` line that removes them. If lokr itself removed unchanged files from the checkout (keyless expiry does), it cannot tell your deletions from its own, so it names none and says so (`lokr removed unchanged files from this checkout itself, so it cannot tell which files you deleted; ...`); check with `lokr ls`. Only files are tracked: an empty directory you remove from the checkout stays in the archive even with `--prune`, as one you create is not written back. If the archive entry also changed since checkout, both are kept and the checked-out version is renamed `<stem>.lokr-<first 8 hex of sha256><.ext>`.
+Files you deleted from the checkout stay in the archive: checkin lists them (a deleted directory stands for its subtree) and prints the `lokr rm` line that removes them. If lokr itself removed unchanged files from the checkout (a checkin that gave up because files kept changing does), it cannot tell your deletions from its own, so it names none and says so (`lokr removed unchanged files from this checkout itself, so it cannot tell which files you deleted; ...`); check with `lokr ls`. Only files are tracked: an empty directory you remove from the checkout stays in the archive even with `--prune`, as one you create is not written back. If the archive entry also changed since checkout, both are kept and the checked-out version is renamed `<stem>.lokr-<first 8 hex of sha256><.ext>`.
 
 With `--prune`, checkin removes the deleted files in the same write instead, and prints `<archive>: pruned N` and their names:
 
@@ -162,7 +164,7 @@ cd "$OLDPWD"
 lokr checkin --prune box.7z
 ```
 
-`--prune` refuses, writes nothing back and exits 1 (`... changed since the checkout; pruned nothing`) when the archive changed since the checkout, or when lokr itself removed a file from the checkout (keyless expiry does). Expiry and shutdown never prune. A finished checkout cannot be pruned afterwards (`has no checkout`): the daemon keeps no record of what it lost, so remove the file with `lokr rm <archive> <name>`.
+`--prune` refuses, writes nothing back and exits 1 (`... changed since the checkout; pruned nothing`) when the archive changed since the checkout, or when lokr itself removed a file from the checkout. Expiry and shutdown never prune. A finished checkout cannot be pruned afterwards (`has no checkout`): the daemon keeps no record of what it lost, so remove the file with `lokr rm <archive> <name>`.
 
 ### lokr merge
 
@@ -257,7 +259,7 @@ lokr lock --all
 lokr status
 ```
 
-A watcher or checkout of a locked archive goes to `waiting for key`, as after a restart; `lokr unlock <archive>` resumes it. A checkout's plaintext stays on tmpfs until it is checked in or expires. Locking an archive that holds no key still prints `locked`; naming neither an archive nor `--all`, or both, is a usage error (exit 2).
+A watcher of a locked archive goes to `waiting for key`, as after a restart; `lokr unlock <archive>` resumes it. A checkout of a locked archive is deleted at expiry, edits included, unless the archive is unlocked again first; check it in before locking to keep its edits. Locking an archive that holds no key still prints `locked`; naming neither an archive nor `--all`, or both, is a usage error (exit 2).
 
 ### lokr status
 

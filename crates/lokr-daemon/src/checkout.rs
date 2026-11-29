@@ -10,10 +10,13 @@
 //!   registered checkout or none that has started.
 //! - Settle (expiry and `checkin`): edited and new files are written back under the checkout
 //!   collision rule; files the archive holds are unlinked; then the dir and the manifest are
-//!   removed. With no key, only the unchanged files go. Deleted files shrink the archive only
-//!   under `checkin --prune` ([`SettleMode::FinishPruning`]), and only while the archive is
-//!   unchanged since the checkout and lokr itself removed no file from it; otherwise they are
-//!   reported, still in the archive.
+//!   removed. With no key nothing is unlinked: `checkin` asks for the password. Deleted files
+//!   shrink the archive only under `checkin --prune` ([`SettleMode::FinishPruning`]), and only
+//!   while the archive is unchanged since the checkout and lokr itself removed no file from it;
+//!   otherwise they are reported, still in the archive.
+//! - Discard (expiry that cannot settle): no plaintext outlives its expiry. An expiry with no key
+//!   cached, or whose settle fails, deletes the dir and the manifest, edits included
+//!   ([`Checkouts::discard`]).
 //! - Save (SIGTERM): edited and new files are written back, and the checkout stays.
 //!
 //! Every settle of one checkout holds that checkout's op lock, so a checkin, an expiry and the
@@ -54,8 +57,7 @@ const SETTLE_ROUNDS: usize = 3;
 /// How many random ids a create tries before giving up.
 const ID_ATTEMPTS: usize = 16;
 
-/// How long an expiry that failed for a reason other than a missing key waits before the
-/// scheduler runs it again.
+/// How long an expiry whose discard failed waits before the scheduler runs it again.
 pub const ERROR_RETRY: Duration = Duration::from_secs(30);
 
 /// What a settle is for.
@@ -86,8 +88,9 @@ pub enum Settled {
         deleted_unknown: bool,
         pruned: usize,
     },
-    /// No key and unsaved files: `unlinked` unchanged files removed, `unsaved` kept.
-    WaitingForKey { unsaved: usize, unlinked: usize },
+    /// No key and something to write back or prune (`unsaved` edited or new files): nothing was
+    /// touched.
+    NoKey { unsaved: usize },
     /// [`SettleMode::SaveOnly`]: written back, kept.
     Saved { written: u32 },
     /// Removed by another settle while this one waited.
@@ -97,11 +100,9 @@ pub enum Settled {
 /// How an expiry attempt ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attempt {
-    /// Checked in, or nothing was left to do.
+    /// Checked in, discarded, or nothing was left to do.
     Done,
-    /// No key for the archive: the edits are kept and it runs again after the next `Unlock`.
-    NeedsKey,
-    /// Any other failure: it runs again on the scheduler after [`ERROR_RETRY`].
+    /// The discard failed: it runs again on the scheduler after [`ERROR_RETRY`].
     Failed,
 }
 
@@ -123,12 +124,7 @@ struct Tracked {
     op: Arc<Mutex<()>>,
     /// An expiry is running on a worker.
     in_flight: bool,
-    /// An `Unlock` landed while the expiry was in flight: an attempt that ends for want of a key
-    /// runs again at once instead of waiting for another `Unlock`.
-    unlocked_in_flight: bool,
-    /// An expiry found no key; it runs again after the next `Unlock`.
-    waiting: bool,
-    /// An expiry failed for another reason; the scheduler runs it again at this time.
+    /// An expiry's discard failed; the scheduler runs it again at this time.
     retry_at: Option<SystemTime>,
 }
 
@@ -245,7 +241,7 @@ impl Checkouts {
     }
 
     /// Hand out a checkout of `archive` (an archive identity) that lives at least `duration` from
-    /// now. A live checkout of the archive (not expired, not waiting for a key, not being settled,
+    /// now. A live checkout of the archive (not expired, not being settled,
     /// its dir and manifest on disk: `is_reusable` and `on_disk`) is reused and its expiry extended
     /// to the later of its current one and now + `duration`; otherwise the archive is decrypted
     /// into a new checkout. The duration is checked first, so one out of range fails before any
@@ -455,8 +451,6 @@ impl Checkouts {
                 manifest,
                 op: Arc::new(Mutex::new(())),
                 in_flight: false,
-                unlocked_in_flight: false,
-                waiting: false,
                 retry_at: None,
             },
         );
@@ -467,8 +461,8 @@ impl Checkouts {
     /// Daemon start: pick up every manifest left by an earlier daemon. Its timer runs again; an
     /// overdue one expires on the scheduler's first tick. A dir with no manifest is an extract
     /// that never finished (its id was never handed out): removed. A manifest with no dir is a
-    /// settle that removed the dir but not yet the manifest: removed. An unreadable manifest is
-    /// logged and left alone, with its dir. Returns how many checkouts were picked up.
+    /// settle that removed the dir but not yet the manifest: removed. An unreadable manifest has
+    /// no expiry to keep its plaintext until: removed with its dir. Returns how many checkouts were picked up.
     pub fn recover(&self) -> Result<usize> {
         match fs::symlink_metadata(&self.root) {
             Ok(_) => self.ensure_root()?,
@@ -500,7 +494,13 @@ impl Checkouts {
                         self.track(manifest)?;
                         recovered += 1;
                     }
-                    Err(e) => log::error!("recover: checkout {id} is left in place: {e:#}"),
+                    Err(e) => {
+                        log::error!(
+                            "recover: checkout {id} has an unreadable manifest, so it can never be written back or expire; deleting it, edits included: {e:#}"
+                        );
+                        remove_tree(&self.dir_of(id))?;
+                        fs::remove_file(&path).with_context(|| format!("cannot remove {}", path.display()))?;
+                    }
                 }
             } else if is_checkout_id(name) {
                 if !manifest_path(&self.root, name).exists() {
@@ -582,8 +582,8 @@ impl Checkouts {
     }
 
     /// Ids of the tracked checkouts of `archive` that `checkin <archive>` may name: every one whose
-    /// dir and manifest are on disk, sorted. One parked for a key counts; one moved or deleted by
-    /// hand does not, so it never makes a fresh checkout beside it ambiguous.
+    /// dir and manifest are on disk, sorted. One that expired and is still being settled counts;
+    /// one moved or deleted by hand does not, so it never makes a fresh checkout beside it ambiguous.
     pub fn checkin_candidates(&self, archive: &Path) -> Result<Vec<String>> {
         Ok(self
             .live_of(archive)?
@@ -674,17 +674,7 @@ impl Checkouts {
                 .collect();
             if !unsaved.is_empty() || prune.is_some() || manifest.publish_unconfirmed {
                 let Some(key) = key else {
-                    let unlinked = match mode {
-                        SettleMode::Finish => {
-                            self.mark_unlinked(id, &mut manifest)?;
-                            tree::unlink_saved(&dir, &manifest.entries)?
-                        }
-                        SettleMode::FinishPruning | SettleMode::SaveOnly => 0,
-                    };
-                    return Ok(Settled::WaitingForKey {
-                        unsaved: unsaved.len(),
-                        unlinked,
-                    });
+                    return Ok(Settled::NoKey { unsaved: unsaved.len() });
                 };
                 let report = engine::write_back(
                     &manifest.archive,
@@ -774,14 +764,14 @@ impl Checkouts {
     }
 
     /// Ids due for expiry now, marked in flight, plus the next deadline after them. A checkout is
-    /// due at its expiry, or at its retry time after a failed attempt, whichever is later.
+    /// due at its expiry, or at its retry time after a failed discard, whichever is later.
     pub fn take_due(&self) -> Result<(Vec<String>, Option<SystemTime>)> {
         let now = self.clock.now();
         let mut state = self.state()?;
         let mut due = Vec::new();
         let mut next: Option<SystemTime> = None;
         for (id, tracked) in state.live.iter_mut() {
-            if tracked.in_flight || tracked.waiting {
+            if tracked.in_flight {
                 continue;
             }
             let due_at = tracked.retry_at.map_or(tracked.manifest.expires_at, |retry| {
@@ -789,7 +779,6 @@ impl Checkouts {
             });
             if due_at <= now {
                 tracked.in_flight = true;
-                tracked.unlocked_in_flight = false;
                 tracked.retry_at = None;
                 due.push(id.clone());
             } else {
@@ -799,9 +788,7 @@ impl Checkouts {
         Ok((due, next))
     }
 
-    /// An expiry attempt ended. [`Attempt::NeedsKey`] waits for the next `Unlock`, unless one
-    /// landed while the attempt was in flight: then it runs again at once. [`Attempt::Failed`]
-    /// runs again after [`ERROR_RETRY`].
+    /// An expiry attempt ended. [`Attempt::Failed`] runs again after [`ERROR_RETRY`].
     pub fn attempt_done(&self, id: &str, attempt: Attempt) -> Result<()> {
         let now = self.clock.now();
         let mut state = self.state()?;
@@ -809,42 +796,44 @@ impl Checkouts {
             return Ok(());
         };
         tracked.in_flight = false;
-        let unlocked = std::mem::take(&mut tracked.unlocked_in_flight);
-        match attempt {
-            Attempt::Done => tracked.waiting = false,
-            Attempt::NeedsKey if unlocked => {
-                log::info!("attempt_done: checkout {id}: an unlock landed during its expiry; it runs again");
-                tracked.waiting = false;
-                self.wake.notify_one();
-            }
-            Attempt::NeedsKey => tracked.waiting = true,
-            Attempt::Failed => {
-                tracked.waiting = false;
-                tracked.retry_at = Some(now + ERROR_RETRY);
-                self.wake.notify_one();
-            }
+        if attempt == Attempt::Failed {
+            tracked.retry_at = Some(now + ERROR_RETRY);
+            self.wake.notify_one();
         }
         Ok(())
     }
 
-    /// After an `Unlock`: every expiry waiting for a key runs again, and one in flight is marked
-    /// so that it runs again if it ends for want of a key.
-    pub fn retry_waiting(&self) -> Result<()> {
-        let mut retried = 0;
-        for tracked in self.state()?.live.values_mut() {
-            if tracked.waiting {
-                tracked.waiting = false;
-                retried += 1;
+    /// Delete checkout `id`'s dir and manifest, edited and new files included, and forget it.
+    /// Expiry's answer when it cannot settle: no key cached, or a settle that failed. Returns how
+    /// many edited or new files were lost (a dir it cannot scan counts as 0). Blocking.
+    pub fn discard(&self, id: &str) -> Result<usize> {
+        let Some(op) = self.state()?.live.get(id).map(|t| Arc::clone(&t.op)) else {
+            return Ok(0);
+        };
+        let held = op.lock().map_err(|_| eyre!("checkout {id} op lock poisoned"))?;
+        let Some(manifest) = self.state()?.live.get(id).map(|t| t.manifest.clone()) else {
+            return Ok(0);
+        };
+        let dir = self.dir_of(id);
+        let lost = match tree::scan(&dir, &manifest.entries) {
+            Ok(files) => tree::unsaved(&files, &manifest.entries).len(),
+            Err(e) => {
+                log::warn!("discard: checkout {id}: cannot count its edits: {e:#}");
+                0
             }
-            if tracked.in_flight {
-                tracked.unlocked_in_flight = true;
-            }
-        }
-        if retried > 0 {
-            log::info!("retry_waiting: {retried} expired checkouts retry");
-            self.wake.notify_one();
-        }
-        Ok(())
+        };
+        remove_tree(&dir)?;
+        remove_file_if_present(&manifest_path(&self.root, id))?;
+        let mut state = self.state()?;
+        state.live.remove(id);
+        state.finished.insert(id.to_string(), manifest.archive.clone());
+        drop(state);
+        drop(held);
+        log::info!(
+            "discard: checkout {id} of {} deleted, {lost} edited or new files lost",
+            manifest.archive.display()
+        );
+        Ok(lost)
     }
 
     /// Ids of every live checkout.
@@ -876,10 +865,28 @@ pub fn check_prunable(manifest: &Manifest) -> Result<ArchiveStamp> {
     })
 }
 
-/// A checkout `checkout` may hand out again: not expired, not waiting for a key, and no expiry in
-/// flight or failed and due for a retry. A settle in progress is excluded by its op lock.
+/// A checkout `checkout` may hand out again: not expired, and no expiry in flight or due for a
+/// retry. A settle in progress is excluded by its op lock.
 fn is_reusable(tracked: &Tracked, now: SystemTime) -> bool {
-    tracked.manifest.expires_at > now && !tracked.waiting && !tracked.in_flight && tracked.retry_at.is_none()
+    tracked.manifest.expires_at > now && !tracked.in_flight && tracked.retry_at.is_none()
+}
+
+/// `remove_dir_all`, with a dir already gone counted as removed.
+fn remove_tree(dir: &Path) -> Result<()> {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("cannot remove {}", dir.display())),
+    }
+}
+
+/// `remove_file`, with a file already gone counted as removed.
+fn remove_file_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("cannot remove {}", path.display())),
+    }
 }
 
 /// 8 hex digits from the kernel's CSPRNG.

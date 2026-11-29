@@ -1,7 +1,7 @@
 //! The expiry scheduler and the shutdown save.
 //!
 //! One task ticks at most every [`TICK`] (sooner when the next deadline is nearer, and at once
-//! when a checkout is added or an `Unlock` releases a waiting one) and compares the clock with
+//! when a checkout is added) and compares the clock with
 //! each manifest's `expires-at`. Wall-clock time, not a monotonic timer: a deadline that passed
 //! during suspend fires right after resume. Each due checkout expires on a blocking worker.
 
@@ -48,15 +48,15 @@ pub async fn run_scheduler(keys: Arc<Mutex<KeyStore>>, checkouts: Arc<Checkouts>
     }
 }
 
-/// Expire checkout `id`: with a key, write back and remove it; without one, remove only the
-/// unchanged files, keep the edits, log an error, and wait for the next `Unlock`. Expiry never
-/// prunes ([`SettleMode::Finish`]): what the checkout lost stays in the archive. Any other error
-/// keeps the checkout and the scheduler retries it after [`ERROR_RETRY`].
+/// Expire checkout `id`: with a key, write back and remove it. With no key cached, or a settle
+/// that fails, discard it: the dir goes, edits included, and an error names how many were lost.
+/// No plaintext outlives its expiry. Expiry never prunes ([`SettleMode::Finish`]): what the
+/// checkout lost stays in the archive. A discard that fails is retried after [`ERROR_RETRY`].
 pub fn expire(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) {
     let attempt = match expire_once(keys, checkouts, id) {
-        Ok(attempt) => attempt,
+        Ok(()) => Attempt::Done,
         Err(e) => {
-            log::error!("expire: checkout {id} is kept and retries in {ERROR_RETRY:?}: {e:#}");
+            log::error!("expire: checkout {id} is kept and its discard retries in {ERROR_RETRY:?}: {e:#}");
             Attempt::Failed
         }
     };
@@ -65,45 +65,45 @@ pub fn expire(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) {
     }
 }
 
-fn expire_once(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) -> Result<Attempt> {
+fn expire_once(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) -> Result<()> {
     let super::Lookup::Live { archive } = checkouts.lookup(id)? else {
-        return Ok(Attempt::Done);
+        return Ok(());
     };
     log::info!("expire: checkout {id} of {}", archive.display());
-    let key = match custody::resolve_key(keys, &archive)? {
-        KeyResolution::Ready(key) => Some(key),
-        KeyResolution::NeedPassword { .. } => None,
+    let why = match custody::resolve_key(keys, &archive) {
+        Ok(KeyResolution::Ready(key)) => match checkouts.settle(id, Some(&key), SettleMode::Finish) {
+            Ok(Settled::CheckedIn {
+                written,
+                saved_as,
+                deleted,
+                deleted_unknown,
+                ..
+            }) => {
+                log::info!(
+                    "expire: checkout {id} done, {written} files written back, {} kept both, {} deleted in the checkout kept in the archive{}",
+                    saved_as.len(),
+                    deleted.len(),
+                    if deleted_unknown {
+                        " (lokr removed files from it itself, so it named none)"
+                    } else {
+                        ""
+                    }
+                );
+                return Ok(());
+            }
+            Ok(Settled::Gone | Settled::Saved { .. }) => return Ok(()),
+            Ok(Settled::NoKey { .. }) => "no key".to_string(),
+            Err(e) => format!("{e:#}"),
+        },
+        Ok(KeyResolution::NeedPassword { .. }) => format!("no key for {}", archive.display()),
+        Err(e) => format!("{e:#}"),
     };
-    match checkouts.settle(id, key.as_ref(), SettleMode::Finish)? {
-        Settled::WaitingForKey { unsaved, unlinked } => {
-            log::error!(
-                "expire: checkout {id}: no key for {}; removed {unlinked} unchanged files, kept {unsaved} edited or new files in {}; they are written back after the next unlock",
-                archive.display(),
-                checkouts.dir_of(id).display()
-            );
-            Ok(Attempt::NeedsKey)
-        }
-        Settled::CheckedIn {
-            written,
-            saved_as,
-            deleted,
-            deleted_unknown,
-            ..
-        } => {
-            log::info!(
-                "expire: checkout {id} done, {written} files written back, {} kept both, {} deleted in the checkout kept in the archive{}",
-                saved_as.len(),
-                deleted.len(),
-                if deleted_unknown {
-                    " (lokr removed files from it itself, so it named none)"
-                } else {
-                    ""
-                }
-            );
-            Ok(Attempt::Done)
-        }
-        Settled::Saved { .. } | Settled::Gone => Ok(Attempt::Done),
-    }
+    let lost = checkouts.discard(id)?;
+    log::error!(
+        "expire: checkout {id} of {} could not be written back ({why}); deleted it, {lost} edited or new files lost",
+        archive.display()
+    );
+    Ok(())
 }
 
 /// SIGTERM: write back each checkout's edited and new files with the keys in hand, and keep the
@@ -133,8 +133,8 @@ fn save_one(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) -> Result<(
         KeyResolution::NeedPassword { .. } => None,
     };
     match checkouts.settle(id, key.as_ref(), SettleMode::SaveOnly)? {
-        Settled::WaitingForKey { unsaved, .. } => log::error!(
-            "save_on_shutdown: checkout {id}: no key for {}; {unsaved} edited or new files stay on tmpfs only",
+        Settled::NoKey { unsaved } => log::error!(
+            "save_on_shutdown: checkout {id}: no key for {}; {unsaved} edited or new files stay on tmpfs only, and are deleted at expiry unless the key is cached by then",
             archive.display()
         ),
         Settled::Saved { written } => log::info!("save_on_shutdown: checkout {id}: {written} files written back"),

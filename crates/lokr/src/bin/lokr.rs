@@ -403,7 +403,7 @@ fn cmd_add(
 /// on tmpfs.
 fn durability_line(archive: &Path) -> String {
     format!(
-        "edits are saved only by `lokr checkin {}` or at expiry; until then they live on tmpfs and are lost on reboot, crash or power loss",
+        "edits are saved only by `lokr checkin {}`, or at expiry while its key is cached (an expiry without the key deletes them); until then they live on tmpfs and are lost on reboot, crash or power loss",
         shown(archive)
     )
 }

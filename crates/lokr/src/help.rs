@@ -26,9 +26,11 @@ pub const CHECKOUT_LONG: &str = "\
 Decrypt an archive to a directory on tmpfs for a set time, and print only that directory.
 
 The daemon deletes the plaintext at expiry (--for, default from the config), writing back edited
-and new files first. An archive has one live checkout: a second checkout returns the same
-directory, edits included, and only ever extends the expiry. Edits are safe only after
-`lokr checkin` or an expiry write-back; until then they live on tmpfs.";
+and new files first. No plaintext outlives its expiry: when the key is not cached at expiry (after
+`lokr lock` or a daemon restart), or the write-back fails, the checkout is deleted, edits
+included. An archive has one live checkout: a second checkout returns the same directory, edits
+included, and only ever extends the expiry. Edits are safe only after `lokr checkin` or an
+expiry write-back; until then they live on tmpfs.";
 
 pub const CHECKOUT_EXAMPLES: &str = "\
 Examples:
@@ -43,12 +45,13 @@ Takes the checkout id (8 hex digits) or the archive whose one checkout to check 
 files are removed; edited and new files are written back. A file deleted in the checkout stays
 in the archive: checkin lists it (a deleted directory stands for its subtree) and prints the
 `lokr rm` line that removes it. When lokr itself removed unchanged files from the checkout
-(keyless expiry), it cannot tell those from yours, so it names none and says so. Only files are
+(a checkin that gave up because files kept changing), it cannot tell those from yours, so it
+names none and says so. Only files are
 tracked: an empty directory removed from the checkout stays in the archive.
 
 --prune removes those files in the same write instead. It refuses, exits 1 and writes nothing
 back (`pruned nothing`) when the archive changed since the checkout or when lokr itself removed
-files from the checkout (keyless expiry). A checkout that already finished has nothing to
+files from the checkout. A checkout that already finished has nothing to
 prune: `lokr checkin` says there is no checkout, and `lokr rm <archive> <name>` removes the
 file by hand. Expiry and daemon shutdown never prune.";
 
@@ -141,9 +144,10 @@ Drop an archive's cached key now, instead of when the daemon exits.
 
 The archive needs `lokr unlock` before its next operation, even when another unlocked archive
 shares its password; those other archives keep their keys. `--all` drops every key (`nothing to
-lock` when none is cached). A watcher or checkout of a locked archive goes to `waiting for key`,
-as after a daemon restart, and picks up again after the next `lokr unlock` of that archive. A
-checkout's plaintext stays on tmpfs until it is checked in or expires.";
+lock` when none is cached). A watcher of a locked archive goes to `waiting for key`, as after a
+daemon restart, and picks up again after the next `lokr unlock` of that archive. A checkout of a
+locked archive is deleted at expiry, edits included, unless the archive is unlocked again first;
+check it in before locking to keep its edits.";
 
 pub const LOCK_EXAMPLES: &str = "\
 Examples:

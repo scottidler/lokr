@@ -239,7 +239,6 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Response {
             on_worker(daemon, move |daemon| {
                 let identity = custody::identity_of(&archive)?;
                 custody::unlock(&daemon.keys, &identity, &password)?;
-                daemon.checkouts.retry_waiting()?;
                 daemon.watchers.flush(&identity)?;
                 Ok(Response::Ok {
                     result: OpResult::Unlocked,
@@ -446,7 +445,7 @@ fn checkin(daemon: &Daemon, id_or_archive: &str, prune: bool) -> Result<Response
         )),
         Settled::Gone if !prune => Ok(checked_in(id, &archive, 0, Vec::new(), &BTreeSet::new(), false, 0)),
         Settled::Gone => bail!("checkout {id} is already checked in; pruned nothing"),
-        Settled::WaitingForKey { .. } => Ok(need_password(!archive.exists())),
+        Settled::NoKey { .. } => Ok(need_password(!archive.exists())),
         Settled::Saved { .. } => bail!("checkout {id} was saved, not checked in"),
     }
 }
