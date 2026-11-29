@@ -256,7 +256,9 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Response {
         Request::Checkout { archive, duration } => {
             on_worker(daemon, move |daemon| checkout(daemon, &archive, duration.as_deref())).await
         }
-        Request::Checkin { id_or_archive } => on_worker(daemon, move |daemon| checkin(daemon, &id_or_archive)).await,
+        Request::Checkin { id_or_archive, prune } => {
+            on_worker(daemon, move |daemon| checkin(daemon, &id_or_archive, prune)).await
+        }
         Request::Merge { src, dst } => on_worker(daemon, move |daemon| merge(daemon, &src, &dst)).await,
         Request::Remove { archive, names, glob } => {
             on_worker(daemon, move |daemon| remove(daemon, &archive, &names, glob)).await
@@ -288,7 +290,14 @@ pub fn request_subject(request: &Request) -> String {
         Request::Unlock { archive, .. } => format!("unlock {archive}"),
         Request::Add { archive, .. } => format!("add {archive}"),
         Request::Checkout { archive, .. } => format!("checkout {archive}"),
-        Request::Checkin { id_or_archive } => format!("checkin {id_or_archive}"),
+        Request::Checkin {
+            id_or_archive,
+            prune: false,
+        } => format!("checkin {id_or_archive}"),
+        Request::Checkin {
+            id_or_archive,
+            prune: true,
+        } => format!("checkin --prune {id_or_archive}"),
         Request::Merge { src, dst } => format!("merge {src} into {dst}"),
         Request::Remove { archive, .. } => format!("rm {archive}"),
         Request::Move { archive, .. } => format!("mv {archive}"),
@@ -338,6 +347,7 @@ fn checkout(daemon: &Daemon, archive: &str, duration: Option<&str>) -> Result<Re
             return Ok(Response::NeedPassword {
                 archive: identity.display().to_string(),
                 create,
+                checkout: None,
             });
         }
     };
@@ -379,46 +389,80 @@ fn checkin_target(daemon: &Daemon, id_or_archive: &str) -> Result<String> {
     }
 }
 
-/// Settle the checkout now, as expiry would. A key is asked for only when there is something to
-/// write back. A checkout an expiry finished meanwhile is reported as checked in.
-fn checkin(daemon: &Daemon, id_or_archive: &str) -> Result<Response> {
+/// Settle the checkout now, as expiry would; with `prune`, also remove what the checkout lost. The
+/// id is resolved first, so a `NeedPassword` names it and the resend carries it (an archive whose
+/// checkout an expiry finishes during the unlock would otherwise resolve to no checkout). A key is
+/// asked for only when there is something to write back or to prune. A checkout an expiry
+/// finished meanwhile is reported as checked in, unless a prune was asked for: that expiry pruned
+/// nothing.
+fn checkin(daemon: &Daemon, id_or_archive: &str, prune: bool) -> Result<Response> {
     let id = checkin_target(daemon, id_or_archive)?;
     let id = id.as_str();
     if !lokr_ipc::is_checkout_id(id) {
         bail!("malformed checkout id {id:?}");
     }
-    let checked_in = |written, saved_as| Response::Ok {
-        result: OpResult::CheckedIn {
-            id: id.to_string(),
-            written,
-            saved_as,
-        },
-    };
     let archive = match daemon.checkouts.lookup(id)? {
         Lookup::Live { archive } => archive,
-        Lookup::Finished => return Ok(checked_in(0, Vec::new())),
+        Lookup::Finished { archive } if !prune => {
+            return Ok(checked_in(id, &archive, 0, Vec::new(), &BTreeSet::new(), 0));
+        }
+        Lookup::Finished { .. } => bail!("checkout {id} is already checked in; pruned nothing"),
         Lookup::Unknown => bail!("no checkout {id}"),
+    };
+    let need_password = |create| Response::NeedPassword {
+        archive: archive.display().to_string(),
+        create,
+        checkout: Some(id.to_string()),
     };
     let key = match custody::resolve_key(&daemon.keys, &archive)? {
         KeyResolution::Ready(key) => Some(key),
         KeyResolution::NeedPassword { create } => {
-            if daemon.checkouts.has_unsaved(id)? {
-                return Ok(Response::NeedPassword {
-                    archive: archive.display().to_string(),
-                    create,
-                });
+            if daemon.checkouts.needs_key(id, prune)? {
+                return Ok(need_password(create));
             }
             None
         }
     };
-    match daemon.checkouts.settle(id, key.as_ref(), SettleMode::Finish)? {
-        Settled::CheckedIn { written, saved_as } => Ok(checked_in(written, saved_as)),
-        Settled::Gone => Ok(checked_in(0, Vec::new())),
-        Settled::WaitingForKey { .. } => Ok(Response::NeedPassword {
-            archive: archive.display().to_string(),
-            create: !archive.exists(),
-        }),
+    let mode = if prune {
+        SettleMode::FinishPruning
+    } else {
+        SettleMode::Finish
+    };
+    match daemon.checkouts.settle(id, key.as_ref(), mode)? {
+        Settled::CheckedIn {
+            written,
+            saved_as,
+            deleted,
+            pruned,
+        } => Ok(checked_in(id, &archive, written, saved_as, &deleted, pruned)),
+        Settled::Gone if !prune => Ok(checked_in(id, &archive, 0, Vec::new(), &BTreeSet::new(), 0)),
+        Settled::Gone => bail!("checkout {id} is already checked in; pruned nothing"),
+        Settled::WaitingForKey { .. } => Ok(need_password(!archive.exists())),
         Settled::Saved { .. } => bail!("checkout {id} was saved, not checked in"),
+    }
+}
+
+/// The `CheckedIn` reply for checkout `id` of `archive`, its deleted names cut to
+/// [`NAME_PREVIEW_BYTES`].
+fn checked_in(
+    id: &str,
+    archive: &Path,
+    written: u32,
+    saved_as: Vec<SavedAs>,
+    deleted: &BTreeSet<String>,
+    pruned: usize,
+) -> Response {
+    let (deleted, deleted_more) = preview(deleted, NAME_PREVIEW_BYTES);
+    Response::Ok {
+        result: OpResult::CheckedIn {
+            id: id.to_string(),
+            archive: archive.display().to_string(),
+            written,
+            saved_as,
+            deleted,
+            deleted_more,
+            pruned: u64::try_from(pruned).unwrap_or(u64::MAX),
+        },
     }
 }
 
@@ -434,6 +478,7 @@ fn add(daemon: &Daemon, archive: &str, paths: &[AddPath], cwd: &str, replace: bo
             return Ok(Response::NeedPassword {
                 archive: identity.display().to_string(),
                 create,
+                checkout: None,
             });
         }
     };
@@ -498,6 +543,7 @@ fn merge(daemon: &Daemon, src: &str, dst: &str) -> Result<Response> {
     let need_password = |archive: &PathBuf| Response::NeedPassword {
         archive: archive.display().to_string(),
         create: false,
+        checkout: None,
     };
     let src_key = match custody::resolve_source_key(&daemon.keys, &src)? {
         SourceKey::Ready(key) => Some(key),
@@ -568,6 +614,7 @@ fn remove(daemon: &Daemon, archive: &str, names: &[String], glob: bool) -> Resul
             return Ok(Response::NeedPassword {
                 archive: identity.display().to_string(),
                 create,
+                checkout: None,
             });
         }
     };
@@ -626,6 +673,7 @@ fn move_entries(daemon: &Daemon, archive: &str, from: &[String], to: &str) -> Re
             return Ok(Response::NeedPassword {
                 archive: identity.display().to_string(),
                 create,
+                checkout: None,
             });
         }
     };
@@ -692,6 +740,7 @@ fn list(daemon: &Daemon, archive: &str) -> Result<Response> {
             return Ok(Response::NeedPassword {
                 archive: identity.display().to_string(),
                 create,
+                checkout: None,
             });
         }
     };
@@ -734,6 +783,7 @@ fn get(daemon: &Daemon, archive: &str, names: &[String], dir: &Path) -> Result<R
             return Ok(Response::NeedPassword {
                 archive: identity.display().to_string(),
                 create,
+                checkout: None,
             });
         }
     };
@@ -812,6 +862,7 @@ fn ready(daemon: &Daemon, archive: &str) -> Result<Response> {
         KeyResolution::NeedPassword { create } => Ok(Response::NeedPassword {
             archive: identity.display().to_string(),
             create,
+            checkout: None,
         }),
     }
 }
@@ -833,6 +884,7 @@ fn passwd(daemon: &Daemon, archive: &str, new_password: &str) -> Result<Response
             return Ok(Response::NeedPassword {
                 archive: identity.display().to_string(),
                 create,
+                checkout: None,
             });
         }
     };

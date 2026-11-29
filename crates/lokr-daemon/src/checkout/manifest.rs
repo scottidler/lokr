@@ -3,12 +3,21 @@
 //!
 //! ```json
 //! { "id": "a1b2c3d4", "archive": "/abs/path/x.7z", "expires-at": "2026-11-27T18:00:00Z",
-//!   "entries": { "dir/file.pdf": "<sha256>" } }
+//!   "entries": { "dir/file.pdf": "<sha256>" },
+//!   "archive-stamp": { "dev": 64769, "ino": 1234, "size": 4096, "mtime-ns": 1795802400000000000 },
+//!   "lokr-unlinked": false }
 //! ```
 //!
 //! `entries` holds, per file, the SHA-256 the archive holds for it: the content at checkout, then
 //! the content of each successful write-back. A file in the checkout that differs from its entry
-//! (or has none) is an unsaved edit. Saved atomically: a temp file, fsync, rename.
+//! (or has none) is an unsaved edit; an entry with no file is a deletion. Saved atomically: a temp
+//! file, fsync, rename.
+//!
+//! `archive-stamp` and `lokr-unlinked` authorize `checkin --prune`: the stamp is the archive's at
+//! extract (kept through reuse and expiry extension, and moved only by this checkout's own
+//! write-backs), and `lokr-unlinked` is set and saved before lokr itself removes any file from
+//! the checkout dir, and never cleared. A manifest written before either existed loads with no
+//! stamp and `lokr-unlinked` false; with no stamp, prune refuses.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -20,6 +29,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eyre::{Context, Result, bail, eyre};
 use lokr_core::digest::Sha256Digest;
+use lokr_core::engine::ArchiveStamp;
 use lokr_ipc::is_checkout_id;
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +41,12 @@ pub struct Manifest {
     pub archive: PathBuf,
     pub expires_at: SystemTime,
     pub entries: BTreeMap<String, Sha256Digest>,
+    /// The archive's stamp the checkout was extracted from, or last wrote back over. `None` for a
+    /// manifest from before stamps: prune refuses.
+    pub archive_stamp: Option<ArchiveStamp>,
+    /// lokr removed files from the checkout dir itself (keyless expiry, settlement): what is
+    /// missing may not be the user's deletions, so prune refuses.
+    pub lokr_unlinked: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -40,6 +56,41 @@ struct ManifestFile {
     archive: String,
     expires_at: String,
     entries: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive_stamp: Option<StampFile>,
+    #[serde(default)]
+    lokr_unlinked: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+struct StampFile {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i128,
+}
+
+impl From<ArchiveStamp> for StampFile {
+    fn from(stamp: ArchiveStamp) -> Self {
+        Self {
+            dev: stamp.dev,
+            ino: stamp.ino,
+            size: stamp.size,
+            mtime_ns: stamp.mtime_ns,
+        }
+    }
+}
+
+impl From<StampFile> for ArchiveStamp {
+    fn from(file: StampFile) -> Self {
+        Self {
+            dev: file.dev,
+            ino: file.ino,
+            size: file.size,
+            mtime_ns: file.mtime_ns,
+        }
+    }
 }
 
 /// `<root>/<id>.json`.
@@ -113,6 +164,8 @@ impl Manifest {
                 .iter()
                 .map(|(name, d)| (name.clone(), d.to_hex()))
                 .collect(),
+            archive_stamp: self.archive_stamp.map(StampFile::from),
+            lokr_unlinked: self.lokr_unlinked,
         };
         Ok(serde_json::to_string_pretty(&file)?)
     }
@@ -143,6 +196,8 @@ impl Manifest {
             archive,
             expires_at,
             entries,
+            archive_stamp: file.archive_stamp.map(ArchiveStamp::from),
+            lokr_unlinked: file.lokr_unlinked,
         })
     }
 
@@ -195,6 +250,13 @@ mod tests {
             entries: [("dir/file.pdf".to_string(), Sha256Digest::of(b"pdf"))]
                 .into_iter()
                 .collect(),
+            archive_stamp: Some(ArchiveStamp {
+                dev: 64769,
+                ino: 1234,
+                size: 4096,
+                mtime_ns: 1_795_802_400_123_456_789,
+            }),
+            lokr_unlinked: true,
         }
     }
 
@@ -204,7 +266,23 @@ mod tests {
         let json = manifest.to_json().unwrap();
         assert!(json.contains("\"expires-at\": \"2026-11-27T18:00:00Z\""), "{json}");
         assert!(json.contains(&format!("\"dir/file.pdf\": \"{}\"", Sha256Digest::of(b"pdf").to_hex())));
+        assert!(json.contains("\"mtime-ns\": 1795802400123456789"), "{json}");
+        assert!(json.contains("\"lokr-unlinked\": true"), "{json}");
         assert_eq!(Manifest::from_json(&json).unwrap(), manifest);
+    }
+
+    /// A manifest saved before `archive-stamp` and `lokr-unlinked` existed (a checkout that
+    /// outlived an upgrade) loads with no stamp, so prune refuses it rather than the daemon
+    /// leaving the checkout untracked.
+    #[test]
+    fn a_manifest_without_the_prune_fields_loads_with_no_stamp() {
+        let old = format!(
+            "{{\"id\": \"a1b2c3d4\", \"archive\": \"/abs/path/x.7z\", \"expires-at\": \"2026-11-27T18:00:00Z\", \"entries\": {{\"a\": \"{}\"}}}}",
+            Sha256Digest::of(b"a").to_hex()
+        );
+        let manifest = Manifest::from_json(&old).unwrap();
+        assert_eq!(manifest.archive_stamp, None);
+        assert!(!manifest.lokr_unlinked);
     }
 
     #[test]
@@ -216,6 +294,7 @@ mod tests {
             good.replace("2026-11-27T18:00:00Z", "tomorrow"),
             good.replace(&Sha256Digest::of(b"pdf").to_hex(), "zz"),
             good.replace("\"entries\"", "\"extra\": 1, \"entries\""),
+            good.replace("\"mtime-ns\"", "\"mtime\""),
         ] {
             assert!(Manifest::from_json(&bad).is_err(), "{bad}");
         }

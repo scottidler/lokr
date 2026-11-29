@@ -32,7 +32,7 @@ lokr add [--replace] <ARCHIVE> <PATH|GLOB>...
 lokr ls [--format yaml|json] <ARCHIVE>
 lokr get [-o|--output <DIR>] <ARCHIVE> <NAME>...
 lokr checkout <ARCHIVE> [--for <DURATION>]
-lokr checkin <ID|ARCHIVE>
+lokr checkin [--prune] <ID|ARCHIVE>
 lokr merge <SRC> <DST>
 lokr rm [--glob] <ARCHIVE> <NAME|PATTERN>...
 lokr mv <ARCHIVE> <FROM>... <TO>
@@ -101,7 +101,7 @@ entries:
 
 An archive has at most one live checkout. A second `lokr checkout` of the same archive returns the same directory, edits included, and moves its expiry to the later of the current one and now plus `--for`; it never shortens it. A checkout that has expired, or is waiting for a key, is not reused.
 
-**checkin.** Takes a checkout id, or the archive path: an argument that names an existing file is the archive, an 8-hex-digit argument is an id, and anything else is `no archive at <path>`. An archive with no checkout, or with more than one (an expired one still waiting for its key beside a new one), is an error that says what to run. It runs the expiry action now: unchanged files are unlinked, edited and new files are written back, then the directory is removed. Files you deleted from the checkout never shrink the archive; `lokr rm` is the way to remove entries. If the archive entry also changed since checkout, both are kept and the checked-out version is renamed `<stem>.lokr-<first 8 hex of sha256><.ext>`.
+**checkin.** Takes a checkout id, or the archive path: an argument that names an existing file is the archive, an 8-hex-digit argument is an id, and anything else is `no archive at <path>`. An archive with no checkout, or with more than one (an expired one still waiting for its key beside a new one), is an error that says what to run. It runs the expiry action now: unchanged files are unlinked, edited and new files are written back, then the directory is removed. Files you deleted from the checkout stay in the archive: checkin lists them (a deleted directory stands for its subtree) and prints the `lokr rm` line that removes them. With `--prune`, checkin removes them in the same write instead, but only if the archive is unchanged since the checkout and lokr itself removed no file from the checkout (keyless expiry does); otherwise it exits 1 with `pruned nothing` and writes nothing back. Expiry and shutdown never prune. If the archive entry also changed since checkout, both are kept and the checked-out version is renamed `<stem>.lokr-<first 8 hex of sha256><.ext>`.
 
 **merge.** Decrypts SRC with its own password and merges it into DST under DST's key. The dedupe key is path plus SHA-256 of contents. Same name and same content is one entry. Same name and different content keeps both, the incoming entry renamed `<stem>.lokr-<first 8 hex><.ext>`; if that name is also taken by other content, the full 64-hex hash is used. A re-merge is a no-op. Details:
 

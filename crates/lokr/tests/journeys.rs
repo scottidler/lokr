@@ -1,8 +1,9 @@
 //! User journeys: a person's day with lokr, driven only through the `lokr` binary against a real
 //! `lokr-daemon`, on small files. Each journey is the bar for done of the features it walks:
 //! file-name entries, `ls`, `get`, checkout reuse and checkin by archive, honest watch state, the
-//! no-daemon message after a restart, the errors a mistake gets, reorganizing with `mv`, and
-//! changing a password with `passwd`. Every daemon is owned by the [`common::Daemon`] drop guard;
+//! no-daemon message after a restart, the errors a mistake gets, reorganizing with `mv`,
+//! changing a password with `passwd`, and cleaning up through a checkout with `checkin --prune`.
+//! Every daemon is owned by the [`common::Daemon`] drop guard;
 //! run with `--test-threads=1`, as `otto ci` does.
 
 mod common;
@@ -510,5 +511,60 @@ fn journey_8_change_the_password() {
     let dest_arg = dest.display().to_string();
     ok("get", env.lokr(&["get", "-o", &dest_arg, "box.7z", "passport.jpg"], ""));
     assert_eq!(fs::read(dest.join("passport.jpg")).expect("read passport.jpg"), first);
+    drop(daemon);
+}
+
+/// Clean up a folder through a checkout: delete the old logs in it, check in, and the archive
+/// keeps them and says how to remove them; check out again, delete them, and `checkin --prune`
+/// removes them while the edit lands in the same write.
+#[test]
+fn journey_9_clean_up_through_a_checkout_with_prune() {
+    let env = Env::new();
+    write(&env.work().join("notes.txt"), b"keep me\n");
+    write(&env.work().join("logs/old-1.log"), b"stale one\n");
+    write(&env.work().join("logs/old-2.log"), b"stale two\n");
+    let daemon = env.start_daemon();
+    ok(
+        "add",
+        env.lokr(
+            &["--password-stdin", "add", "box.7z", "notes.txt", "logs"],
+            &new_archive(),
+        ),
+    );
+    assert_eq!(
+        ls(&env, "box.7z"),
+        ["logs", "logs/old-1.log", "logs/old-2.log", "notes.txt"]
+    );
+
+    let dir = PathBuf::from(ok("checkout", env.lokr(&["checkout", "box.7z"], "")).trim());
+    fs::remove_dir_all(dir.join("logs")).expect("delete logs");
+    let out = ok("plain checkin", env.lokr(&["checkin", "box.7z"], ""));
+    assert!(
+        out.ends_with("1 deleted in the checkout are still in the archive:\n  logs\nlokr rm ~/work/box.7z logs\n"),
+        "{out}"
+    );
+    assert_eq!(
+        ls(&env, "box.7z"),
+        ["logs", "logs/old-1.log", "logs/old-2.log", "notes.txt"],
+        "a plain checkin never shrinks the archive"
+    );
+
+    let dir = PathBuf::from(ok("checkout again", env.lokr(&["checkout", "box.7z"], "")).trim());
+    fs::remove_dir_all(dir.join("logs")).expect("delete logs");
+    fs::write(dir.join("notes.txt"), b"keep me, edited\n").expect("edit");
+    let out = ok("checkin --prune", env.lokr(&["checkin", "--prune", "box.7z"], ""));
+    assert!(
+        out.ends_with(": 1 file written back\n~/work/box.7z: pruned 3\n  logs\n"),
+        "{out}"
+    );
+    assert_eq!(ls(&env, "box.7z"), ["notes.txt"]);
+    let dest = env.work().join("out");
+    fs::create_dir(&dest).expect("mkdir out");
+    let dest_arg = dest.display().to_string();
+    ok("get", env.lokr(&["get", "-o", &dest_arg, "box.7z", "notes.txt"], ""));
+    assert_eq!(
+        fs::read(dest.join("notes.txt")).expect("read notes.txt"),
+        b"keep me, edited\n"
+    );
     drop(daemon);
 }

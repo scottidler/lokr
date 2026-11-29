@@ -58,11 +58,19 @@ enum Command {
         duration: Option<String>,
     },
     /// Write back and remove a checkout now, as expiry would
+    ///
+    /// Files deleted in the checkout stay in the archive and are listed, with the lokr rm line
+    /// that removes them. With --prune they are removed in the same write instead.
     Checkin {
         /// A checkout id, or the archive whose one checkout to check in (an existing file is an
         /// archive)
         #[arg(value_name = "ID|ARCHIVE")]
         id_or_archive: String,
+        /// Also remove from the archive the files deleted in the checkout (a deleted directory
+        /// takes its subtree). Refused, writing nothing, if the archive changed since the
+        /// checkout or lokr itself removed files from it
+        #[arg(long)]
+        prune: bool,
     },
     /// Dedupe-merge SRC into DST
     Merge { src: PathBuf, dst: PathBuf },
@@ -226,10 +234,10 @@ fn run() -> Result<()> {
             let mut passwords = password_source(cli.password_stdin)?;
             cmd_checkout(&mut transport, passwords.as_mut(), archive, duration.as_deref())
         }
-        Command::Checkin { id_or_archive } => {
+        Command::Checkin { id_or_archive, prune } => {
             let mut transport = transport()?;
             let mut passwords = password_source(cli.password_stdin)?;
-            cmd_checkin(&mut transport, passwords.as_mut(), id_or_archive)
+            cmd_checkin(&mut transport, passwords.as_mut(), id_or_archive, *prune)
         }
         Command::Merge { src, dst } => {
             let mut transport = transport()?;
@@ -407,7 +415,12 @@ fn cmd_checkout(
 
 /// An argument naming an existing file is an archive, sent as its identity so the daemon finds it
 /// whatever its own cwd; a well-formed checkout id goes out as typed; anything else is neither.
-fn cmd_checkin(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource, id_or_archive: &str) -> Result<()> {
+fn cmd_checkin(
+    transport: &mut dyn Transport,
+    passwords: &mut dyn PasswordSource,
+    id_or_archive: &str,
+    prune: bool,
+) -> Result<()> {
     let id_or_archive = if Path::new(id_or_archive).is_file() {
         utf8(&identity(Path::new(id_or_archive))?)?
     } else if lokr_ipc::is_checkout_id(id_or_archive) {
@@ -418,17 +431,28 @@ fn cmd_checkin(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource
             shown(identity(Path::new(id_or_archive))?)
         );
     };
-    let request = Request::Checkin { id_or_archive };
+    let request = Request::Checkin { id_or_archive, prune };
     match client::request_with_password(transport, passwords, &request)? {
-        OpResult::CheckedIn { id, written, saved_as } => {
-            let noun = if written == 1 { "file" } else { "files" };
-            println!("checked in {id}: {written} {noun} written back");
-            for kept in saved_as {
-                println!(
-                    "  {} changed in the archive since checkout; your version is saved as {}",
-                    kept.name, kept.saved_as
-                );
-            }
+        OpResult::CheckedIn {
+            id,
+            archive,
+            written,
+            saved_as,
+            deleted,
+            deleted_more,
+            pruned,
+        } => {
+            let archive = shown(&archive);
+            let checked_in = lokr::checkin::CheckedIn {
+                id: &id,
+                archive: &archive,
+                written,
+                saved_as: &saved_as,
+                deleted: &deleted,
+                deleted_more,
+                pruned,
+            };
+            print!("{}", lokr::checkin::render(&checked_in, prune));
             Ok(())
         }
         other => bail!("unexpected response to checkin: {other:?}"),

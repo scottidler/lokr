@@ -49,7 +49,8 @@ pub async fn run_scheduler(keys: Arc<Mutex<KeyStore>>, checkouts: Arc<Checkouts>
 }
 
 /// Expire checkout `id`: with a key, write back and remove it; without one, remove only the
-/// unchanged files, keep the edits, log an error, and wait for the next `Unlock`. Any other error
+/// unchanged files, keep the edits, log an error, and wait for the next `Unlock`. Expiry never
+/// prunes ([`SettleMode::Finish`]): what the checkout lost stays in the archive. Any other error
 /// keeps the checkout and the scheduler retries it after [`ERROR_RETRY`].
 pub fn expire(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) {
     let attempt = match expire_once(keys, checkouts, id) {
@@ -82,10 +83,16 @@ fn expire_once(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) -> Resul
             );
             Ok(Attempt::NeedsKey)
         }
-        Settled::CheckedIn { written, saved_as } => {
+        Settled::CheckedIn {
+            written,
+            saved_as,
+            deleted,
+            ..
+        } => {
             log::info!(
-                "expire: checkout {id} done, {written} files written back, {} kept both",
-                saved_as.len()
+                "expire: checkout {id} done, {written} files written back, {} kept both, {} deleted in the checkout kept in the archive",
+                saved_as.len(),
+                deleted.len()
             );
             Ok(Attempt::Done)
         }
@@ -94,7 +101,7 @@ fn expire_once(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) -> Resul
 }
 
 /// SIGTERM: write back each checkout's edited and new files with the keys in hand, and keep the
-/// checkout. Best effort: a checkout whose key is not cached keeps its edits on tmpfs only.
+/// checkout. Never prunes ([`SettleMode::SaveOnly`]). Best effort: a checkout whose key is not cached keeps its edits on tmpfs only.
 pub fn save_on_shutdown(keys: &Mutex<KeyStore>, checkouts: &Checkouts) {
     let ids = match checkouts.live_ids() {
         Ok(ids) => ids,

@@ -14,6 +14,7 @@ use super::crypto::ArchiveKey;
 use super::error::EngineError;
 use super::hooks::ExtractHooks;
 use super::source::{BlockDecodes, EntryKind, open_accepted};
+use super::stamp::ArchiveStamp;
 use crate::digest::{HashingReader, Sha256Digest};
 use crate::entry::validate_entry_name;
 
@@ -27,12 +28,15 @@ pub struct Extracted {
     pub files: BTreeMap<String, Sha256Digest>,
     /// Directory entries created.
     pub dirs: usize,
+    /// The archive's stamp when it was opened for this extract.
+    pub stamp: ArchiveStamp,
 }
 
 /// Extract the archive at `archive` into `dest`, an existing, empty directory.
 pub fn extract(archive: &Path, key: &ArchiveKey, dest: &Path, hooks: &ExtractHooks) -> Result<Extracted, EngineError> {
     log::debug!("extract: {} into {}", archive.display(), dest.display());
     let mut open = open_accepted(archive, key)?;
+    let stamp = open.stamp();
     let entries = open.entries();
     let mut seen = BTreeSet::new();
     for entry in &entries {
@@ -121,7 +125,7 @@ pub fn extract(archive: &Path, key: &ArchiveKey, dest: &Path, hooks: &ExtractHoo
         dirs,
         decodes.count()
     );
-    Ok(Extracted { files, dirs })
+    Ok(Extracted { files, dirs, stamp })
 }
 
 fn make_dirs(path: &Path) -> Result<(), EngineError> {
@@ -230,6 +234,11 @@ mod tests {
         .collect();
         assert_eq!(extracted.files, expected);
         assert_eq!(extracted.dirs, 1);
+        assert_eq!(
+            extracted.stamp,
+            ArchiveStamp::of(&fs::metadata(&archive).unwrap()),
+            "the stamp of the archive extracted"
+        );
         assert_eq!(fs::read(out.join("d/b.txt")).unwrap(), b"bravo");
         assert_eq!(fs::read(out.join("d/empty")).unwrap(), b"");
         assert!(out.join("hollow").is_dir());

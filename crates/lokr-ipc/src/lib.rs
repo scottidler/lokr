@@ -53,8 +53,14 @@ pub enum Request {
     },
     Checkin {
         /// A checkout id, or an archive's absolute path: an absolute path naming an existing file
-        /// is the archive, whose one checkout is checked in; anything else is an id.
+        /// is the archive, whose one checkout is checked in; anything else is an id. The daemon
+        /// resolves an archive to its checkout id before asking for a password, and names the id
+        /// in its `NeedPassword`, so the resend carries the id.
         id_or_archive: String,
+        /// Also remove the entries whose files are gone from the checkout, in the same write; only
+        /// while the archive is unchanged since the checkout and lokr itself removed no file from
+        /// it.
+        prune: bool,
     },
     Merge {
         src: String,
@@ -153,9 +159,11 @@ impl fmt::Debug for Request {
                 .field("archive", archive)
                 .field("duration", duration)
                 .finish(),
-            Request::Checkin { id_or_archive } => {
-                f.debug_struct("Checkin").field("id_or_archive", id_or_archive).finish()
-            }
+            Request::Checkin { id_or_archive, prune } => f
+                .debug_struct("Checkin")
+                .field("id_or_archive", id_or_archive)
+                .field("prune", prune)
+                .finish(),
             Request::Merge { src, dst } => f.debug_struct("Merge").field("src", src).field("dst", dst).finish(),
             Request::Remove { archive, names, glob } => f
                 .debug_struct("Remove")
@@ -195,9 +203,20 @@ impl fmt::Debug for Request {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Response {
-    Ok { result: OpResult },
-    NeedPassword { archive: String, create: bool },
-    Error { message: String },
+    Ok {
+        result: OpResult,
+    },
+    NeedPassword {
+        archive: String,
+        create: bool,
+        /// For a `Checkin` by archive: the checkout id the archive resolved to. The client resends
+        /// the checkin by this id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout: Option<String>,
+    },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,10 +243,21 @@ pub enum OpResult {
     },
     CheckedIn {
         id: String,
+        /// The checkout's archive identity, for the `lokr rm` hint.
+        archive: String,
         /// Edited and new files written to the archive.
         written: u32,
         /// Files kept both ways because the archive entry changed since checkout.
         saved_as: Vec<SavedAs>,
+        /// What the checkout lost: files gone from it, a gone directory standing for its subtree.
+        /// Sorted, up to a cap on their encoded size. Without `prune` they are still in the
+        /// archive; with it they were removed (`pruned` counts the entries).
+        deleted: Vec<String>,
+        /// Deleted names past the cap, not listed.
+        deleted_more: u64,
+        /// Archive entries `prune` removed: the deleted files, and each deleted directory's
+        /// entries.
+        pruned: u64,
     },
     Merged {
         /// SRC entries added under their own name.

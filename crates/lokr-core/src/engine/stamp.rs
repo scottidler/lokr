@@ -13,27 +13,41 @@ use std::path::Path;
 
 use super::error::EngineError;
 
-/// What identifies one version of an archive file: `(dev, ino, size, mtime)`. A publish renames a
-/// new inode into place, so any write by another lokr changes `ino`; an in-place rewrite by
-/// another tool changes `size` or `mtime`.
+/// What identifies one version of an archive file: `(dev, ino, size, mtime_ns)`. A publish renames
+/// a new inode into place, so any write by another lokr changes `ino`; an in-place rewrite by
+/// another tool changes `size` or `mtime_ns`. A checkout keeps the stamp it extracted from, so
+/// `checkin --prune` can tell whether the archive changed since.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ArchiveStamp {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime: i64,
-    mtime_nsec: i64,
+pub struct ArchiveStamp {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    /// Modification time in nanoseconds since the epoch.
+    pub mtime_ns: i128,
 }
+
+const NANOS_PER_SEC: i128 = 1_000_000_000;
 
 impl ArchiveStamp {
     /// The stamp of an opened archive, from `fstat` on its fd (never a second lookup of the path).
-    pub(crate) fn of(metadata: &Metadata) -> Self {
+    pub fn of(metadata: &Metadata) -> Self {
         Self {
             dev: metadata.dev(),
             ino: metadata.ino(),
             size: metadata.size(),
-            mtime: metadata.mtime(),
-            mtime_nsec: metadata.mtime_nsec(),
+            mtime_ns: i128::from(metadata.mtime()) * NANOS_PER_SEC + i128::from(metadata.mtime_nsec()),
+        }
+    }
+}
+
+/// The stamp of the file at `archive` now, `None` when it cannot be read. Taken under the archive
+/// lock right after a write, so it is the stamp of what that write published.
+pub(crate) fn current(archive: &Path) -> Option<ArchiveStamp> {
+    match fs::metadata(archive) {
+        Ok(metadata) => Some(ArchiveStamp::of(&metadata)),
+        Err(e) => {
+            log::warn!("stamp: cannot stat {}: {e}", archive.display());
+            None
         }
     }
 }
@@ -136,6 +150,26 @@ mod tests {
             ensure_unchanged(&path, &opened),
             Err(EngineError::ArchiveChanged { .. })
         ));
+    }
+
+    #[test]
+    fn current_reads_the_stamp_and_a_missing_file_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.7z");
+        fs::write(&path, b"archive").unwrap();
+        assert_eq!(current(&path), Some(stamp_of(&path)));
+        assert_eq!(current(&path).unwrap().size, 7);
+        assert_eq!(current(&dir.path().join("missing")), None);
+    }
+
+    #[test]
+    fn mtime_ns_carries_the_nanoseconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.7z");
+        fs::write(&path, b"archive").unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        let expected = i128::from(metadata.mtime()) * NANOS_PER_SEC + i128::from(metadata.mtime_nsec());
+        assert_eq!(ArchiveStamp::of(&metadata).mtime_ns, expected);
     }
 
     #[test]

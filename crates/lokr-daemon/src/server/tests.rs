@@ -211,7 +211,8 @@ async fn op_without_key_needs_password_then_unlock_resolves_it() {
         exchange(&d, add.clone()).await,
         Response::NeedPassword {
             archive: archive.display().to_string(),
-            create: true
+            create: true,
+            checkout: None,
         }
     );
     assert!(source.exists(), "nothing is deleted before the key is in hand");
@@ -331,7 +332,8 @@ async fn checkout_asks_for_a_password_then_extracts_and_checkin_removes_it() {
         exchange(&d, checkout.clone()).await,
         Response::NeedPassword {
             archive: archive.display().to_string(),
-            create: false
+            create: false,
+            checkout: None,
         }
     );
     exchange(&d, unlock_request(&archive)).await;
@@ -347,6 +349,7 @@ async fn checkout_asks_for_a_password_then_extracts_and_checkin_removes_it() {
         &d,
         Request::Checkin {
             id_or_archive: id.clone(),
+            prune: false,
         },
     )
     .await;
@@ -355,12 +358,121 @@ async fn checkout_asks_for_a_password_then_extracts_and_checkin_removes_it() {
         Response::Ok {
             result: OpResult::CheckedIn {
                 id,
+                archive: archive.display().to_string(),
                 written: 0,
-                saved_as: Vec::new()
+                saved_as: Vec::new(),
+                deleted: Vec::new(),
+                deleted_more: 0,
+                pruned: 0,
             }
         }
     );
     assert!(!PathBuf::from(co_dir).exists());
+    drop(dir);
+}
+
+/// A deletion-only `checkin --prune` by archive on a cold key: the id is resolved before the
+/// password exchange and named in the `NeedPassword`; the resend by that id prunes. A plain checkin
+/// of a finished checkout is still checked in; a prune of one is an error.
+#[tokio::test]
+async fn a_cold_key_prune_by_archive_names_the_checkout_then_prunes_on_the_resend() {
+    let (dir, real) = scratch();
+    let archive = real.join("box.7z");
+    let file = |name: &str, bytes: &[u8]| lokr_core::engine::NewEntry::File {
+        name: name.into(),
+        source: lokr_core::engine::EntrySource::Bytes(bytes.to_vec()),
+    };
+    lokr_core::engine::add(
+        &archive,
+        &lokr_core::engine::ArchiveKey::new(PW).unwrap(),
+        vec![file("a.txt", b"alpha"), file("one.log", b"log")],
+        ClashRule::Replace,
+        &lokr_core::engine::LockDir::new(&real),
+        &lokr_core::engine::WriteHooks::none(),
+    )
+    .unwrap();
+    std::fs::create_dir(real.join("run")).unwrap();
+    let d = Arc::new(Daemon::new(
+        KeyStore::default(),
+        own_uid(),
+        Box::new(SoPeerCred),
+        Duration::from_secs(5),
+        real.join("run"),
+    ));
+    exchange(&d, unlock_request(&archive)).await;
+    let Response::Ok {
+        result: OpResult::CheckedOut { id, dir: co_dir, .. },
+    } = exchange(
+        &d,
+        Request::Checkout {
+            archive: archive.display().to_string(),
+            duration: Some("5m".into()),
+        },
+    )
+    .await
+    else {
+        panic!("expected a checkout");
+    };
+    std::fs::remove_file(PathBuf::from(&co_dir).join("one.log")).unwrap();
+    exchange(
+        &d,
+        Request::Lock {
+            archive: None,
+            all: true,
+        },
+    )
+    .await;
+    let checkin = |id_or_archive: String| Request::Checkin {
+        id_or_archive,
+        prune: true,
+    };
+
+    assert_eq!(
+        exchange(&d, checkin(archive.display().to_string())).await,
+        Response::NeedPassword {
+            archive: archive.display().to_string(),
+            create: false,
+            checkout: Some(id.clone()),
+        }
+    );
+    exchange(&d, unlock_request(&archive)).await;
+    assert_eq!(
+        exchange(&d, checkin(id.clone())).await,
+        Response::Ok {
+            result: OpResult::CheckedIn {
+                id: id.clone(),
+                archive: archive.display().to_string(),
+                written: 0,
+                saved_as: Vec::new(),
+                deleted: vec!["one.log".into()],
+                deleted_more: 0,
+                pruned: 1,
+            }
+        }
+    );
+    let names: Vec<String> = lokr_core::engine::open(&archive, &lokr_core::engine::ArchiveKey::new(PW).unwrap())
+        .unwrap()
+        .entries()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, ["a.txt"]);
+
+    let again = error_message(exchange(&d, checkin(id.clone())).await);
+    assert_eq!(again, format!("checkout {id} is already checked in; pruned nothing"));
+    assert!(matches!(
+        exchange(
+            &d,
+            Request::Checkin {
+                id_or_archive: id,
+                prune: false,
+            },
+        )
+        .await,
+        Response::Ok {
+            result: OpResult::CheckedIn { pruned: 0, .. }
+        }
+    ));
     drop(dir);
 }
 
@@ -401,6 +513,7 @@ async fn checkin_of_an_unknown_id_is_an_error() {
             &d,
             Request::Checkin {
                 id_or_archive: "0123abcd".into(),
+                prune: false,
             },
         )
         .await,
@@ -411,6 +524,7 @@ async fn checkin_of_an_unknown_id_is_an_error() {
             &d,
             Request::Checkin {
                 id_or_archive: "../x".into(),
+                prune: true,
             },
         )
         .await,
@@ -456,6 +570,7 @@ async fn merge_asks_for_each_archive_once_then_merges() {
     let need = |archive: &PathBuf| Response::NeedPassword {
         archive: archive.display().to_string(),
         create: false,
+        checkout: None,
     };
     assert_eq!(exchange(&d, merge.clone()).await, need(&src));
     exchange(
@@ -550,7 +665,8 @@ async fn remove_asks_for_a_password_then_removes_and_lists() {
         exchange(&d, rm.clone()).await,
         Response::NeedPassword {
             archive: archive.display().to_string(),
-            create: false
+            create: false,
+            checkout: None,
         }
     );
     exchange(&d, unlock_request(&archive)).await;
@@ -649,9 +765,17 @@ fn request_subject_names_kind_and_archive_never_a_password() {
     );
     assert_eq!(
         request_subject(&Request::Checkin {
-            id_or_archive: "0123abcd".into()
+            id_or_archive: "0123abcd".into(),
+            prune: false,
         }),
         "checkin 0123abcd"
+    );
+    assert_eq!(
+        request_subject(&Request::Checkin {
+            id_or_archive: "/a.7z".into(),
+            prune: true,
+        }),
+        "checkin --prune /a.7z"
     );
     assert_eq!(
         request_subject(&Request::Lock {
@@ -767,7 +891,8 @@ async fn ready_then_passwd_rekeys_and_replaces_only_this_archives_key() {
         exchange(&d, ready_request(&archive)).await,
         Response::NeedPassword {
             archive: archive.display().to_string(),
-            create: false
+            create: false,
+            checkout: None,
         }
     );
     exchange(&d, unlock_request(&archive)).await;
@@ -805,7 +930,8 @@ async fn passwd_without_a_key_needs_a_password_and_writes_nothing() {
         exchange(&d, passwd_request(&archive, NEW_PW)).await,
         Response::NeedPassword {
             archive: archive.display().to_string(),
-            create: false
+            create: false,
+            checkout: None,
         }
     );
     assert_eq!(std::fs::read(&archive).unwrap(), before);

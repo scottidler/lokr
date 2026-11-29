@@ -117,7 +117,9 @@ pub fn unlock(
     }
 }
 
-/// Send `request`; each `NeedPassword` prompts once for that archive, unlocks it, and resends.
+/// Send `request`; each `NeedPassword` prompts once for that archive, unlocks it, and resends. A
+/// `NeedPassword` that names a checkout (a `checkin` by archive) makes the resend a checkin of that
+/// checkout id, so a checkout an expiry finishes during the unlock is still the one checked in.
 /// A `merge` across two passwords therefore prompts at most twice. The daemon asking again for an
 /// archive it was just given a key for is an error, not a loop.
 pub fn request_with_password(
@@ -126,19 +128,36 @@ pub fn request_with_password(
     request: &Request,
 ) -> Result<OpResult> {
     let mut unlocked: Vec<String> = Vec::new();
+    let mut resend: Option<Request> = None;
     loop {
-        match transport.send(request)? {
+        let current = resend.as_ref().unwrap_or(request);
+        match transport.send(current)? {
             Response::Ok { result } => return Ok(result),
             Response::Error { message } => bail!(message),
-            Response::NeedPassword { archive, create } => {
+            Response::NeedPassword {
+                archive,
+                create,
+                checkout,
+            } => {
                 if unlocked.contains(&archive) {
                     bail!(
                         "lokr-daemon asked again for the password of {} after it was unlocked",
                         shown(&archive)
                     );
                 }
+                let by_id = match (checkout, current) {
+                    (Some(id), Request::Checkin { prune, .. }) => Some(Request::Checkin {
+                        id_or_archive: id,
+                        prune: *prune,
+                    }),
+                    _ => None,
+                };
                 unlock(transport, passwords, &archive, create)?;
                 unlocked.push(archive);
+                if let Some(by_id) = by_id {
+                    log::debug!("request_with_password: resending as {by_id:?}");
+                    resend = Some(by_id);
+                }
             }
         }
     }
@@ -208,7 +227,62 @@ mod tests {
         Response::NeedPassword {
             archive: archive.into(),
             create: false,
+            checkout: None,
         }
+    }
+
+    fn checked_in() -> Response {
+        Response::Ok {
+            result: OpResult::CheckedIn {
+                id: "a1b2c3d4".into(),
+                archive: "/a.7z".into(),
+                written: 0,
+                saved_as: Vec::new(),
+                deleted: vec!["one.log".into()],
+                deleted_more: 0,
+                pruned: 1,
+            },
+        }
+    }
+
+    /// A checkin by archive that needs a password is resent by the checkout id the daemon named,
+    /// with `prune` kept.
+    #[test]
+    fn a_checkin_by_archive_is_resent_by_the_checkout_id_it_resolved_to() {
+        let need_for_checkout = Response::NeedPassword {
+            archive: "/a.7z".into(),
+            create: false,
+            checkout: Some("a1b2c3d4".into()),
+        };
+        let mut transport = Scripted::new(vec![need_for_checkout, unlocked(), checked_in()]);
+        let mut passwords = StdinPasswords::new(&b"pw\n"[..]);
+        let request = Request::Checkin {
+            id_or_archive: "/a.7z".into(),
+            prune: true,
+        };
+        let result = request_with_password(&mut transport, &mut passwords, &request).unwrap();
+        assert!(matches!(result, OpResult::CheckedIn { pruned: 1, .. }));
+        assert_eq!(
+            transport.sent,
+            [
+                "Checkin { id_or_archive: \"/a.7z\", prune: true }",
+                "unlock /a.7z pw",
+                "Checkin { id_or_archive: \"a1b2c3d4\", prune: true }",
+            ]
+        );
+    }
+
+    /// Without a checkout named, the resend is the request as sent.
+    #[test]
+    fn a_checkin_with_no_checkout_named_is_resent_as_is() {
+        let mut transport = Scripted::new(vec![need("/a.7z"), unlocked(), checked_in()]);
+        let mut passwords = StdinPasswords::new(&b"pw\n"[..]);
+        let request = Request::Checkin {
+            id_or_archive: "a1b2c3d4".into(),
+            prune: false,
+        };
+        request_with_password(&mut transport, &mut passwords, &request).unwrap();
+        assert_eq!(transport.sent[0], transport.sent[2]);
     }
 
     fn unlocked() -> Response {

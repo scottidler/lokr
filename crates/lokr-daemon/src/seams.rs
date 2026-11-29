@@ -151,6 +151,7 @@ pub fn checkout_seams_from_env() -> CheckoutSeams {
             after_entry: Some(Box::new(run("extract-entry"))),
         },
         before_track: Some(Box::new(run("before-track"))),
+        write: lokr_core::engine::WriteHooks::none(),
     }
 }
 

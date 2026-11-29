@@ -40,8 +40,9 @@ pub use rename::{RenamePlan, RenameReport, rename};
 pub use source::{
     EntryInfo, EntryKind, HashedEntries, OpenArchive, check_policy, header_is_encrypted, open, open_accepted,
 };
+pub use stamp::ArchiveStamp;
 pub use write::{EntryMeta, EntrySource, NewEntry, Publish, WriteReport, WriteSpec, write};
-pub use write_back::{WriteBackAction, WriteBackFile, WriteBackItem, WriteBackReport, write_back};
+pub use write_back::{Prune, WriteBackAction, WriteBackFile, WriteBackItem, WriteBackReport, write_back};
 
 #[cfg(test)]
 mod tests;

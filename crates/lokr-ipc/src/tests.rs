@@ -40,9 +40,11 @@ fn every_request_round_trips() {
     });
     roundtrip_request(Request::Checkin {
         id_or_archive: "a1b2c3".into(),
+        prune: false,
     });
     roundtrip_request(Request::Checkin {
         id_or_archive: "/a.7z".into(),
+        prune: true,
     });
     roundtrip_request(Request::Merge {
         src: "/s.7z".into(),
@@ -107,11 +109,15 @@ fn every_response_round_trips() {
     roundtrip_response(Response::Ok {
         result: OpResult::CheckedIn {
             id: "a1b2c3d4".into(),
+            archive: "/a.7z".into(),
             written: 2,
             saved_as: vec![SavedAs {
                 name: "a.pdf".into(),
                 saved_as: "a.lokr-0123abcd.pdf".into(),
             }],
+            deleted: vec!["d".into(), "one.log".into()],
+            deleted_more: 3,
+            pruned: 4,
         },
     });
     roundtrip_response(Response::Ok {
@@ -172,6 +178,12 @@ fn every_response_round_trips() {
     roundtrip_response(Response::NeedPassword {
         archive: "/a.7z".into(),
         create: true,
+        checkout: None,
+    });
+    roundtrip_response(Response::NeedPassword {
+        archive: "/a.7z".into(),
+        create: false,
+        checkout: Some("a1b2c3d4".into()),
     });
     roundtrip_response(Response::Ok {
         result: OpResult::Locked {
@@ -211,9 +223,13 @@ fn wire_shape_is_tagged_and_versioned() {
     assert_eq!(line, "{\"version\":1,\"type\":\"status\"}\n");
     let line = encode_line(Request::Checkin {
         id_or_archive: "q".into(),
+        prune: true,
     })
     .unwrap();
-    assert_eq!(line, "{\"version\":1,\"type\":\"checkin\",\"id_or_archive\":\"q\"}\n");
+    assert_eq!(
+        line,
+        "{\"version\":1,\"type\":\"checkin\",\"id_or_archive\":\"q\",\"prune\":true}\n"
+    );
 }
 
 /// G4: a watcher's state is flattened into its object, tagged `state`, kebab-case.
@@ -327,6 +343,7 @@ fn encode_line_into_matches_encode_line() {
 fn encode_line_into_refuses_oversized_line() {
     let request = Request::Checkin {
         id_or_archive: "x".repeat(MAX_LINE_BYTES),
+        prune: false,
     };
     let mut out = Vec::new();
     assert!(matches!(

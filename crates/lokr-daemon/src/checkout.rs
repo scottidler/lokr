@@ -9,8 +9,11 @@
 //!   checkout is registered, so `rm`'s live-checkout check (under the same lock) sees either a
 //!   registered checkout or none that has started.
 //! - Settle (expiry and `checkin`): edited and new files are written back under the checkout
-//!   collision rule; files the archive holds are unlinked; deleted files never shrink the archive;
-//!   then the dir and the manifest are removed. With no key, only the unchanged files go.
+//!   collision rule; files the archive holds are unlinked; then the dir and the manifest are
+//!   removed. With no key, only the unchanged files go. Deleted files shrink the archive only
+//!   under `checkin --prune` ([`SettleMode::FinishPruning`]), and only while the archive is
+//!   unchanged since the checkout and lokr itself removed no file from it; otherwise they are
+//!   reported, still in the archive.
 //! - Save (SIGTERM): edited and new files are written back, and the checkout stays.
 //!
 //! Every settle of one checkout holds that checkout's op lock, so a checkin, an expiry and the
@@ -33,7 +36,8 @@ use std::time::{Duration, SystemTime};
 use eyre::{Context, Result, bail, eyre};
 use lokr_core::display::shown;
 use lokr_core::engine::{
-    self, ArchiveKey, ExtractHooks, LockDir, PathHook, Publish, WriteBackAction, WriteBackFile, WriteHooks,
+    self, ArchiveKey, ArchiveStamp, ExtractHooks, LockDir, PathHook, Prune, Publish, WriteBackAction, WriteBackFile,
+    WriteHooks,
 };
 use lokr_ipc::{CheckoutInfo, SavedAs};
 use tokio::sync::Notify;
@@ -57,8 +61,12 @@ pub const ERROR_RETRY: Duration = Duration::from_secs(30);
 /// What a settle is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettleMode {
-    /// Expiry or `checkin`: write back, then remove the checkout.
+    /// Expiry or `checkin`: write back, then remove the checkout. Deleted files stay in the
+    /// archive.
     Finish,
+    /// `checkin --prune`: as [`SettleMode::Finish`], and the entries whose files are gone from the
+    /// checkout are removed in the same write. Expiry and SIGTERM never use it.
+    FinishPruning,
     /// SIGTERM: write back, keep the checkout.
     SaveOnly,
 }
@@ -66,8 +74,15 @@ pub enum SettleMode {
 /// What a settle did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Settled {
-    /// Written back (`written` files) and removed.
-    CheckedIn { written: u32, saved_as: Vec<SavedAs> },
+    /// Written back (`written` files) and removed. `deleted` is what the checkout lost (a gone
+    /// directory stands for its subtree); `pruned` counts the archive entries
+    /// [`SettleMode::FinishPruning`] removed for them, and is 0 otherwise.
+    CheckedIn {
+        written: u32,
+        saved_as: Vec<SavedAs>,
+        deleted: BTreeSet<String>,
+        pruned: usize,
+    },
     /// No key and unsaved files: `unlinked` unchanged files removed, `unsaved` kept.
     WaitingForKey { unsaved: usize, unlinked: usize },
     /// [`SettleMode::SaveOnly`]: written back, kept.
@@ -94,7 +109,9 @@ pub enum Lookup {
         archive: PathBuf,
     },
     /// Checked in or expired during this daemon's life.
-    Finished,
+    Finished {
+        archive: PathBuf,
+    },
     Unknown,
 }
 
@@ -115,7 +132,8 @@ struct Tracked {
 #[derive(Default)]
 struct State {
     live: BTreeMap<String, Tracked>,
-    finished: BTreeSet<String>,
+    /// Checkouts finished during this daemon's life, with their archive.
+    finished: BTreeMap<String, PathBuf>,
 }
 
 /// Test-only failure injection for checkouts. Production passes [`CheckoutSeams::none`].
@@ -126,6 +144,8 @@ pub struct CheckoutSeams {
     /// checkout registered, with the archive lock held. A test pauses here; an error fails the
     /// create.
     pub before_track: Option<PathHook>,
+    /// The write-back's hooks: a test fails a publish's durability here.
+    pub write: WriteHooks,
 }
 
 impl fmt::Debug for CheckoutSeams {
@@ -133,6 +153,7 @@ impl fmt::Debug for CheckoutSeams {
         f.debug_struct("CheckoutSeams")
             .field("extract", &self.extract)
             .field("before_track", &self.before_track.is_some())
+            .field("write", &self.write)
             .finish()
     }
 }
@@ -371,6 +392,8 @@ impl Checkouts {
                 archive: archive.to_path_buf(),
                 expires_at,
                 entries: extracted.files,
+                archive_stamp: Some(extracted.stamp),
+                lokr_unlinked: false,
             };
             manifest.save(&self.root)?;
             Ok(manifest)
@@ -498,8 +521,12 @@ impl Checkouts {
             Some(tracked) => Lookup::Live {
                 archive: tracked.manifest.archive.clone(),
             },
-            None if state.finished.contains(id) => Lookup::Finished,
-            None => Lookup::Unknown,
+            None => match state.finished.get(id) {
+                Some(archive) => Lookup::Finished {
+                    archive: archive.clone(),
+                },
+                None => Lookup::Unknown,
+            },
         })
     }
 
@@ -515,6 +542,28 @@ impl Checkouts {
                 true
             }
         })
+    }
+
+    /// Whether `checkin` of checkout `id` needs a key: it holds edited or new files, or `prune` is
+    /// set and it lost files. A prune that would be refused ([`check_prunable`]) is refused here,
+    /// before any password is asked for. An unreadable checkout needs a key.
+    pub fn needs_key(&self, id: &str, prune: bool) -> Result<bool> {
+        let Some(manifest) = self.state()?.live.get(id).map(|t| t.manifest.clone()) else {
+            return Ok(false);
+        };
+        let dir = self.dir_of(id);
+        let files = match tree::scan(&dir) {
+            Ok(files) => files,
+            Err(e) => {
+                log::warn!("needs_key: checkout {id}: {e:#}");
+                return Ok(true);
+            }
+        };
+        if prune && !tree::lost(&dir, &files, &manifest.entries)?.is_empty() {
+            check_prunable(&manifest)?;
+            return Ok(true);
+        }
+        Ok(!tree::unsaved(&files, &manifest.entries).is_empty())
     }
 
     /// Ids of the live checkouts of `archive` (an archive identity), sorted.
@@ -572,6 +621,10 @@ impl Checkouts {
     }
 
     /// [`Checkouts::settle`] while holding the checkout's op lock.
+    ///
+    /// What the checkout lost is taken in the first round, before lokr itself unlinks anything.
+    /// Under [`SettleMode::FinishPruning`] it is checked ([`check_prunable`]) and handed to the
+    /// write-back, which removes it only while the archive carries the manifest's stamp.
     fn settle_locked(&self, id: &str, key: Option<&ArchiveKey>, mode: SettleMode) -> Result<Settled> {
         let Some(mut manifest) = self.state()?.live.get(id).map(|t| t.manifest.clone()) else {
             return Ok(Settled::Gone);
@@ -580,8 +633,22 @@ impl Checkouts {
         let dir = self.dir_of(id);
         let mut written = 0u32;
         let mut saved_as = Vec::new();
+        let mut deleted = BTreeSet::new();
+        let mut pruned = 0usize;
         for round in 1..=SETTLE_ROUNDS {
             let files = tree::scan(&dir)?;
+            let prune = if round == 1 {
+                deleted = tree::lost(&dir, &files, &manifest.entries)?;
+                match mode {
+                    SettleMode::FinishPruning if !deleted.is_empty() => Some(Prune {
+                        names: deleted.clone(),
+                        at_checkout: check_prunable(&manifest)?,
+                    }),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let unsaved: Vec<WriteBackFile> = tree::unsaved(&files, &manifest.entries)
                 .into_iter()
                 .map(|file| WriteBackFile {
@@ -591,19 +658,37 @@ impl Checkouts {
                     sha256: file.sha256,
                 })
                 .collect();
-            if !unsaved.is_empty() {
+            if !unsaved.is_empty() || prune.is_some() {
                 let Some(key) = key else {
                     let unlinked = match mode {
-                        SettleMode::Finish => tree::unlink_saved(&dir, &manifest.entries)?,
-                        SettleMode::SaveOnly => 0,
+                        SettleMode::Finish => {
+                            self.mark_unlinked(id, &mut manifest)?;
+                            tree::unlink_saved(&dir, &manifest.entries)?
+                        }
+                        SettleMode::FinishPruning | SettleMode::SaveOnly => 0,
                     };
                     return Ok(Settled::WaitingForKey {
                         unsaved: unsaved.len(),
                         unlinked,
                     });
                 };
-                let report = engine::write_back(&manifest.archive, key, unsaved, &self.locks()?, &WriteHooks::none())?;
+                let report = engine::write_back(
+                    &manifest.archive,
+                    key,
+                    unsaved,
+                    prune.as_ref(),
+                    &self.locks()?,
+                    &self.seams.write,
+                )?;
+                if report.stamp_before.is_some() && report.stamp_before == manifest.archive_stamp {
+                    manifest.archive_stamp = report.stamp_after;
+                }
+                if let Some(prune) = &prune {
+                    pruned += report.pruned.len();
+                    manifest.entries.retain(|name, _| !prune.covers(name));
+                }
                 if let Some(Publish::PublishedUncertain { error }) = &report.publish {
+                    self.save_manifest(id, &manifest)?;
                     bail!("archive written, durability not confirmed: {error}; checkout {id} is kept");
                 }
                 for item in report.items {
@@ -620,28 +705,55 @@ impl Checkouts {
                     }
                     manifest.entries.insert(item.name, item.archived);
                 }
-                manifest.save(&self.root)?;
-                if let Some(tracked) = self.state()?.live.get_mut(id) {
-                    tracked.manifest = manifest.clone();
-                }
+                self.save_manifest(id, &manifest)?;
             }
             if mode == SettleMode::SaveOnly {
                 log::info!("settle: checkout {id} saved {written} files and is kept");
                 return Ok(Settled::Saved { written });
             }
+            self.mark_unlinked(id, &mut manifest)?;
             tree::unlink_saved(&dir, &manifest.entries)?;
             if tree::remove_if_settled(&dir)? {
                 let path = manifest_path(&self.root, id);
                 fs::remove_file(&path).with_context(|| format!("cannot remove {}", path.display()))?;
                 let mut state = self.state()?;
                 state.live.remove(id);
-                state.finished.insert(id.to_string());
-                log::info!("settle: checkout {id} checked in, {written} files written back");
-                return Ok(Settled::CheckedIn { written, saved_as });
+                state.finished.insert(id.to_string(), manifest.archive.clone());
+                log::info!(
+                    "settle: checkout {id} checked in, {written} files written back, {} deleted, {pruned} entries pruned",
+                    deleted.len()
+                );
+                return Ok(Settled::CheckedIn {
+                    written,
+                    saved_as,
+                    deleted,
+                    pruned,
+                });
             }
             log::warn!("settle: checkout {id} changed during round {round}; going again");
         }
         bail!("checkout {id} kept changing during checkin; it is kept")
+    }
+
+    /// Save checkout `id`'s manifest and track the saved one.
+    fn save_manifest(&self, id: &str, manifest: &Manifest) -> Result<()> {
+        manifest.save(&self.root)?;
+        if let Some(tracked) = self.state()?.live.get_mut(id) {
+            tracked.manifest = manifest.clone();
+        }
+        Ok(())
+    }
+
+    /// Record, durably and before lokr unlinks anything from checkout `id`'s dir, that lokr itself
+    /// removed files from it: from then on a missing file may be lokr's doing, so prune refuses.
+    fn mark_unlinked(&self, id: &str, manifest: &mut Manifest) -> Result<()> {
+        if manifest.lokr_unlinked {
+            return Ok(());
+        }
+        manifest.lokr_unlinked = true;
+        self.save_manifest(id, manifest)?;
+        log::debug!("mark_unlinked: checkout {id}");
+        Ok(())
     }
 
     /// Ids due for expiry now, marked in flight, plus the next deadline after them. A checkout is
@@ -730,6 +842,21 @@ impl Checkouts {
     pub(crate) fn woken(&self) -> &Notify {
         &self.wake
     }
+}
+
+/// Why `checkin --prune` of this checkout must prune nothing, as an error, or the stamp the
+/// write-back must find the archive at.
+pub fn check_prunable(manifest: &Manifest) -> Result<ArchiveStamp> {
+    if manifest.lokr_unlinked {
+        bail!("lokr removed files from this checkout itself; pruned nothing");
+    }
+    manifest.archive_stamp.ok_or_else(|| {
+        eyre!(
+            "checkout {} was made by an older lokr that kept no record of {} at checkout; pruned nothing",
+            manifest.id,
+            shown(&manifest.archive)
+        )
+    })
 }
 
 /// A checkout `checkout` may hand out again: not expired, not waiting for a key, and no expiry in

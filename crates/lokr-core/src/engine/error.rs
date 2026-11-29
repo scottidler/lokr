@@ -54,6 +54,11 @@ pub enum EngineError {
     #[error("{} changed while lokr was writing it (another writer?); nothing was published and no source was deleted", shown(.archive))]
     ArchiveChanged { archive: PathBuf },
 
+    /// `checkin --prune` found the archive changed (or gone) since the checkout was extracted: the
+    /// lost names may not be what the user saw, so nothing is pruned and nothing is written.
+    #[error("{} changed since the checkout; pruned nothing", shown(.archive))]
+    ChangedSinceCheckout { archive: PathBuf },
+
     /// A write that only changes an existing archive (remove) found none at the path.
     #[error("no archive at {}", shown(.archive))]
     NoArchive { archive: PathBuf },

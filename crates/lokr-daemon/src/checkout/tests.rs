@@ -154,7 +154,9 @@ fn live_of_lists_only_that_archives_checkouts() {
         checkouts.settle(&first.id, Some(&key()), SettleMode::Finish).unwrap(),
         Settled::CheckedIn {
             written: 0,
-            saved_as: Vec::new()
+            saved_as: Vec::new(),
+            deleted: BTreeSet::new(),
+            pruned: 0,
         }
     );
     assert!(
@@ -681,7 +683,9 @@ fn settlement_unlinks_a_legacy_sidecar() {
         settled,
         Settled::CheckedIn {
             written: 0,
-            saved_as: Vec::new()
+            saved_as: Vec::new(),
+            deleted: BTreeSet::new(),
+            pruned: 0,
         }
     );
     assert_eq!(fx.contents(), before, "the legacy sidecar is not archived");
@@ -708,12 +712,17 @@ fn finish_writes_back_and_removes() {
         settled,
         Settled::CheckedIn {
             written: 2,
-            saved_as: Vec::new()
+            saved_as: Vec::new(),
+            deleted: ["d/b.txt".to_string()].into(),
+            pruned: 0,
         }
     );
     assert!(!dir.exists());
     assert!(!manifest_path(checkouts.root(), &manifest.id).exists());
-    assert_eq!(checkouts.lookup(&manifest.id).unwrap(), Lookup::Finished);
+    assert_eq!(
+        checkouts.lookup(&manifest.id).unwrap(),
+        Lookup::Finished { archive: fx.archive() }
+    );
     let contents = fx.contents();
     assert_eq!(contents["a.txt"], sha(b"edited"));
     assert_eq!(contents["new.txt"], sha(b"new"));
@@ -997,3 +1006,5 @@ async fn scheduler_expires_a_due_checkout() {
     }
     task.abort();
 }
+
+mod prune;

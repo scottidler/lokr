@@ -1,7 +1,7 @@
 //! A checkout directory on disk: list its files with their content digests, unlink the files the
 //! archive already holds, and remove the tree once no file is left.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -83,6 +83,34 @@ pub fn unsaved<'a>(files: &'a [CheckoutFile], saved: &BTreeMap<String, Sha256Dig
         .iter()
         .filter(|file| saved.get(&file.name) != Some(&file.sha256))
         .collect()
+}
+
+/// What the checkout at `dir` lost: each name of `saved` with no file in `files`. A lost file whose
+/// ancestor directory is gone from `dir` is stood for by the topmost gone ancestor, which takes its
+/// subtree with it. An ancestor that exists as something other than a directory is not gone: the
+/// file is then lost under its own name.
+pub fn lost(dir: &Path, files: &[CheckoutFile], saved: &BTreeMap<String, Sha256Digest>) -> Result<BTreeSet<String>> {
+    let present: BTreeSet<&str> = files.iter().map(|file| file.name.as_str()).collect();
+    let mut lost = BTreeSet::new();
+    for name in saved.keys().filter(|name| !present.contains(name.as_str())) {
+        let mut gone = None;
+        for (at, _) in name.match_indices('/') {
+            let ancestor = &name[..at];
+            match fs::symlink_metadata(dir.join(ancestor)) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    gone = Some(ancestor);
+                    break;
+                }
+                Err(e) => return Err(e).with_context(|| format!("cannot stat {}", dir.join(ancestor).display())),
+            }
+        }
+        lost.insert(gone.unwrap_or(name).to_string());
+    }
+    if !lost.is_empty() {
+        log::debug!("lost: {} names gone from {}", lost.len(), dir.display());
+    }
+    Ok(lost)
 }
 
 /// Unlink each file under `dir` whose content is what the archive holds for it. Each file is
@@ -192,6 +220,44 @@ mod tests {
             .iter()
             .map(|(n, b)| (n.to_string(), Sha256Digest::of(b)))
             .collect()
+    }
+
+    #[test]
+    fn lost_names_gone_files_and_a_gone_dir_stands_for_its_subtree() {
+        let (dir, root) = tree();
+        let saved = saved(&[
+            ("a.txt", b"alpha"),
+            ("d/b.txt", b"bravo"),
+            ("d/gone.txt", b"g"),
+            ("x/y/z.txt", b"z"),
+            ("x/y/w.txt", b"w"),
+            ("one.log", b"log"),
+        ]);
+        let files = scan(&root).unwrap();
+        let lost: Vec<String> = lost(&root, &files, &saved).unwrap().into_iter().collect();
+        assert_eq!(lost, ["d/gone.txt", "one.log", "x"]);
+        drop(dir);
+    }
+
+    #[test]
+    fn lost_is_empty_when_every_file_is_there_and_ignores_new_files() {
+        let (dir, root) = tree();
+        fs::write(root.join("new.txt"), b"new").unwrap();
+        let saved = saved(&[("a.txt", b"edited at checkout time"), ("d/b.txt", b"bravo")]);
+        let files = scan(&root).unwrap();
+        assert!(lost(&root, &files, &saved).unwrap().is_empty());
+        drop(dir);
+    }
+
+    #[test]
+    fn lost_under_an_ancestor_that_became_a_file_keeps_its_own_name() {
+        let (dir, root) = tree();
+        fs::write(root.join("x"), b"now a file").unwrap();
+        let saved = saved(&[("x/y.txt", b"y")]);
+        let files = scan(&root).unwrap();
+        let lost: Vec<String> = lost(&root, &files, &saved).unwrap().into_iter().collect();
+        assert_eq!(lost, ["x/y.txt"]);
+        drop(dir);
     }
 
     #[test]
