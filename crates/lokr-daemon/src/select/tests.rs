@@ -320,3 +320,96 @@ fn glob_hint_is_absent_without_offering_for_plain_names_and_under_glob() {
         .unwrap_err();
     assert!(!err.glob_hint);
 }
+
+/// `place_names` with literal operands into `/out`, as `(entry, target)` pairs sorted by target.
+fn placed(typed: &[&str], names: &[&str]) -> Result<Vec<(String, String)>, PlaceError> {
+    let mut pairs: Vec<(String, String)> = ops(typed, false)
+        .place_names(Path::new(ARCHIVE), Path::new("/out"), names.iter().copied())?
+        .into_iter()
+        .map(|p| (p.entry, p.target))
+        .collect();
+    pairs.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+    Ok(pairs)
+}
+
+fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter().map(|(e, t)| (e.to_string(), t.to_string())).collect()
+}
+
+const TRIP: &[&str] = &[
+    "trip/x.jpg",
+    "trip/sub/y.jpg",
+    "trip/sub/deep/z.jpg",
+    "a/IMG_0001.jpg",
+    "b/IMG_0001.jpg",
+    "top.txt",
+];
+
+#[test]
+fn a_file_operand_lands_under_its_last_segment() {
+    assert_eq!(
+        placed(&["trip/x.jpg"], TRIP).unwrap(),
+        pairs(&[("trip/x.jpg", "x.jpg")])
+    );
+    assert_eq!(placed(&["top.txt"], TRIP).unwrap(), pairs(&[("top.txt", "top.txt")]));
+}
+
+#[test]
+fn a_dir_operand_takes_its_subtree_under_its_last_segment() {
+    assert_eq!(
+        placed(&["trip/sub"], TRIP).unwrap(),
+        pairs(&[
+            ("trip/sub/deep/z.jpg", "sub/deep/z.jpg"),
+            ("trip/sub/y.jpg", "sub/y.jpg")
+        ])
+    );
+    assert_eq!(
+        placed(&["trip"], TRIP).unwrap(),
+        pairs(&[
+            ("trip/sub/deep/z.jpg", "trip/sub/deep/z.jpg"),
+            ("trip/sub/y.jpg", "trip/sub/y.jpg"),
+            ("trip/x.jpg", "trip/x.jpg"),
+        ])
+    );
+}
+
+#[test]
+fn overlapping_operands_place_the_shared_entry_under_both() {
+    assert_eq!(
+        placed(&["trip/sub", "trip/sub/y.jpg"], TRIP).unwrap(),
+        pairs(&[
+            ("trip/sub/deep/z.jpg", "sub/deep/z.jpg"),
+            ("trip/sub/y.jpg", "sub/y.jpg"),
+            ("trip/sub/y.jpg", "y.jpg"),
+        ])
+    );
+}
+
+#[test]
+fn the_same_operand_twice_is_placed_once() {
+    assert_eq!(
+        placed(&["trip/x.jpg", "./trip/x.jpg"], TRIP).unwrap(),
+        pairs(&[("trip/x.jpg", "x.jpg")])
+    );
+}
+
+#[test]
+fn two_operands_with_one_last_segment_are_refused() {
+    let err = placed(&["a/IMG_0001.jpg", "b/IMG_0001.jpg"], TRIP).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "a/IMG_0001.jpg and b/IMG_0001.jpg would both be written to /out/IMG_0001.jpg; nothing was written; get them one at a time with different -o directories"
+    );
+    // A dir and a file of one name collide too, even though their entries differ.
+    let err = placed(&["trip/sub", "sub"], &["trip/sub/y.jpg", "sub"]).unwrap_err();
+    assert!(matches!(err, PlaceError::SameTarget(_)), "{err}");
+}
+
+#[test]
+fn an_unmatched_get_operand_is_a_no_match() {
+    let err = placed(&["trip/x.jpg", "trip/q.jpg"], TRIP).unwrap_err();
+    assert!(
+        matches!(&err, PlaceError::NoMatch(m) if m.operand == "trip/q.jpg"),
+        "{err}"
+    );
+}

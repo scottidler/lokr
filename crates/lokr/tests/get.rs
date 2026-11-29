@@ -1,6 +1,7 @@
-//! `lokr get` end to end against a real `lokr-daemon`: only the selected entries are written,
-//! only their blocks are decoded, files are 0600 and dirs 0700, an existing target or a watched
-//! output folder is refused before anything is written, and errors are the house shape.
+//! `lokr get` end to end against a real `lokr-daemon`: only the selected entries are written, in
+//! the `cp -r` layout (each operand under its last segment), only their blocks are decoded, files
+//! are 0600 and dirs 0700, an existing target, two operands on one target or a watched output
+//! folder is refused before anything is written, and errors are the house shape.
 
 mod common;
 
@@ -151,10 +152,11 @@ fn get_refuses_an_existing_target_and_writes_nothing() {
         "get wrote a file before the check refused"
     );
 
+    // The operand `trip` lands on `trip/x.jpg`, so a file named `trip` is in its parent's way.
     fs::write(env.work().join("trip"), b"a file, not a dir").expect("write");
     let before = snapshot(&env.work());
     let mtime = dir_mtime(&env.work());
-    let out = env.lokr(&["get", "box.7z", "a.txt", "trip/x.jpg"], "");
+    let out = env.lokr(&["get", "box.7z", "a.txt", "trip"], "");
     let err = house_error("file in a parent's way", &out);
     assert!(
         err.contains(&format!(
@@ -193,7 +195,11 @@ fn get_into_a_watched_dir_is_refused() {
     build(
         &env,
         "src.7z",
-        vec![vec![file("x.jpg", b"photo"), file("inbox/y.jpg", b"other")]],
+        vec![vec![
+            file("x.jpg", b"photo"),
+            file("inbox/y.jpg", b"other"),
+            file("deep/z.jpg", b"deeper"),
+        ]],
     );
 
     let out = env.lokr(&["--password-stdin", "get", "-o", "inbox", "src.7z", "x.jpg"], &line());
@@ -208,8 +214,21 @@ fn get_into_a_watched_dir_is_refused() {
         "{err}"
     );
 
-    // A target whose parent is a watched subdir of -o (here the cwd).
-    let out = env.lokr(&["get", "src.7z", "x.jpg", "inbox/y.jpg"], "");
+    // The check runs on the target, not the entry name: `deep/z.jpg` lands on `inbox/z.jpg`.
+    let out = env.lokr(&["get", "-o", "inbox", "src.7z", "deep/z.jpg"], "");
+    let err = house_error("watched -o, nested entry", &out);
+    assert!(
+        err.contains(&format!(
+            "{} would land in {}",
+            inbox.join("z.jpg").display(),
+            inbox.display()
+        )),
+        "{err}"
+    );
+
+    // A target whose parent is a watched subdir of -o (here the cwd): the operand `inbox` lands
+    // on `inbox/y.jpg`.
+    let out = env.lokr(&["get", "src.7z", "x.jpg", "inbox"], "");
     let err = house_error("watched subdir of -o", &out);
     assert!(
         err.contains(&format!(
@@ -323,5 +342,150 @@ fn get_error_prints_no_location_line() {
     let err = house_error("existing target", &out);
     assert!(err.contains("already exists"), "{err}");
     assert_eq!(fs::read(env.work().join("statement.pdf")).expect("read"), b"mine");
+    drop(daemon);
+}
+
+/// E4: an operand lands under its last segment, as `cp -r` puts it: `trip/x.jpg` is `out/x.jpg`,
+/// and no `out/trip` is made.
+#[test]
+fn get_writes_a_nested_file_under_its_last_segment() {
+    let env = Env::new();
+    let daemon = env.start_daemon();
+    let photo: Vec<u8> = (0..4096u32).map(|i| (i * 31 % 251) as u8).collect();
+    let archive = build(
+        &env,
+        "box.7z",
+        vec![vec![file("trip/x.jpg", &photo), file("trip/y.jpg", b"other")]],
+    );
+    fs::create_dir(env.work().join("out")).expect("mkdir out");
+    let out_dir = env.work().join("out");
+
+    let out = env.lokr(
+        &["--password-stdin", "get", "-o", "out", "box.7z", "trip/x.jpg"],
+        &line(),
+    );
+    assert!(out.status.success(), "get: {}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        format!("{}: wrote 1 into {}\n  x.jpg\n", archive.display(), out_dir.display())
+    );
+    assert!(!out_dir.join("trip").exists(), "out/trip was made");
+    assert_eq!(snapshot(&out_dir), vec![("x.jpg".to_string(), photo)]);
+    drop(daemon);
+}
+
+/// A dir operand takes its subtree under its own last segment, with the implicit dirs below it and
+/// none of the dirs above it.
+#[test]
+fn get_writes_a_dir_operand_under_its_last_segment() {
+    let env = Env::new();
+    let daemon = env.start_daemon();
+    let archive = build(
+        &env,
+        "box.7z",
+        vec![vec![
+            file("trip/sub/a.jpg", b"photo a"),
+            file("trip/sub/deep/b.jpg", b"photo b"),
+            file("trip/other.jpg", b"not asked for"),
+        ]],
+    );
+    fs::create_dir(env.work().join("out")).expect("mkdir out");
+    let out_dir = env.work().join("out");
+
+    let out = env.lokr(&["--password-stdin", "get", "-o", "out", "box.7z", "trip/sub"], &line());
+    assert!(out.status.success(), "get: {}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        format!(
+            "{}: wrote 2 into {}\n  sub/a.jpg\n  sub/deep/b.jpg\n",
+            archive.display(),
+            out_dir.display()
+        )
+    );
+    assert_eq!(
+        snapshot(&out_dir),
+        vec![
+            ("sub".to_string(), Vec::new()),
+            ("sub/a.jpg".to_string(), b"photo a".to_vec()),
+            ("sub/deep".to_string(), Vec::new()),
+            ("sub/deep/b.jpg".to_string(), b"photo b".to_vec()),
+        ]
+    );
+    for dir in ["sub", "sub/deep"] {
+        assert_eq!(mode(&out_dir.join(dir)), 0o700, "{dir}");
+    }
+    drop(daemon);
+}
+
+/// `trip` and `trip/x.jpg` together: the dir lands at `out/trip/...` and the file again at
+/// `out/x.jpg`, as `cp -r trip trip/x.jpg out` does.
+#[test]
+fn get_overlapping_operands_writes_both_targets() {
+    let env = Env::new();
+    let daemon = env.start_daemon();
+    build(
+        &env,
+        "box.7z",
+        vec![vec![file("trip/x.jpg", b"photo"), file("trip/y.jpg", b"other")]],
+    );
+    fs::create_dir(env.work().join("out")).expect("mkdir out");
+    let out_dir = env.work().join("out");
+
+    let out = env.lokr(
+        &["--password-stdin", "get", "-o", "out", "box.7z", "trip", "trip/x.jpg"],
+        &line(),
+    );
+    assert!(out.status.success(), "get: {}", text(&out.stderr));
+    assert_eq!(
+        snapshot(&out_dir),
+        vec![
+            ("trip".to_string(), Vec::new()),
+            ("trip/x.jpg".to_string(), b"photo".to_vec()),
+            ("trip/y.jpg".to_string(), b"other".to_vec()),
+            ("x.jpg".to_string(), b"photo".to_vec()),
+        ]
+    );
+    drop(daemon);
+}
+
+/// Two operands with one last segment would land on one target: refused, and `out` stays empty.
+#[test]
+fn get_two_operands_on_one_target_is_refused_and_writes_nothing() {
+    let env = Env::new();
+    let daemon = env.start_daemon();
+    build(
+        &env,
+        "box.7z",
+        vec![vec![
+            file("a/IMG_0001.jpg", b"from a"),
+            file("b/IMG_0001.jpg", b"from b"),
+        ]],
+    );
+    fs::create_dir(env.work().join("out")).expect("mkdir out");
+    let out_dir = env.work().join("out");
+    let mtime = dir_mtime(&out_dir);
+
+    let out = env.lokr(
+        &[
+            "--password-stdin",
+            "get",
+            "-o",
+            "out",
+            "box.7z",
+            "a/IMG_0001.jpg",
+            "b/IMG_0001.jpg",
+        ],
+        &line(),
+    );
+    let err = house_error("same target", &out);
+    assert!(
+        err.contains(&format!(
+            "a/IMG_0001.jpg and b/IMG_0001.jpg would both be written to {}; nothing was written",
+            out_dir.join("IMG_0001.jpg").display()
+        )),
+        "{err}"
+    );
+    assert_eq!(snapshot(&out_dir), Vec::new(), "out is not empty");
+    assert_eq!(dir_mtime(&out_dir), mtime, "get wrote a file before the check refused");
     drop(daemon);
 }

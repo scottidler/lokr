@@ -168,4 +168,11 @@ pub enum SpecProblem {
     /// A selector chose a name the archive does not hold.
     #[error("entry {0:?} is not in the archive")]
     NotInArchive(String),
+    /// A `get` selector placed two different entries on one target: neither is written.
+    #[error("{first:?} and {second:?} would both be written to {target:?}")]
+    SameTarget {
+        target: String,
+        first: String,
+        second: String,
+    },
 }

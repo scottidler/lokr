@@ -24,7 +24,7 @@ pub use add::{AddAction, AddReport, AddedItem, ClashRule, add, add_and_then};
 pub use crypto::{ArchiveKey, KDF_NUM_CYCLES_POWER};
 pub use error::{EngineError, PolicyViolation, SpecProblem};
 pub use extract::{Extracted, extract};
-pub use get::{GetReport, get};
+pub use get::{GetReport, Placement, get};
 pub use hooks::{ExtractHooks, NameHook, PathHook, WriteHooks};
 pub use inventory::{Crc32Display, InventoryMismatch};
 pub use lock::{LockDir, with_archive_lock};

@@ -32,3 +32,24 @@
 
 ### Open questions
 - `passwd`'s new password also reads stdin per the design's "applies to" list; `passwd` does not exist yet, so the phase that adds it must call `password(.., true)` for the new password.
+
+## Phase 4: `get` uses the `cp -r` layout (E4)
+### Design decisions
+- `lokr_core::engine::Placement { entry, target }` (`crates/lokr-core/src/engine/get.rs`) is the `(entry name, relative target)` pair. `engine::get`'s selector returns `Vec<Placement>`; `GetReport.written`, the rollback's `Made` names, `check_targets` and the writes all work on targets, so rollback removes only the mapped targets it created (`a_rollback_removes_only_the_targets_it_created`).
+- `Operands::place` (`crates/lokr-daemon/src/select.rs`) walks the operands in order, so each placement's target comes from the operand that selected it: the selected path's last segment is the root, and each entry of its subtree lands at `root + entry[path.len()..]`. `select` (rm) and `place` (get) share one per-operand `selected_paths`, so the no-match error and suggestion are unchanged.
+- Collision rule: every target of a selected path is its root or under it, and a root is one segment, so two operands collide exactly when two different selected paths share a last segment. `place` refuses that with `SameTarget`, naming both operands and the full target path, before the key's archive is read further or anything is written. The same path selected twice (`x.jpg ./x.jpg`) is placed once.
+- Overlapping operands (`trip` and `trip/x.jpg`) follow `cp -r trip trip/x.jpg out`: the entry is written to both `out/trip/x.jpg` and `out/x.jpg`. The engine maps an entry to all its targets and tees one decode into each file (`write_targets`, 64 KiB buffer), so a block is still decoded once.
+- The engine also guards its own input: a target that is not a valid entry name (`..`) is refused, and two different entries on one target is `SpecProblem::SameTarget`. The daemon's selector refusal fires first; the engine check is the backstop for any other caller.
+- `check_unwatched` (`crates/lokr-daemon/src/get.rs`) takes the targets, so the watched-folder rule is on the target's parent: `get -o inbox box.7z deep/z.jpg` is refused now (it lands on `inbox/z.jpg`), where the old layout put it below the watched folder.
+- Published surfaces: README `get` paragraph, `plugin/skills/checkout/SKILL.md` get section, the `get` clap help on NAME and `-o`, the `Request::Get` and `OpResult::Got` doc comments, and `got.rs`'s module doc (it lists written paths now, not entry names).
+
+### Deviations
+- The collision is refused in the daemon selector (`select.rs`), with the engine keeping a same-target check as a backstop, rather than only in `engine/get.rs` as the plan lists: the operand text is only known to the selector, and two dir operands with one last segment and disjoint children (`a/d/1`, `b/d/2`) produce no duplicate target the engine could see, yet do land under one root. Same effect, correct seam.
+- `check_unwatched` takes an iterator of target strings instead of the entry-name set; same effect, correct seam.
+
+### Tradeoffs
+- Write an overlapped entry to both targets vs refuse overlapping operands: `cp -r` writes both, the design's collision rule names only "two operands that land on one target", and refusing would make `get trip trip/x.jpg` fail for no safety reason.
+- Refuse a root shared by two dir operands (merging would be what `cp -r` does) vs merge them: the design's rule is per operand target, and a merge can hide that two different archive dirs were flattened together.
+
+### Open questions
+- None.

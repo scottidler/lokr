@@ -31,7 +31,8 @@ lokr get -o <DIR> <ARCHIVE> <NAME>...
 ```
 
 - Names are literal, exactly as `lokr ls` prints them; a directory takes its subtree. A wrong name fails with `matches no entry ...; did you mean <name>?`.
-- Writes `<DIR>/<name>` (default DIR: the cwd), files `0600`, dirs `0700`. Output: `<archive>: wrote N into <dir>` and the names.
+- Lays entries out as `cp -r` does, each name under its last segment (default DIR: the cwd): `trip/x.jpg` writes `<DIR>/x.jpg`, `trip` writes `<DIR>/trip/...`. Files `0600`, dirs `0700`. Output: `<archive>: wrote N into <dir>` and the written paths.
+- Two names with the same last segment (`a/IMG_0001.jpg b/IMG_0001.jpg`) are refused with `... would both be written to ...`; nothing is written. Run one `get` per name with different `-o` directories.
 - Never overwrites: if anything is already at a target, nothing is written (`... already exists; lokr get never overwrites`). Pick another `-o`; do not delete the user's file.
 - Refused when a target would land directly in a watched folder: the watch would archive it and delete it.
 - This puts plaintext on disk for good. Only `get` what the user asked for, into the directory they named; never into the repo, `/tmp` or the scratchpad on your own.

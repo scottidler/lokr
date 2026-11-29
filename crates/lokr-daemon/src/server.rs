@@ -629,8 +629,9 @@ fn list(daemon: &Daemon, archive: &str) -> Result<Response> {
 
 /// `get`: everything that can fail without a key fails first (a refused operand, an output dir
 /// that is not an absolute directory, a missing archive, a plaintext header), then the key. Then the engine opens the
-/// archive, the operands select (an operand matching nothing names the closest entry), a target in
-/// a watched folder is refused, every target is checked, and only then is anything written. No
+/// archive, the operands place their subtrees in the `cp -r` layout (an operand matching nothing
+/// names the closest entry; two operands with one last segment are refused), a target in a watched
+/// folder is refused, every target is checked, and only then is anything written. No
 /// archive lock: the archive is read through one open fd, as checkout's extract reads it.
 fn get(daemon: &Daemon, archive: &str, names: &[String], dir: &Path) -> Result<Response> {
     let identity = custody::identity_of(archive)?;
@@ -656,10 +657,10 @@ fn get(daemon: &Daemon, archive: &str, names: &[String], dir: &Path) -> Result<R
         }
     };
     let watched = Watched::of(&daemon.watchers.specs());
-    let select = |entries: &[engine::EntryInfo]| -> Result<BTreeSet<String>> {
-        let selected = operands.select(&identity, entries)?;
-        check_unwatched(dir, &selected, &watched)?;
-        Ok(selected)
+    let select = |entries: &[engine::EntryInfo]| -> Result<Vec<engine::Placement>> {
+        let placed = operands.place(&identity, dir, entries)?;
+        check_unwatched(dir, placed.iter().map(|p| p.target.as_str()), &watched)?;
+        Ok(placed)
     };
     let report = engine::get(&identity, &key, dir, select, &ExtractHooks::none())?;
     log::info!(

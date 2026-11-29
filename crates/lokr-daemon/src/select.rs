@@ -1,4 +1,4 @@
-//! The operands of `rm` and `get`, and the entry names they select.
+//! The operands of `rm` and `get`, the entry names they select, and where `get` writes them.
 //!
 //! - Classification is syntactic: without `--glob` every operand is a literal name (`*`, `?` and
 //!   `[` are ordinary characters); with `--glob` (rm only) every operand is a glob pattern. What
@@ -16,12 +16,12 @@
 //! - An operand that selects nothing is an error naming it, with the entry the user probably
 //!   meant, and nothing is removed or written.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobMatcher};
-use lokr_core::engine::EntryInfo;
+use lokr_core::engine::{EntryInfo, Placement};
 use lokr_core::entry::{EntryNameError, normalize_entry_name};
 use thiserror::Error;
 
@@ -61,6 +61,28 @@ impl std::fmt::Display for NoMatch {
 }
 
 impl std::error::Error for NoMatch {}
+
+/// Two `get` operands whose subtrees would land under one root: the same last segment.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error(
+    "{first} and {second} would both be written to {}; nothing was written; get them one at a time with different -o directories",
+    target.display()
+)]
+pub struct SameTarget {
+    pub first: String,
+    pub second: String,
+    /// The output directory joined with the shared last segment.
+    pub target: PathBuf,
+}
+
+/// Why `get`'s operands placed nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PlaceError {
+    #[error(transparent)]
+    NoMatch(#[from] NoMatch),
+    #[error(transparent)]
+    SameTarget(#[from] SameTarget),
+}
 
 /// The least similar a name may be (strsim's normalized Levenshtein, 0 to 1) and still be offered.
 const SUGGESTION_FLOOR: f64 = 0.6;
@@ -105,7 +127,7 @@ struct Operand {
     matcher: Matcher,
 }
 
-/// Parsed `rm` operands, in the order given.
+/// Parsed `rm` or `get` operands, in the order given.
 #[derive(Debug, Clone)]
 pub struct Operands {
     operands: Vec<Operand>,
@@ -163,30 +185,7 @@ impl Operands {
         let paths = selectable_paths(&names);
         let mut removed = BTreeSet::new();
         for operand in &self.operands {
-            let selected: Vec<&str> = match &operand.matcher {
-                Matcher::Literal(name) => paths.get(name.as_str()).copied().into_iter().collect(),
-                Matcher::Glob(segments) => paths
-                    .iter()
-                    .copied()
-                    .filter(|path| glob_matches(segments, &path.split('/').collect::<Vec<_>>()))
-                    .collect(),
-            };
-            if selected.is_empty() {
-                let suggestion = match &operand.matcher {
-                    Matcher::Literal(name) => suggest(name, paths.iter().copied()),
-                    Matcher::Glob(_) => None,
-                };
-                let glob_hint = self.offer_glob
-                    && matches!(operand.matcher, Matcher::Literal(_))
-                    && operand.typed.contains(['*', '?', '[']);
-                return Err(NoMatch {
-                    operand: operand.typed.clone(),
-                    archive: archive.to_path_buf(),
-                    suggestion,
-                    glob_hint,
-                });
-            }
-            for path in selected {
+            for path in self.selected_paths(archive, operand, &paths)? {
                 removed.extend(subtree(&names, path).into_iter().map(str::to_string));
             }
         }
@@ -198,6 +197,93 @@ impl Operands {
             archive.display()
         );
         Ok(removed)
+    }
+
+    /// `get`'s placements, the `cp -r` layout: each selected path's subtree lands under the
+    /// path's last segment, so `trip/x.jpg` is written to `x.jpg`, `trip/sub/y.jpg` (operand
+    /// `trip/sub`) to `sub/y.jpg`, and `trip/sub/y.jpg` (operand `trip`) to `trip/sub/y.jpg`. Two
+    /// different selected paths with the same last segment would land on one target and are
+    /// refused; the same path selected twice is placed once. An entry under two selected paths
+    /// (`trip` and `trip/x.jpg`) is placed under both.
+    /// `out` only names the target in a refusal.
+    pub fn place(&self, archive: &Path, out: &Path, entries: &[EntryInfo]) -> Result<Vec<Placement>, PlaceError> {
+        self.place_names(archive, out, entries.iter().map(|e| e.name.as_str()))
+    }
+
+    fn place_names<'a>(
+        &self,
+        archive: &Path,
+        out: &Path,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Vec<Placement>, PlaceError> {
+        let names: BTreeSet<&str> = names.into_iter().collect();
+        let paths = selectable_paths(&names);
+        // Each root (a last segment) and the operand and selected path that claimed it.
+        let mut roots: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+        let mut placed = Vec::new();
+        for operand in &self.operands {
+            for path in self.selected_paths(archive, operand, &paths)? {
+                let root = path.rsplit('/').next().unwrap_or(path);
+                match roots.get(root) {
+                    Some((_, claimed)) if *claimed == path => continue,
+                    Some((first, _)) => {
+                        return Err(PlaceError::SameTarget(SameTarget {
+                            first: first.to_string(),
+                            second: operand.typed.clone(),
+                            target: out.join(root),
+                        }));
+                    }
+                    None => {
+                        roots.insert(root, (operand.typed.as_str(), path));
+                    }
+                }
+                for entry in subtree(&names, path) {
+                    let target = format!("{root}{}", &entry[path.len()..]);
+                    placed.push(Placement::new(entry, target));
+                }
+            }
+        }
+        log::debug!(
+            "place: {} operands placed {} entries of {} in {}",
+            self.operands.len(),
+            placed.len(),
+            names.len(),
+            archive.display()
+        );
+        Ok(placed)
+    }
+
+    /// The paths of `paths` one operand selects; none is a [`NoMatch`] naming it.
+    fn selected_paths<'p>(
+        &self,
+        archive: &Path,
+        operand: &Operand,
+        paths: &BTreeSet<&'p str>,
+    ) -> Result<Vec<&'p str>, NoMatch> {
+        let selected: Vec<&str> = match &operand.matcher {
+            Matcher::Literal(name) => paths.get(name.as_str()).copied().into_iter().collect(),
+            Matcher::Glob(segments) => paths
+                .iter()
+                .copied()
+                .filter(|path| glob_matches(segments, &path.split('/').collect::<Vec<_>>()))
+                .collect(),
+        };
+        if selected.is_empty() {
+            let suggestion = match &operand.matcher {
+                Matcher::Literal(name) => suggest(name, paths.iter().copied()),
+                Matcher::Glob(_) => None,
+            };
+            let glob_hint = self.offer_glob
+                && matches!(operand.matcher, Matcher::Literal(_))
+                && operand.typed.contains(['*', '?', '[']);
+            return Err(NoMatch {
+                operand: operand.typed.clone(),
+                archive: archive.to_path_buf(),
+                suggestion,
+                glob_hint,
+            });
+        }
+        Ok(selected)
     }
 }
 

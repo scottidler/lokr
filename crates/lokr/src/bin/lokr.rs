@@ -88,10 +88,11 @@ enum Command {
     /// Write entries out of an archive into a directory; never overwrites a file
     Get {
         archive: PathBuf,
-        /// Entry names, taken literally, as `lokr ls` prints them; a directory takes its subtree
+        /// Entry names, taken literally, as `lokr ls` prints them; a directory takes its subtree.
+        /// Each lands under its last segment, as `cp -r` does: trip/x.jpg writes <DIR>/x.jpg
         #[arg(required = true, value_name = "NAME")]
         names: Vec<String>,
-        /// The directory to write <DIR>/<entry name> into (default: the current directory)
+        /// The directory to write into (default: the current directory)
         #[arg(short = 'o', long = "output", value_name = "DIR")]
         output: Option<PathBuf>,
     },

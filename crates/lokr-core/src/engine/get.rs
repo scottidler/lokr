@@ -1,7 +1,11 @@
-//! `get`: write the entries a caller's selector chooses into an existing output directory, as
-//! `<dir>/<entry name>`. Files are `0600`, directories `0700`; a selected directory entry is
-//! created empty.
+//! `get`: write the entries a caller's selector chooses into an existing output directory, each
+//! at the relative target the selector placed it on (`lokr get` places an operand's subtree under
+//! the operand's last segment, as `cp -r` does). Files are `0600`, directories `0700`; a selected
+//! directory entry is created empty.
 //!
+//! - The placements are checked before anything else: two different entries placed on one target
+//!   are refused, and an entry placed on the same target twice is written once. One entry may be
+//!   placed on two targets (`trip` and `trip/x.jpg` together), and is then written to both.
 //! - Every target is checked before the first write: an existing target (anything at its path, a
 //!   symlink included), or a non-directory (a symlink included) in the way of one of its parents,
 //!   is an error and nothing is written.
@@ -12,16 +16,16 @@
 //!   drained by the decoder.
 //! - No archive lock: the archive is read through one open fd, so a concurrent publish (a rename)
 //!   leaves this read on the archive it opened.
-//! - A failure after the first write removes what this `get` created, so a retry is not refused
-//!   by its own leftovers. Each path is removed only while it is still the file or directory this
-//!   `get` made (same device and inode): one replaced since, by an editor's atomic save say, is
-//!   the user's and stays.
+//! - A failure after the first write removes what this `get` created, by target, so a retry is not
+//!   refused by its own leftovers. Each path is removed only while it is still the file or
+//!   directory this `get` made (same device and inode): one replaced since, by an editor's atomic
+//!   save say, is the user's and stays.
 
 mod anchor;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
@@ -32,10 +36,32 @@ use super::source::{BlockDecodes, EntryInfo, EntryKind, open_accepted};
 use crate::entry::validate_entry_name;
 use anchor::{Anchor, Ident, Made, Removal, create_at, mkdir_at};
 
+/// The bytes read from the decoder per write to the targets.
+const COPY_BUFFER: usize = 64 * 1024;
+
+/// One selected entry and the path, relative to the output directory, it is written to.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Placement {
+    /// The entry's name in the archive.
+    pub entry: String,
+    /// Where it lands, `/`-separated and relative to the output directory.
+    pub target: String,
+}
+
+impl Placement {
+    pub fn new(entry: impl Into<String>, target: impl Into<String>) -> Self {
+        Self {
+            entry: entry.into(),
+            target: target.into(),
+        }
+    }
+}
+
 /// What [`get`] wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetReport {
-    /// Every selected entry written, sorted: files (empty ones included) and directory entries.
+    /// Every target written, relative to the output directory, sorted: files (empty ones
+    /// included) and directory entries.
     pub written: BTreeSet<String>,
     pub files: usize,
     pub dirs: usize,
@@ -45,15 +71,21 @@ pub struct GetReport {
     pub blocks: usize,
 }
 
+/// One placement, resolved against the inventory.
+struct Chosen<'a> {
+    entry: &'a EntryInfo,
+    target: &'a str,
+}
+
 /// Write into `out` (an existing directory, canonical) the entries of `archive` that `select`
-/// chooses from its inventory. The inventory must hold no duplicate or invalid name; then `select`
-/// runs; then every target is checked; then the writes. A selector error is returned as is and
-/// nothing is written; an empty selection is [`SpecProblem::NothingSelected`].
+/// places, each at its target. The inventory must hold no duplicate or invalid name; then `select`
+/// runs; then the placements and every target are checked; then the writes. A selector error is
+/// returned as is and nothing is written; an empty selection is [`SpecProblem::NothingSelected`].
 pub fn get<E>(
     archive: &Path,
     key: &ArchiveKey,
     out: &Path,
-    select: impl FnOnce(&[EntryInfo]) -> Result<BTreeSet<String>, E>,
+    select: impl FnOnce(&[EntryInfo]) -> Result<Vec<Placement>, E>,
     hooks: &ExtractHooks,
 ) -> Result<GetReport, E>
 where
@@ -73,22 +105,39 @@ where
             .into());
         }
     }
-    let selected = select(&entries)?;
+    let placements = select(&entries)?;
     let invalid = |problem| EngineError::InvalidSpec {
         archive: archive.to_path_buf(),
         problem,
     };
-    if selected.is_empty() {
+    if placements.is_empty() {
         return Err(invalid(SpecProblem::NothingSelected).into());
     }
-    let mut chosen: Vec<&EntryInfo> = Vec::with_capacity(selected.len());
-    for name in &selected {
-        match by_name.get(name.as_str()) {
-            Some(entry) => chosen.push(entry),
-            None => return Err(invalid(SpecProblem::NotInArchive(name.clone())).into()),
+    let mut by_target: BTreeMap<&str, &Placement> = BTreeMap::new();
+    for placement in &placements {
+        validate_entry_name(&placement.target).map_err(EngineError::from)?;
+        if !by_name.contains_key(placement.entry.as_str()) {
+            return Err(invalid(SpecProblem::NotInArchive(placement.entry.clone())).into());
+        }
+        if let Some(first) = by_target.insert(placement.target.as_str(), placement)
+            && first.entry != placement.entry
+        {
+            return Err(invalid(SpecProblem::SameTarget {
+                target: placement.target.clone(),
+                first: first.entry.clone(),
+                second: placement.entry.clone(),
+            })
+            .into());
         }
     }
-    check_targets(out, &selected)?;
+    let chosen: Vec<Chosen<'_>> = by_target
+        .iter()
+        .map(|(target, placement)| Chosen {
+            entry: by_name[placement.entry.as_str()],
+            target,
+        })
+        .collect();
+    check_targets(out, chosen.iter().map(|c| c.target))?;
 
     let anchor = Anchor::open(out).map_err(|e| EngineError::io("cannot open output directory", out, e))?;
     let mut made = Vec::new();
@@ -114,8 +163,8 @@ where
 
 /// Refuse a target that exists, or one with a non-directory in the way of a parent. Paths are
 /// checked with `lstat`, so a symlink counts as in the way: the anchored writes would refuse it.
-fn check_targets(out: &Path, selected: &BTreeSet<String>) -> Result<(), EngineError> {
-    for name in selected {
+fn check_targets<'a>(out: &Path, targets: impl IntoIterator<Item = &'a str>) -> Result<(), EngineError> {
+    for name in targets {
         let target = out.join(name);
         let mut walked = out.to_path_buf();
         let mut parents_exist = true;
@@ -147,48 +196,48 @@ fn check_targets(out: &Path, selected: &BTreeSet<String>) -> Result<(), EngineEr
     Ok(())
 }
 
-/// Directory entries first (sorted, so a parent entry precedes its children), then empty files,
-/// then one decode per block holding a chosen file.
+/// Directory entries first (by target, so a parent precedes its children), then empty files,
+/// then one decode per block holding a chosen file. `chosen` is sorted by target.
 fn write_chosen(
     open: &mut super::source::OpenArchive,
     archive: &Path,
     out: &Path,
     anchor: &Anchor,
-    chosen: &[&EntryInfo],
+    chosen: &[Chosen<'_>],
     hooks: &ExtractHooks,
     made: &mut Vec<Made>,
 ) -> Result<GetReport, EngineError> {
     let mut written = BTreeSet::new();
     let mut dirs = 0;
     let mut files = 0;
-    for entry in chosen.iter().filter(|e| e.kind == EntryKind::Dir) {
+    for dir in chosen.iter().filter(|c| c.entry.kind == EntryKind::Dir) {
         let (parent, leaf) = anchor
-            .parent_of(&entry.name, made)
-            .map_err(|e| EngineError::io("cannot create directory", out.join(&entry.name), e))?;
-        mkdir_at(parent.as_fd(), leaf).map_err(|e| target_error(out, &entry.name, e, "cannot create directory"))?;
+            .parent_of(dir.target, made)
+            .map_err(|e| EngineError::io("cannot create directory", out.join(dir.target), e))?;
+        mkdir_at(parent.as_fd(), leaf).map_err(|e| target_error(out, dir.target, e, "cannot create directory"))?;
         let ident = Ident::at(parent.as_fd(), leaf)
-            .map_err(|e| EngineError::io("cannot stat created directory", out.join(&entry.name), e))?;
+            .map_err(|e| EngineError::io("cannot stat created directory", out.join(dir.target), e))?;
         made.push(Made {
-            name: entry.name.clone(),
+            name: dir.target.to_string(),
             dir: true,
             ident,
         });
-        written.insert(entry.name.clone());
+        written.insert(dir.target.to_string());
         dirs += 1;
     }
-    for entry in chosen.iter().filter(|e| e.kind == EntryKind::EmptyFile) {
-        create_file(anchor, out, &entry.name, made)?;
-        run_hook(hooks, &out.join(&entry.name))?;
-        written.insert(entry.name.clone());
+    for empty in chosen.iter().filter(|c| c.entry.kind == EntryKind::EmptyFile) {
+        create_file(anchor, out, empty.target, made)?;
+        run_hook(hooks, &out.join(empty.target))?;
+        written.insert(empty.target.to_string());
         files += 1;
     }
 
-    let wanted: BTreeSet<&str> = chosen
-        .iter()
-        .filter(|e| e.kind == EntryKind::File)
-        .map(|e| e.name.as_str())
-        .collect();
-    let blocks: BTreeSet<usize> = chosen.iter().filter_map(|e| e.block).collect();
+    // Each wanted entry name and every target it is written to.
+    let mut wanted: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for file in chosen.iter().filter(|c| c.entry.kind == EntryKind::File) {
+        wanted.entry(file.entry.name.as_str()).or_default().push(file.target);
+    }
+    let blocks: BTreeSet<usize> = chosen.iter().filter_map(|c| c.entry.block).collect();
     let total_blocks = open.archive().blocks.len();
     let mut decodes = BlockDecodes::default();
     let (source_archive, source_file, password) = open.parts_mut();
@@ -202,18 +251,14 @@ fn write_chosen(
             password,
             block,
             |entry, reader| {
-                if !wanted.contains(entry.name()) {
+                let Some(targets) = wanted.get(entry.name()) else {
                     return Ok(());
-                }
-                let result = create_file(anchor, out, entry.name(), made).and_then(|mut file| {
-                    io::copy(reader, &mut file)
-                        .map_err(|e| EngineError::io("cannot write", out.join(entry.name()), e))?;
-                    run_hook(hooks, &out.join(entry.name()))
-                });
+                };
+                let result = write_targets(anchor, out, targets, reader, hooks, made);
                 match result {
                     Ok(()) => {
-                        written.insert(entry.name().to_string());
-                        files += 1;
+                        written.extend(targets.iter().map(|t| t.to_string()));
+                        files += targets.len();
                         Ok(())
                     }
                     Err(e) => {
@@ -242,6 +287,38 @@ fn write_chosen(
         blocks_decoded: decodes.count(),
         blocks: total_blocks,
     })
+}
+
+/// Stream one decoded entry into every one of its targets (usually one), then run the hook on each.
+fn write_targets(
+    anchor: &Anchor,
+    out: &Path,
+    targets: &[&str],
+    reader: &mut dyn io::Read,
+    hooks: &ExtractHooks,
+    made: &mut Vec<Made>,
+) -> Result<(), EngineError> {
+    let mut files = Vec::with_capacity(targets.len());
+    for target in targets {
+        files.push(create_file(anchor, out, target, made)?);
+    }
+    let mut buffer = vec![0u8; COPY_BUFFER];
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(EngineError::io("cannot write", out.join(targets[0]), e)),
+        };
+        for (file, target) in files.iter_mut().zip(targets) {
+            file.write_all(&buffer[..read])
+                .map_err(|e| EngineError::io("cannot write", out.join(target), e))?;
+        }
+    }
+    for target in targets {
+        run_hook(hooks, &out.join(target))?;
+    }
+    Ok(())
 }
 
 fn create_file(anchor: &Anchor, out: &Path, name: &str, made: &mut Vec<Made>) -> Result<fs::File, EngineError> {

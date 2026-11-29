@@ -84,14 +84,15 @@ entries:
   size: 2.93 KiB
 ```
 
-**get.** Writes the named entries to `<DIR>/<entry name>`, where DIR is `-o`/`--output` or the cwd. Details:
+**get.** Writes the named entries into DIR, `-o`/`--output` or the cwd, the way `cp -r` lays them out: each name lands under its last segment. `get -o out box.7z trip/x.jpg` writes `out/x.jpg`, `trip/sub` writes `out/sub/...`, and `trip` writes `out/trip/...`. Details:
 
 - Names are taken literally, as `ls` prints them. A directory name takes its subtree; a selected directory entry is created empty.
+- Two names with the same last segment (`a/IMG_0001.jpg` and `b/IMG_0001.jpg`) would land on one target, so the whole `get` is refused and nothing is written. Get them one at a time with different `-o` directories.
 - Files are written 0600, directories 0700.
 - It never overwrites. Every target is checked before the first write; if anything is already at a target, or a non-directory is in the way of one, nothing is written. A file that appears after the check is still never overwritten, and whatever this `get` already wrote is removed.
 - A target whose parent directory is a watched folder is refused: the watch would archive the file and delete it.
 - Only the compressed blocks holding a selected entry are decoded.
-- Prints `<archive>: wrote N into <dir>` and the written names.
+- Prints `<archive>: wrote N into <dir>` and the written paths, relative to DIR.
 
 **checkout.** Extracts to `$XDG_RUNTIME_DIR/lokr/checkouts/<id>/` (tmpfs). It prints only the directory on stdout, so `cd "$(lokr checkout x.7z)"` works. The id, the expiry (local time) and the durability line go to stderr. `--for` takes a humantime duration (`30m`, `2h 30m`); the default comes from the config. A failed extract removes the partial directory and exits 1.
 

@@ -1,6 +1,6 @@
-//! `lokr get`'s stdout: `<archive>: wrote N into <dir>`, one indented line per listed entry name,
-//! then `  ... and M more` when the daemon listed only some. Control characters in a name are
-//! escaped, as `rm` escapes them.
+//! `lokr get`'s stdout: `<archive>: wrote N into <dir>`, one indented line per listed path written
+//! (relative to `<dir>`), then `  ... and M more` when the daemon listed only some. Control
+//! characters in a name are escaped, as `rm` escapes them.
 
 use crate::removed::escape_control;
 

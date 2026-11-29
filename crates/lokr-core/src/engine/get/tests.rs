@@ -44,8 +44,21 @@ fn names(list: &[&str]) -> BTreeSet<String> {
     list.iter().map(|s| s.to_string()).collect()
 }
 
-fn pick(list: &'static [&'static str]) -> impl FnOnce(&[EntryInfo]) -> Result<BTreeSet<String>, EngineError> {
-    move |_| Ok(names(list))
+/// Each entry placed on its own name.
+fn pick(list: &'static [&'static str]) -> impl FnOnce(&[EntryInfo]) -> Result<Vec<Placement>, EngineError> {
+    move |_| Ok(list.iter().map(|name| Placement::new(*name, *name)).collect())
+}
+
+/// Each `(entry, target)` pair as given.
+fn place(
+    pairs: &'static [(&'static str, &'static str)],
+) -> impl FnOnce(&[EntryInfo]) -> Result<Vec<Placement>, EngineError> {
+    move |_| {
+        Ok(pairs
+            .iter()
+            .map(|(entry, target)| Placement::new(*entry, *target))
+            .collect())
+    }
 }
 
 fn mode(path: &Path) -> u32 {
@@ -69,8 +82,10 @@ fn tree(dir: &Path) -> Vec<String> {
     out
 }
 
+/// Each entry lands on its target, not its entry name: `trip/sub/x.jpg` placed on `sub/x.jpg` (an
+/// operand `trip/sub`) writes no `trip`.
 #[test]
-fn get_writes_only_the_selected_entries_with_private_modes() {
+fn get_writes_the_selected_entries_at_their_targets_with_private_modes() {
     let (dir, archive, out) = archive_of(vec![vec![
         NewEntry::Dir { name: "hollow".into() },
         file("trip/sub/x.jpg", b"photo"),
@@ -81,24 +96,124 @@ fn get_writes_only_the_selected_entries_with_private_modes() {
         &archive,
         &key(),
         &out,
-        pick(&["hollow", "trip/empty", "trip/sub/x.jpg"]),
+        place(&[
+            ("hollow", "hollow"),
+            ("trip/empty", "empty"),
+            ("trip/sub/x.jpg", "sub/x.jpg"),
+        ]),
         &ExtractHooks::none(),
     )
     .unwrap();
-    assert_eq!(report.written, names(&["hollow", "trip/empty", "trip/sub/x.jpg"]));
+    assert_eq!(report.written, names(&["empty", "hollow", "sub/x.jpg"]));
     assert_eq!((report.files, report.dirs), (2, 1));
-    assert_eq!(
-        tree(&out),
-        ["hollow", "trip", "trip/empty", "trip/sub", "trip/sub/x.jpg"]
-    );
-    assert_eq!(fs::read(out.join("trip/sub/x.jpg")).unwrap(), b"photo");
-    assert_eq!(fs::read(out.join("trip/empty")).unwrap(), b"");
-    for file in ["trip/sub/x.jpg", "trip/empty"] {
+    assert_eq!(tree(&out), ["empty", "hollow", "sub", "sub/x.jpg"]);
+    assert_eq!(fs::read(out.join("sub/x.jpg")).unwrap(), b"photo");
+    assert_eq!(fs::read(out.join("empty")).unwrap(), b"");
+    for file in ["sub/x.jpg", "empty"] {
         assert_eq!(mode(&out.join(file)), 0o600, "{file}");
     }
-    for dir in ["hollow", "trip", "trip/sub"] {
+    for dir in ["hollow", "sub"] {
         assert_eq!(mode(&out.join(dir)), 0o700, "{dir}");
     }
+    drop(dir);
+}
+
+#[test]
+fn two_entries_on_one_target_are_refused_before_anything_is_written() {
+    let (dir, archive, out) = archive_of(vec![vec![
+        file("a/IMG_0001.jpg", b"from a"),
+        file("b/IMG_0001.jpg", b"from b"),
+    ]]);
+    let err = get(
+        &archive,
+        &key(),
+        &out,
+        place(&[("a/IMG_0001.jpg", "IMG_0001.jpg"), ("b/IMG_0001.jpg", "IMG_0001.jpg")]),
+        &ExtractHooks::none(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            EngineError::InvalidSpec {
+                problem: SpecProblem::SameTarget { target, first, second },
+                ..
+            } if target == "IMG_0001.jpg" && first == "a/IMG_0001.jpg" && second == "b/IMG_0001.jpg"
+        ),
+        "{err}"
+    );
+    assert_eq!(tree(&out), Vec::<String>::new());
+    drop(dir);
+}
+
+/// `trip` and `trip/x.jpg` together: the one entry is decoded once and written to both targets;
+/// a placement given twice is written once.
+#[test]
+fn one_entry_placed_on_two_targets_is_written_to_both() {
+    let (dir, archive, out) = archive_of(vec![vec![file("trip/x.jpg", b"photo"), file("trip/y.jpg", b"other")]]);
+    let report = get(
+        &archive,
+        &key(),
+        &out,
+        place(&[
+            ("trip/x.jpg", "trip/x.jpg"),
+            ("trip/y.jpg", "trip/y.jpg"),
+            ("trip/x.jpg", "x.jpg"),
+            ("trip/x.jpg", "x.jpg"),
+        ]),
+        &ExtractHooks::none(),
+    )
+    .unwrap();
+    assert_eq!(report.written, names(&["trip/x.jpg", "trip/y.jpg", "x.jpg"]));
+    assert_eq!((report.files, report.blocks_decoded), (3, 1));
+    assert_eq!(tree(&out), ["trip", "trip/x.jpg", "trip/y.jpg", "x.jpg"]);
+    assert_eq!(fs::read(out.join("trip/x.jpg")).unwrap(), b"photo");
+    assert_eq!(fs::read(out.join("x.jpg")).unwrap(), b"photo");
+    drop(dir);
+}
+
+#[test]
+fn a_target_that_is_not_a_valid_name_is_refused() {
+    let (dir, archive, out) = archive_of(vec![vec![file("a.txt", b"alpha")]]);
+    let err = get(
+        &archive,
+        &key(),
+        &out,
+        place(&[("a.txt", "../a.txt")]),
+        &ExtractHooks::none(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, EngineError::EntryName(_)), "{err}");
+    assert_eq!(tree(&out), Vec::<String>::new());
+    drop(dir);
+}
+
+/// The rollback walks the targets it created, never the entry names: `t/a.txt` placed on `a.txt`
+/// is removed from `out/a.txt`, and the user's `out/t/a.txt` (the entry name's path) stays.
+#[test]
+fn a_rollback_removes_only_the_targets_it_created() {
+    let (dir, archive, out) = archive_of(vec![vec![file("t/a.txt", b"alpha"), file("t/b.txt", b"bravo")]]);
+    fs::create_dir(out.join("t")).unwrap();
+    fs::write(out.join("t/a.txt"), b"mine").unwrap();
+    let hooks = ExtractHooks {
+        after_entry: Some(Box::new(|path| {
+            if path.ends_with("b.txt") {
+                return Err(io::Error::other("No space left on device"));
+            }
+            Ok(())
+        })),
+    };
+    let err = get(
+        &archive,
+        &key(),
+        &out,
+        place(&[("t/a.txt", "a.txt"), ("t/b.txt", "b.txt")]),
+        &hooks,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("No space left on device"), "{err}");
+    assert_eq!(tree(&out), ["t", "t/a.txt"]);
+    assert_eq!(fs::read(out.join("t/a.txt")).unwrap(), b"mine");
     drop(dir);
 }
 
@@ -185,6 +300,8 @@ fn a_file_or_a_symlink_in_a_parent_s_way_is_refused() {
     drop(dir);
 }
 
+/// An operand `trip` placed on `trip/...`: an existing `out/trip` directory is merged into, as
+/// `cp -r` does.
 #[test]
 fn an_existing_parent_directory_is_written_into() {
     let (dir, archive, out) = archive_of(vec![vec![file("trip/x.jpg", b"photo")]]);

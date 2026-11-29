@@ -71,8 +71,10 @@ pub enum Request {
     List {
         archive: String,
     },
-    /// Write the named entries into `dir`, as `<dir>/<entry name>`. Takes no lock; decodes only
-    /// the blocks holding a named file.
+    /// Write the named entries into `dir` in the `cp -r` layout: each name's subtree lands under
+    /// its last segment, so `trip/x.jpg` is written to `<dir>/x.jpg` and `trip` to
+    /// `<dir>/trip/...`. Two names with the same last segment are refused before any write. Takes
+    /// no lock; decodes only the blocks holding a named file.
     Get {
         archive: String,
         /// Literal entry names as typed; the daemon normalizes and matches them as `rm` does.
@@ -203,9 +205,9 @@ pub enum OpResult {
         dir: String,
         /// Entries written: files and directory entries.
         written: u64,
-        /// The written entry names, sorted, up to a cap on their encoded size.
+        /// The written paths, relative to `dir`, sorted, up to a cap on their encoded size.
         names: Vec<String>,
-        /// Written names past the cap, not listed.
+        /// Written paths past the cap, not listed.
         more: u64,
     },
     Status(StatusReport),
