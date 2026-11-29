@@ -43,7 +43,7 @@ watchers:
   - `watching`: the daemon has the key; new files are archived.
   - `waiting for key`: no key; files stay in place. Hand the `fix` (`lokr unlock <archive>`) to the user.
   - `key error`: resolving the key failed; `reason` is the error and `fix` says to resolve it, then `lokr unlock <archive>`.
-  - `inactive`: the watch never started (missing path, bad config entry); `reason` is why, and `fix` says to correct that watch entry in the lokr config and restart `lokr-daemon`.
+  - `inactive`: the watch never started (missing path, bad config entry); `reason` is why, and `fix` says to correct that watch entry in the lokr config, then `systemctl --user restart lokr-daemon`.
 
 ## When the daemon has no key
 

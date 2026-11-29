@@ -85,7 +85,10 @@ fn duration_is_for_else_default_and_never_zero() {
     assert!(checkouts.duration(Some("0s")).is_err());
     assert!(checkouts.duration(Some("soon")).is_err());
     let err = format!("{:#}", checkouts.duration(Some("banana")).unwrap_err());
-    assert!(err.contains("like 30m"), "{err}");
+    assert_eq!(
+        err,
+        "bad duration \"banana\": use a number and a unit, like 30m, 2h or 1h 30m"
+    );
 }
 
 #[test]

@@ -760,7 +760,7 @@ impl WatcherView {
                 "inactive",
                 0,
                 Some(reason.clone()),
-                Some("fix that watch entry in the lokr config, then restart lokr-daemon".to_string()),
+                Some("fix that watch entry in the lokr config, then systemctl --user restart lokr-daemon".to_string()),
             ),
         };
         Self {
@@ -839,7 +839,7 @@ mod tests {
             json(WatchState::Inactive {
                 reason: "watch path /w does not exist".into()
             }),
-            r#"{"path":"/w","archive":"/w/w.7z","state":"inactive","pending":0,"reason":"watch path /w does not exist","fix":"fix that watch entry in the lokr config, then restart lokr-daemon"}"#
+            r#"{"path":"/w","archive":"/w/w.7z","state":"inactive","pending":0,"reason":"watch path /w does not exist","fix":"fix that watch entry in the lokr config, then systemctl --user restart lokr-daemon"}"#
         );
     }
 

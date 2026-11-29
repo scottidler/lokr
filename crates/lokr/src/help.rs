@@ -191,8 +191,8 @@ Show what the daemon holds and does: unlocked archives (names only), checkouts (
 expiry in local time, unsaved-edits) and watchers.
 
 YAML on a terminal, JSON when piped; --format overrides. Each watcher has a state: watching,
-waiting for key (run `lokr unlock <archive>`), key error, or inactive (fix the watch entry and
-restart lokr-daemon). `pending` counts files waiting to be archived.";
+waiting for key (run `lokr unlock <archive>`), key error, or inactive (fix the watch entry, then
+systemctl --user restart lokr-daemon). `pending` counts files waiting to be archived.";
 
 pub const STATUS_EXAMPLES: &str = "\
 Examples:

@@ -223,7 +223,7 @@ impl Checkouts {
     pub fn duration(&self, requested: Option<&str>) -> Result<Duration> {
         let duration = match requested {
             Some(text) => humantime::parse_duration(text)
-                .with_context(|| format!("bad duration {text:?}; use a number and a unit, like 30m"))?,
+                .map_err(|_| eyre!("bad duration {text:?}: use a number and a unit, like 30m, 2h or 1h 30m"))?,
             None => self.default_duration,
         };
         if duration.is_zero() {

@@ -329,7 +329,7 @@ fn missing_watch_path_is_inactive_and_the_others_run() {
             "state": "inactive",
             "pending": 0,
             "reason": format!("watch path {} does not exist", w.env.shown(&missing)),
-            "fix": "fix that watch entry in the lokr config, then restart lokr-daemon",
+            "fix": "fix that watch entry in the lokr config, then systemctl --user restart lokr-daemon",
         })
     );
     assert_eq!(watchers[1]["path"], w.inbox.display().to_string());

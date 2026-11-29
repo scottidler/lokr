@@ -268,7 +268,7 @@ Lists unlocked archives (names only), checkouts (id, archive, expiry in local ti
 | `watching` | the daemon has the archive's key | none |
 | `waiting for key` | no key cached; files stay in place | `lokr unlock <archive>` |
 | `key error` | resolving the key failed | fix the key error in `reason`, then `lokr unlock <archive>` |
-| `inactive` | the watch never started (missing path, bad entry) | fix that watch entry in the lokr config, then restart `lokr-daemon` |
+| `inactive` | the watch never started (missing path, bad entry) | fix that watch entry in the lokr config, then `systemctl --user restart lokr-daemon` |
 
 ```
 watchers:

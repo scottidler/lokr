@@ -632,10 +632,11 @@ fn a_bad_for_names_the_accepted_form() {
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     let stderr = text(&out.stderr);
     assert!(
-        stderr.contains("bad duration \"banana\"; use a number and a unit, like 30m"),
+        stderr.contains("bad duration \"banana\": use a number and a unit, like 30m, 2h or 1h 30m\n"),
         "{stderr}"
     );
     assert!(!stderr.contains("Location:"), "{stderr}");
+    assert!(!stderr.contains("expected number"), "humantime text leaked: {stderr}");
 }
 
 /// C6: `--password-stdin` belongs before the subcommand; after it, clap refuses with a usage

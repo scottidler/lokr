@@ -288,3 +288,19 @@
 - Phase 9 open question (checkin --prune of an already-finished checkout always exits 1): kept. The daemon keeps no record of what a finished checkout lost, so refusing is the fail-closed answer; a plain `lokr rm` covers the rare case.
 - Phase 10 open question (otto ci keeps a second debug build in target/scenarios): kept. The doc's Runner section requires the separate CARGO_TARGET_DIR so the parallel `test` task's test-seams rebuild cannot swap binaries under a running scenario.
 - Phase 2 notes were missing from 5ccc5d8: the `rails` hook denied the worker's `cat >>` append (voice.md gate) and the worker committed without retrying. Appended late in 74a0b4a. From Phase 6 on, every worker checked `git show --stat HEAD` for the notes file.
+
+## Audit fixes (implementation audit round 2)
+
+### Design decisions
+- C7 (`crates/lokr/src/duration.rs` `checked`, `crates/lokr-daemon/src/checkout.rs` `Checkouts::duration`): the message is now exactly the doc's `bad duration "banana": use a number and a unit, like 30m, 2h or 1h 30m`. The phase 1 version used `with_context`, so `{err:#}` appended humantime's own text (`: expected number at 0`), the exact raw output C7 complained about. It is now `map_err` with no source, and the e2e asserts `expected number` is absent.
+- C4 (`crates/lokr/src/bin/lokr.rs` `WatcherView::of`): the inactive watcher's `fix` now names the command the doc names, `systemctl --user restart lokr-daemon`. README, `help.rs` and the status skill match.
+
+### Deviations
+- C4 does not name the config path, where the doc says `fix the watch entry in <config>`. The CLI cannot know which config the daemon loaded: `lokr daemon install --config <path>` puts a different path in the unit. Naming it needs a new `StatusReport` field; a guessed default path would be wrong in exactly that case. The text says `the lokr config`.
+- E6 (`lokr_core::runtime::check_socket_len`): the wording is `the socket path <sock> is N bytes, too long for a unix socket (the limit is 107); ...`, not the doc's `XDG_RUNTIME_DIR <dir> is too long for a unix socket: <sock> is N bytes, the limit is 107`. Same facts, and the criterion's substring `too long for a unix socket` matches. Undisclosed in the Phase 2 notes; recorded here.
+
+### Tradeoffs
+- None.
+
+### Open questions
+- None.
