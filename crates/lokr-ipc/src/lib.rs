@@ -82,6 +82,14 @@ pub enum Request {
         /// The output directory, canonicalized by the client.
         dir: String,
     },
+    /// Drop cached keys and mark their identities locked, so no sibling's key re-opens them by
+    /// probing until an unlock. Exactly one of `archive` and `all` is set.
+    Lock {
+        /// One archive's identity: its key, if any, is dropped and the identity marked.
+        archive: Option<String>,
+        /// Every cached key is dropped and each dropped identity marked.
+        all: bool,
+    },
     Status,
 }
 
@@ -134,6 +142,11 @@ impl fmt::Debug for Request {
                 .field("archive", archive)
                 .field("names", names)
                 .field("dir", dir)
+                .finish(),
+            Request::Lock { archive, all } => f
+                .debug_struct("Lock")
+                .field("archive", archive)
+                .field("all", all)
                 .finish(),
             Request::Status => f.write_str("Status"),
         }
@@ -209,6 +222,11 @@ pub enum OpResult {
         names: Vec<String>,
         /// Written paths past the cap, not listed.
         more: u64,
+    },
+    Locked {
+        /// The identities locked, sorted: the one named, or every one whose key `--all` dropped
+        /// (empty when nothing was cached).
+        archives: Vec<String>,
     },
     Status(StatusReport),
 }

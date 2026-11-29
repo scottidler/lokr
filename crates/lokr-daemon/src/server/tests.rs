@@ -653,9 +653,73 @@ fn request_subject_names_kind_and_archive_never_a_password() {
         }),
         "checkin 0123abcd"
     );
+    assert_eq!(
+        request_subject(&Request::Lock {
+            archive: Some("/a.7z".into()),
+            all: false
+        }),
+        "lock /a.7z"
+    );
+    assert_eq!(
+        request_subject(&Request::Lock {
+            archive: None,
+            all: true
+        }),
+        "lock --all"
+    );
     assert_eq!(request_subject(&Request::Status), "status");
     assert_eq!(
         error_log_line("rm /b.7z", "x matches no entry in /b.7z"),
         "rm /b.7z failed: x matches no entry in /b.7z"
     );
+}
+
+fn locked(response: Response) -> Vec<String> {
+    match response {
+        Response::Ok {
+            result: OpResult::Locked { archives },
+        } => archives,
+        other => panic!("expected Locked, got {other:?}"),
+    }
+}
+
+/// `lock <archive>` names the archive and marks it whether or not a key was cached; `--all`
+/// names only the identities whose keys it dropped; both or neither is refused.
+#[tokio::test]
+async fn lock_drops_keys_and_marks_identities() {
+    let (dir, real) = scratch();
+    let d = daemon();
+    let (a, b) = (real.join("a.7z"), real.join("b.7z"));
+    for archive in [&a, &b] {
+        assert!(matches!(
+            exchange(&d, unlock_request(archive)).await,
+            Response::Ok { .. }
+        ));
+    }
+    let one = Request::Lock {
+        archive: Some(a.display().to_string()),
+        all: false,
+    };
+    assert_eq!(locked(exchange(&d, one.clone()).await), vec![a.display().to_string()]);
+    assert_eq!(unlocked(&d), vec![b.clone()]);
+    assert_eq!(
+        locked(exchange(&d, one).await),
+        vec![a.display().to_string()],
+        "a second lock of the same archive still succeeds"
+    );
+    assert!(lock_keys(&d.keys).unwrap().is_locked(&a));
+
+    let all = Request::Lock {
+        archive: None,
+        all: true,
+    };
+    assert_eq!(locked(exchange(&d, all.clone()).await), vec![b.display().to_string()]);
+    assert!(unlocked(&d).is_empty());
+    assert!(locked(exchange(&d, all).await).is_empty(), "nothing left to lock");
+
+    for (archive, all) in [(Some(a.display().to_string()), true), (None, false)] {
+        let message = error_message(exchange(&d, Request::Lock { archive, all }).await);
+        assert_eq!(message, "lock takes an archive or --all, not both and not neither");
+    }
+    drop(dir);
 }

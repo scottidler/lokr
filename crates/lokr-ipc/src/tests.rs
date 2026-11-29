@@ -58,6 +58,14 @@ fn every_request_round_trips() {
         names: vec!["*.pdf".into()],
         glob: true,
     });
+    roundtrip_request(Request::Lock {
+        archive: Some("/a.7z".into()),
+        all: false,
+    });
+    roundtrip_request(Request::Lock {
+        archive: None,
+        all: true,
+    });
     roundtrip_request(Request::Status);
 }
 
@@ -165,7 +173,36 @@ fn every_response_round_trips() {
         archive: "/a.7z".into(),
         create: true,
     });
+    roundtrip_response(Response::Ok {
+        result: OpResult::Locked {
+            archives: vec!["/a.7z".into(), "/b.7z".into()],
+        },
+    });
+    roundtrip_response(Response::Ok {
+        result: OpResult::Locked { archives: Vec::new() },
+    });
     roundtrip_response(Response::Error { message: "nope".into() });
+}
+
+#[test]
+fn lock_wire_shape_is_tagged() {
+    let line = encode_line(Request::Lock {
+        archive: Some("/a.7z".into()),
+        all: false,
+    })
+    .unwrap();
+    assert_eq!(
+        line,
+        "{\"version\":1,\"type\":\"lock\",\"archive\":\"/a.7z\",\"all\":false}\n"
+    );
+    let shown = format!(
+        "{:?}",
+        Request::Lock {
+            archive: None,
+            all: true
+        }
+    );
+    assert_eq!(shown, "Lock { archive: None, all: true }");
 }
 
 #[test]

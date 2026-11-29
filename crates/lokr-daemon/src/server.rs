@@ -6,7 +6,7 @@
 //!   read into one zeroed, never-reallocated `Zeroizing` buffer, because an `Unlock` line holds a
 //!   password.
 //! - Every connection is its own task, and archive work (the KDF of `Unlock`, key probing, `add`,
-//!   `checkout`, `checkin`, `merge`, `rm`, `ls`, `get`, and hashing checkouts for `status`) runs
+//!   `checkout`, `checkin`, `merge`, `rm`, `ls`, `get`, `lock`, and hashing checkouts for `status`) runs
 //!   on a blocking worker, so the accept loop and `status` answer during a long operation.
 //! - Every `Response::Error` is logged at warn with the request kind and its archive (or
 //!   checkout id), never a password: a failed operation leaves a line in the daemon log.
@@ -255,6 +255,7 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Response {
         Request::Get { archive, names, dir } => {
             on_worker(daemon, move |daemon| get(daemon, &archive, &names, Path::new(&dir))).await
         }
+        Request::Lock { archive, all } => on_worker(daemon, move |daemon| lock(daemon, archive.as_deref(), all)).await,
     };
     outcome.unwrap_or_else(|e| {
         let message = format!("{e:#}");
@@ -275,6 +276,10 @@ pub fn request_subject(request: &Request) -> String {
         Request::Remove { archive, .. } => format!("rm {archive}"),
         Request::List { archive } => format!("ls {archive}"),
         Request::Get { archive, .. } => format!("get {archive}"),
+        Request::Lock {
+            archive: Some(archive), ..
+        } => format!("lock {archive}"),
+        Request::Lock { archive: None, .. } => "lock --all".to_string(),
         Request::Status => "status".to_string(),
     }
 }
@@ -677,6 +682,32 @@ fn get(daemon: &Daemon, archive: &str, names: &[String], dir: &Path) -> Result<R
             written: u64::try_from(report.written.len()).unwrap_or(u64::MAX),
             names: listed,
             more,
+        },
+    })
+}
+
+/// `lock <archive>` drops that archive's key, if any, and marks its identity locked, so no
+/// sibling's key re-opens it by probing until an unlock. `lock --all` drops every key and marks
+/// each dropped identity. Archives sharing a password keep their keys. A watcher or checkout of a
+/// locked archive finds no key from then on, as after a restart.
+fn lock(daemon: &Daemon, archive: Option<&str>, all: bool) -> Result<Response> {
+    let locked = match (archive, all) {
+        (Some(archive), false) => {
+            let identity = custody::identity_of(archive)?;
+            let dropped = lock_keys(&daemon.keys)?.lock(&identity);
+            log::info!("lock: {} locked (a key was cached: {dropped})", identity.display());
+            vec![identity]
+        }
+        (None, true) => {
+            let dropped = lock_keys(&daemon.keys)?.lock_all();
+            log::info!("lock: all: dropped {} keys", dropped.len());
+            dropped
+        }
+        _ => bail!("lock takes an archive or --all, not both and not neither"),
+    };
+    Ok(Response::Ok {
+        result: OpResult::Locked {
+            archives: locked.iter().map(|path| path.display().to_string()).collect(),
         },
     })
 }

@@ -36,6 +36,7 @@ lokr checkin <ID|ARCHIVE>
 lokr merge <SRC> <DST>
 lokr rm [--glob] <ARCHIVE> <NAME|PATTERN>...
 lokr unlock <ARCHIVE>
+lokr lock <ARCHIVE> | --all
 lokr status [--format yaml|json]
 lokr daemon install|uninstall|status
 global: --config <FILE>
@@ -120,6 +121,8 @@ An archive has at most one live checkout. A second `lokr checkout` of the same a
 - No secure erase. The old archive's encrypted bytes stay in free space until overwritten, same as deleted sources.
 
 **unlock.** Hands the daemon a key without doing an operation. This is how a watch archive gets its key. It also works for an archive that does not exist yet: the key is cached and used when the archive is created. A missing archive prints `unlocked <archive> (new: the first add creates it with this password)`, and `--password-stdin` reads its password twice (two lines that must match).
+
+**lock.** Drops an archive's cached key now, instead of at daemon exit, and prints `locked <archive>`. The archive needs `lokr unlock` again before its next operation, even when another unlocked archive shares its password; those other archives keep their keys. `lokr lock --all` drops every key (`nothing to lock` when none is cached). A watcher or checkout of a locked archive goes to `waiting for key`, as after a restart.
 
 **status.** Lists unlocked archives (names only), checkouts (id, archive, expiry in local time, `unsaved-edits`), and watchers. Same format rule as `ls`: YAML on a terminal, JSON when piped, `--format yaml|json` overrides. Each watcher has a `state`, a `pending` count of files waiting to be archived, and a `reason` line when it is `key error` or `inactive`, and a `fix` line when one applies:
 

@@ -45,7 +45,8 @@ pub fn identity_of(archive: &str) -> Result<PathBuf> {
 /// - an archive with nothing encrypted needs no password, and is refused.
 ///
 /// A missing archive caches the password as the key it will be created with. A wrong password,
-/// or a password whose pages cannot be locked, caches nothing.
+/// or a password whose pages cannot be locked, caches nothing. A cached key clears the identity's
+/// `lokr lock` mark: unlock is the only thing that does.
 pub fn unlock(keys: &Mutex<KeyStore>, identity: &Path, password: &str) -> Result<()> {
     log::debug!("unlock: {}", identity.display());
     let key = ArchiveKey::new(password)?;
@@ -62,52 +63,102 @@ pub fn unlock(keys: &Mutex<KeyStore>, identity: &Path, password: &str) -> Result
         }
         Err(e) => return Err(e).with_context(|| format!("cannot stat {}", identity.display())),
     }
-    lock_keys(keys)?.insert(identity.to_path_buf(), password)?;
+    let mut store = lock_keys(keys)?;
+    store.insert(identity.to_path_buf(), password)?;
+    store.clear_lock_mark(identity);
     log::info!("unlock: {} unlocked", identity.display());
     Ok(())
 }
 
+/// How many times a probe that a `lock` overtook is retried before the archive is reported as
+/// needing a password.
+const PROBE_ATTEMPTS: usize = 3;
+
 /// Find a key for the archive identity `identity`: the cached one, or a cached key of another
 /// archive that opens it. Probing runs only on an accepted archive (encrypted header, AES-19
-/// blocks): a plaintext header parses under any key, so a probe there proves nothing.
+/// blocks): a plaintext header parses under any key, so a probe there proves nothing. An identity
+/// `lokr lock` marked is never probed.
 pub fn resolve_key(keys: &Mutex<KeyStore>, identity: &Path) -> Result<KeyResolution> {
-    if let Some(key) = lock_keys(keys)?.key(identity)? {
-        log::debug!("resolve_key: cached key for {}", identity.display());
-        return Ok(KeyResolution::Ready(key));
-    }
-    match fs::symlink_metadata(identity) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            log::debug!("resolve_key: {} does not exist", identity.display());
-            return Ok(KeyResolution::NeedPassword { create: true });
+    resolve_key_with(keys, identity, &|| {})
+}
+
+/// [`resolve_key`], with `before_insert` run after a probe opened the archive and before its key
+/// is inserted: the point a test holds a probe at while a `lock` runs. The probe runs without the
+/// mutex; its key is inserted only if, under the mutex, the identity is unmarked and the lock
+/// generation is the one read before probing. A changed generation with no mark is retried from
+/// the top, since the lock may have dropped the key the probe used.
+pub(crate) fn resolve_key_with(
+    keys: &Mutex<KeyStore>,
+    identity: &Path,
+    before_insert: &dyn Fn(),
+) -> Result<KeyResolution> {
+    'attempt: for attempt in 1..=PROBE_ATTEMPTS {
+        if let Some(key) = lock_keys(keys)?.key(identity)? {
+            log::debug!("resolve_key: cached key for {}", identity.display());
+            return Ok(KeyResolution::Ready(key));
         }
-        Err(e) => return Err(e).with_context(|| format!("cannot stat {}", identity.display())),
-    }
-    if !engine::header_is_encrypted(identity)? {
-        log::debug!("resolve_key: {} has a plaintext header; no probing", identity.display());
+        match fs::symlink_metadata(identity) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                log::debug!("resolve_key: {} does not exist", identity.display());
+                return Ok(KeyResolution::NeedPassword { create: true });
+            }
+            Err(e) => return Err(e).with_context(|| format!("cannot stat {}", identity.display())),
+        }
+        if !engine::header_is_encrypted(identity)? {
+            log::debug!("resolve_key: {} has a plaintext header; no probing", identity.display());
+            return Ok(KeyResolution::NeedPassword { create: false });
+        }
+        let (candidates, generation) = {
+            let store = lock_keys(keys)?;
+            if store.is_locked(identity) {
+                log::debug!("resolve_key: {} is locked; no probing", identity.display());
+                return Ok(KeyResolution::NeedPassword { create: false });
+            }
+            (store.distinct_passwords()?, store.generation())
+        };
+        log::debug!(
+            "resolve_key: probing {} with {} cached keys (attempt {attempt}, generation {generation})",
+            identity.display(),
+            candidates.len()
+        );
+        for password in candidates {
+            let key = ArchiveKey::new(&password)?;
+            match engine::open_accepted(identity, &key) {
+                Ok(_) => {
+                    before_insert();
+                    let mut store = lock_keys(keys)?;
+                    if store.is_locked(identity) {
+                        log::info!(
+                            "resolve_key: {} was locked during the probe; its key is not cached",
+                            identity.display()
+                        );
+                        return Ok(KeyResolution::NeedPassword { create: false });
+                    }
+                    if store.generation() != generation {
+                        log::debug!(
+                            "resolve_key: a lock ran during the probe of {}; probing again",
+                            identity.display()
+                        );
+                        continue 'attempt;
+                    }
+                    store.insert(identity.to_path_buf(), &password)?;
+                    log::info!("resolve_key: a cached key opens {}", identity.display());
+                    return Ok(KeyResolution::Ready(key));
+                }
+                Err(EngineError::WrongPassword { .. }) => {}
+                Err(e) => {
+                    log::debug!("resolve_key: {} is not probed further: {e}", identity.display());
+                    break;
+                }
+            }
+        }
         return Ok(KeyResolution::NeedPassword { create: false });
     }
-    let candidates = lock_keys(keys)?.distinct_passwords()?;
-    log::debug!(
-        "resolve_key: probing {} with {} cached keys",
-        identity.display(),
-        candidates.len()
+    log::warn!(
+        "resolve_key: locks kept overtaking the probe of {}; asking for its password",
+        identity.display()
     );
-    for password in candidates {
-        let key = ArchiveKey::new(&password)?;
-        match engine::open_accepted(identity, &key) {
-            Ok(_) => {
-                lock_keys(keys)?.insert(identity.to_path_buf(), &password)?;
-                log::info!("resolve_key: a cached key opens {}", identity.display());
-                return Ok(KeyResolution::Ready(key));
-            }
-            Err(EngineError::WrongPassword { .. }) => {}
-            Err(e) => {
-                log::debug!("resolve_key: {} is not probed further: {e}", identity.display());
-                break;
-            }
-        }
-    }
     Ok(KeyResolution::NeedPassword { create: false })
 }
 
@@ -153,6 +204,10 @@ mod tests {
     use lokr_core::engine::{ClashRule, EntrySource, NewEntry, WriteHooks};
     use sevenz_rust2::encoder_options::AesEncoderOptions;
     use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, Password, SourceReader};
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
 
     use super::*;
 
@@ -373,6 +428,112 @@ mod tests {
         let err = unlock(&keys, &archive, PW).unwrap_err();
         assert!(format!("{err:#}").contains("nothing cached"), "{err:#}");
         assert!(lock_keys(&keys).unwrap().unlocked().is_empty());
+        drop(dir);
+    }
+
+    #[test]
+    fn locked_identity_is_never_probed_until_unlock() {
+        let (dir, real) = base();
+        let first = make_archive(&real, "one.7z", PW);
+        let second = make_archive(&real, "two.7z", PW);
+        let keys = Mutex::new(KeyStore::default());
+        unlock(&keys, &first, PW).unwrap();
+        assert!(!lock_keys(&keys).unwrap().lock(&second), "two.7z had no key");
+
+        let resolved = resolve_key(&keys, &second).unwrap();
+        assert!(
+            matches!(resolved, KeyResolution::NeedPassword { create: false }),
+            "{resolved:?}"
+        );
+        assert_eq!(lock_keys(&keys).unwrap().unlocked(), vec![first.clone()]);
+
+        unlock(&keys, &second, PW).unwrap();
+        assert!(!lock_keys(&keys).unwrap().is_locked(&second), "unlock clears the mark");
+        lock_keys(&keys).unwrap().remove(&second);
+        assert!(matches!(resolve_key(&keys, &second).unwrap(), KeyResolution::Ready(_)));
+        drop(dir);
+    }
+
+    /// Run `resolve_key_with` for `target` on a thread, hold its first probe after it opened the
+    /// archive, run `lock` meanwhile, then let the probe finish.
+    fn probe_across(keys: &Arc<Mutex<KeyStore>>, target: &Path, lock: impl FnOnce(&mut KeyStore)) -> KeyResolution {
+        let (probed_tx, probed_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let held = AtomicBool::new(false);
+        let probe = {
+            let keys = Arc::clone(keys);
+            let target = target.to_path_buf();
+            std::thread::spawn(move || {
+                let hook = || {
+                    if !held.swap(true, Ordering::SeqCst) {
+                        probed_tx.send(()).unwrap();
+                        go_rx.recv().unwrap();
+                    }
+                };
+                resolve_key_with(&keys, &target, &hook).unwrap()
+            })
+        };
+        probed_rx.recv().unwrap();
+        lock(&mut lock_keys(keys).unwrap());
+        go_tx.send(()).unwrap();
+        probe.join().unwrap()
+    }
+
+    #[test]
+    fn lock_during_a_probe_wins_and_caches_nothing() {
+        let (dir, real) = base();
+        let first = make_archive(&real, "one.7z", PW);
+        let second = make_archive(&real, "two.7z", PW);
+        let keys = Arc::new(Mutex::new(KeyStore::default()));
+        unlock(&keys, &first, PW).unwrap();
+
+        let resolved = probe_across(&keys, &second, |store| {
+            store.lock(&second);
+        });
+        assert!(
+            matches!(resolved, KeyResolution::NeedPassword { create: false }),
+            "{resolved:?}"
+        );
+        let store = lock_keys(&keys).unwrap();
+        assert!(!store.has_key(&second), "the probe re-inserted a key after lock");
+        assert_eq!(store.unlocked(), vec![first]);
+        drop(store);
+        drop(dir);
+    }
+
+    #[test]
+    fn lock_all_during_a_probe_caches_nothing() {
+        let (dir, real) = base();
+        let first = make_archive(&real, "one.7z", PW);
+        let second = make_archive(&real, "two.7z", PW);
+        let keys = Arc::new(Mutex::new(KeyStore::default()));
+        unlock(&keys, &first, PW).unwrap();
+
+        let resolved = probe_across(&keys, &second, |store| {
+            store.lock_all();
+        });
+        assert!(
+            matches!(resolved, KeyResolution::NeedPassword { create: false }),
+            "{resolved:?}"
+        );
+        assert!(lock_keys(&keys).unwrap().unlocked().is_empty());
+        drop(dir);
+    }
+
+    #[test]
+    fn lock_of_another_archive_during_a_probe_retries_and_resolves() {
+        let (dir, real) = base();
+        let first = make_archive(&real, "one.7z", PW);
+        let second = make_archive(&real, "two.7z", PW);
+        let keys = Arc::new(Mutex::new(KeyStore::default()));
+        unlock(&keys, &first, PW).unwrap();
+        let unrelated = real.join("three.7z");
+
+        let resolved = probe_across(&keys, &second, |store| {
+            store.lock(&unrelated);
+        });
+        assert!(matches!(resolved, KeyResolution::Ready(_)), "{resolved:?}");
+        assert_eq!(lock_keys(&keys).unwrap().unlocked(), vec![first, second]);
         drop(dir);
     }
 

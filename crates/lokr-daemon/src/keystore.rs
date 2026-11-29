@@ -5,8 +5,13 @@
 //! Locked pages are never unlocked. `munlock` is not reference-counted: two small secrets can share
 //! a page, and unlocking one would unlock the other. Replacing a key zeroes the old copy and leaves
 //! its page locked; the locked total is bounded by the number of keys ever unlocked.
+//!
+//! `lokr lock` marks an identity locked: key resolution never probes a marked identity with a
+//! sibling's key, and only an unlock clears the mark. Every lock also bumps a generation counter,
+//! so a probe that ran across a lock can tell, under the mutex, that its result is stale. Marks and
+//! generation live in memory, like the keys: a restart clears all three.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -29,6 +34,10 @@ pub fn region_page_lock(bytes: &[u8]) -> io::Result<()> {
 
 pub struct KeyStore {
     keys: BTreeMap<PathBuf, SecretBox<[u8]>>,
+    /// Identities `lock` marked: never probed, cleared only by an unlock.
+    locked: BTreeSet<PathBuf>,
+    /// Bumped by every `lock`.
+    generation: u64,
     page_lock: PageLock,
 }
 
@@ -42,6 +51,8 @@ impl fmt::Debug for KeyStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KeyStore")
             .field("unlocked", &self.keys.keys().collect::<Vec<_>>())
+            .field("locked", &self.locked)
+            .field("generation", &self.generation)
             .field("keys", &format_args!("<redacted>"))
             .finish()
     }
@@ -51,6 +62,8 @@ impl KeyStore {
     pub fn with_page_lock(page_lock: PageLock) -> Self {
         Self {
             keys: BTreeMap::new(),
+            locked: BTreeSet::new(),
+            generation: 0,
             page_lock,
         }
     }
@@ -86,6 +99,59 @@ impl KeyStore {
     /// Cached archive identities, sorted. Names only, never key material.
     pub fn unlocked(&self) -> Vec<PathBuf> {
         self.keys.keys().cloned().collect()
+    }
+
+    /// Drop the key cached for `archive`, zeroing it. Returns whether one was cached.
+    pub fn remove(&mut self, archive: &Path) -> bool {
+        let removed = self.keys.remove(archive).is_some();
+        log::debug!("keystore: remove {}: removed={removed}", archive.display());
+        removed
+    }
+
+    /// `lokr lock <archive>`: drop its key, if any, mark the identity locked and bump the
+    /// generation. The mark holds whether or not a key was cached, so no sibling's key can re-open
+    /// it by probing. Returns whether a key was dropped.
+    pub fn lock(&mut self, archive: &Path) -> bool {
+        let dropped = self.remove(archive);
+        self.locked.insert(archive.to_path_buf());
+        self.generation += 1;
+        log::debug!(
+            "keystore: locked {} (dropped a key: {dropped}), generation {}",
+            archive.display(),
+            self.generation
+        );
+        dropped
+    }
+
+    /// `lokr lock --all`: drop every key, mark every identity dropped, bump the generation.
+    /// Returns the dropped identities, sorted.
+    pub fn lock_all(&mut self) -> Vec<PathBuf> {
+        let dropped: Vec<PathBuf> = std::mem::take(&mut self.keys).into_keys().collect();
+        self.locked.extend(dropped.iter().cloned());
+        self.generation += 1;
+        log::debug!(
+            "keystore: locked all: dropped {} keys, generation {}",
+            dropped.len(),
+            self.generation
+        );
+        dropped
+    }
+
+    /// Whether `lock` marked `archive` and no unlock has cleared it since.
+    pub fn is_locked(&self, archive: &Path) -> bool {
+        self.locked.contains(archive)
+    }
+
+    /// Clear `archive`'s lock mark: only an unlock calls this.
+    pub fn clear_lock_mark(&mut self, archive: &Path) {
+        if self.locked.remove(archive) {
+            log::debug!("keystore: cleared the lock mark on {}", archive.display());
+        }
+    }
+
+    /// How many locks have run. A probe reads it before probing and inserts only if it is unchanged.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// One copy of each distinct cached password, for probing an archive with no key.
@@ -168,6 +234,59 @@ mod tests {
             .collect();
         found.sort();
         assert_eq!(found, vec!["other".to_string(), "same".to_string()]);
+    }
+
+    #[test]
+    fn remove_drops_only_that_key() {
+        let mut keys = KeyStore::default();
+        keys.insert(PathBuf::from("/a.7z"), "same").unwrap();
+        keys.insert(PathBuf::from("/b.7z"), "same").unwrap();
+        assert!(keys.remove(Path::new("/a.7z")));
+        assert!(!keys.remove(Path::new("/a.7z")), "a second remove finds nothing");
+        assert_eq!(keys.unlocked(), vec![PathBuf::from("/b.7z")]);
+        assert!(!keys.is_locked(Path::new("/a.7z")), "remove alone never marks");
+    }
+
+    #[test]
+    fn lock_marks_even_without_a_key_and_bumps_the_generation() {
+        let mut keys = KeyStore::default();
+        keys.insert(PathBuf::from("/b.7z"), "same").unwrap();
+        let before = keys.generation();
+        assert!(!keys.lock(Path::new("/a.7z")), "nothing cached for a.7z");
+        assert!(keys.is_locked(Path::new("/a.7z")));
+        assert_eq!(keys.generation(), before + 1);
+        assert_eq!(
+            keys.unlocked(),
+            vec![PathBuf::from("/b.7z")],
+            "the sibling keeps its key"
+        );
+        assert!(!keys.is_locked(Path::new("/b.7z")));
+
+        keys.insert(PathBuf::from("/a.7z"), "same").unwrap();
+        assert!(keys.is_locked(Path::new("/a.7z")), "insert alone never clears the mark");
+        assert!(keys.lock(Path::new("/a.7z")));
+        assert_eq!(keys.generation(), before + 2);
+        keys.clear_lock_mark(Path::new("/a.7z"));
+        assert!(!keys.is_locked(Path::new("/a.7z")));
+    }
+
+    #[test]
+    fn lock_all_drops_and_marks_every_key() {
+        let mut keys = KeyStore::default();
+        keys.insert(PathBuf::from("/a.7z"), "one").unwrap();
+        keys.insert(PathBuf::from("/b.7z"), "two").unwrap();
+        let dropped = keys.lock_all();
+        assert_eq!(dropped, vec![PathBuf::from("/a.7z"), PathBuf::from("/b.7z")]);
+        assert!(keys.unlocked().is_empty());
+        assert!(keys.distinct_passwords().unwrap().is_empty());
+        assert!(keys.is_locked(Path::new("/a.7z")) && keys.is_locked(Path::new("/b.7z")));
+        assert!(
+            !keys.is_locked(Path::new("/c.7z")),
+            "only dropped identities are marked"
+        );
+        assert_eq!(keys.generation(), 1);
+        assert!(keys.lock_all().is_empty(), "nothing left to lock");
+        assert_eq!(keys.generation(), 2);
     }
 
     #[test]

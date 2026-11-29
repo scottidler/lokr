@@ -98,3 +98,24 @@
 
 ### Open questions
 - None.
+
+## Phase 6: `lokr lock`
+### Design decisions
+- `KeyStore` (`crates/lokr-daemon/src/keystore.rs`) gains `locked: BTreeSet<PathBuf>`, `generation: u64`, and `remove`, `lock`, `lock_all`, `is_locked`, `clear_lock_mark`, `generation`. `lock` marks the identity whether or not a key was cached, and bumps the generation. `lock_all` drains every key, marks each dropped identity, and bumps the generation once, even when nothing was cached.
+- `custody::resolve_key` is now `resolve_key_with(keys, identity, before_insert)` with a no-op hook. A marked identity returns `NeedPassword { create: false }` before any probe (a missing archive still returns `create: true`, so `add` can prompt for the new password). The generation and candidates are read under one mutex guard. After a successful probe, under the mutex: marked means `NeedPassword`; a changed generation with no mark means retry from the top (the lock may have dropped the key the probe used), up to `PROBE_ATTEMPTS` = 3, then `NeedPassword`.
+- `custody::unlock` clears the mark under the same guard as the insert, and only after the insert succeeds. Nothing else clears it.
+- `Request::Lock { archive: Option<String>, all: bool }` and `OpResult::Locked { archives: Vec<String> }` (canonical identities). The daemon refuses both-or-neither (`lock takes an archive or --all, not both and not neither`); clap refuses it first with an `ArgGroup` (exit 2).
+- `lokr lock` needs no password and goes through `transport.send`, not `request_with_password`. Output is `locked <shown archive>` per archive, or `nothing to lock`.
+- Watchers need no change: `Worker::current_state` reads `has_key` each tick, so a dropped key publishes `waiting for key` on the next tick. Checkouts resolve their key at settle time, so a locked archive's expiry waits for a key, as after a restart.
+- README gets a `lock` usage line and a short **lock.** paragraph. The full help/docs/skills pass is Phase 11.
+
+### Deviations
+- The mid-flight probe hook is a function parameter on the crate-private `resolve_key_with`, not a `test-seams` feature hook read from an env var. The criterion is a daemon unit test, which can pass the hook directly. A feature-gated env seam would add a release-excluded code path the unit test does not need. Same effect, correct seam.
+- The doc's `locked: HashSet<PathBuf>` is a `BTreeSet`, so `Debug` output is sorted (the `KeyStore` `Debug` shows the marks, never key material).
+
+### Tradeoffs
+- On a changed generation with no mark, retry vs return `NeedPassword`: a lock of an unrelated archive should not cost the user a password prompt. The retry re-reads the candidates, so a key `lock --all` dropped is never used. The retry cap keeps a stream of locks from looping forever.
+- `lock` of an archive with no key still prints `locked <archive>` and exits 0: the mark is the effect, and the doc requires that a second `lock` exits 0.
+
+### Open questions
+- None.

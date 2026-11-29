@@ -79,6 +79,15 @@ enum Command {
     },
     /// Hand the daemon the password for an archive without doing an operation
     Unlock { archive: PathBuf },
+    /// Drop an archive's cached key now; it needs `lokr unlock` again, even when another archive
+    /// shares its password
+    #[command(group = clap::ArgGroup::new("target").required(true).args(["archive", "all"]))]
+    Lock {
+        archive: Option<PathBuf>,
+        /// Drop every cached key
+        #[arg(long)]
+        all: bool,
+    },
     /// List an archive's entries: name, kind and size
     Ls {
         archive: PathBuf,
@@ -129,6 +138,7 @@ impl Command {
             Command::Merge { .. } => "merge",
             Command::Rm { .. } => "rm",
             Command::Unlock { .. } => "unlock",
+            Command::Lock { .. } => "lock",
             Command::Ls { .. } => "ls",
             Command::Get { .. } => "get",
             Command::Status { .. } => "status",
@@ -167,6 +177,7 @@ fn run() -> Result<()> {
             let mut passwords = password_source(cli.password_stdin)?;
             cmd_unlock(&mut transport, passwords.as_mut(), archive)
         }
+        Command::Lock { archive, all } => cmd_lock(&mut transport()?, archive.as_deref(), *all),
         Command::Status { format } => cmd_status(&mut transport()?, *format),
         Command::Daemon { action } => cmd_daemon(action, cli.config.as_deref()),
         Command::Ls { archive, format } => {
@@ -238,6 +249,36 @@ fn cmd_unlock(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource,
         println!("unlocked {}", shown(&archive));
     }
     Ok(())
+}
+
+/// Needs no password: it only drops keys. One `locked <archive>` line per archive locked;
+/// `--all` with nothing cached says so and succeeds.
+fn cmd_lock(transport: &mut dyn Transport, archive: Option<&Path>, all: bool) -> Result<()> {
+    let archive = archive.map(identity).transpose()?;
+    let request = Request::Lock {
+        archive: archive.as_deref().map(utf8).transpose()?,
+        all,
+    };
+    match transport.send(&request)? {
+        Response::Ok {
+            result: OpResult::Locked { archives },
+        } => {
+            print!("{}", render_locked(&archives));
+            Ok(())
+        }
+        Response::Error { message } => bail!(message),
+        other => bail!("unexpected response to lock: {other:?}"),
+    }
+}
+
+fn render_locked(archives: &[String]) -> String {
+    if archives.is_empty() {
+        return "nothing to lock\n".to_string();
+    }
+    archives
+        .iter()
+        .map(|archive| format!("locked {}\n", shown(archive)))
+        .collect()
 }
 
 /// Expand globs and absolutize every path before anything is sent: a glob with no match fails
@@ -719,6 +760,23 @@ mod tests {
         assert_eq!((json.path, json.archive), (info.path.clone(), archive.clone()));
         assert_eq!(json.fix, Some(format!("lokr unlock {archive}")));
         assert_eq!(status_path("/srv/box.7z", Format::Yaml), "/srv/box.7z");
+    }
+
+    #[test]
+    fn locked_lines_name_each_archive_or_say_nothing_to_lock() {
+        assert_eq!(render_locked(&[]), "nothing to lock\n");
+        assert_eq!(
+            render_locked(&["/srv/a.7z".to_string(), "/srv/b.7z".to_string()]),
+            "locked /srv/a.7z\nlocked /srv/b.7z\n"
+        );
+    }
+
+    #[test]
+    fn lock_takes_an_archive_or_all_but_not_both_or_neither() {
+        assert!(Cli::try_parse_from(["lokr", "lock", "a.7z"]).is_ok());
+        assert!(Cli::try_parse_from(["lokr", "lock", "--all"]).is_ok());
+        assert!(Cli::try_parse_from(["lokr", "lock"]).is_err());
+        assert!(Cli::try_parse_from(["lokr", "lock", "a.7z", "--all"]).is_err());
     }
 
     /// C4: the fix follows the cause. A key error unrelated to the watch config points at the key.
