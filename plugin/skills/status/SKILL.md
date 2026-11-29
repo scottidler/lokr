@@ -1,40 +1,49 @@
 ---
 name: status
-description: Use when the user asks what lokr is holding or doing - "is the vault unlocked", "what's checked out", "any unsaved edits", "are my watchers running", "lokr status" - or when any lokr command fails with "cannot read the password" or "lokr-daemon is not running". Shows unlocked archives, checkouts with expiry and an unsaved-edits flag, and watchers, and covers the password hand-off to the user (the agent never handles lokr passwords).
+description: Use when the user asks what lokr is holding or doing - "is the vault unlocked", "what's checked out", "any unsaved edits", "are my watchers running", "why isn't my download archived", "lokr status" - or when any lokr command fails with "no terminal to ask for the password" or "no lokr daemon at". Shows unlocked archives, checkouts with expiry and an unsaved-edits flag, and watchers with their state, and covers the password hand-off to the user (the agent never handles lokr passwords).
 user-invocable: true
-argument-hint: ""
+argument-hint: "[--format yaml|json]"
 ---
 
 # lokr:status
 
 ```bash
-lokr status
+lokr status --format yaml
 ```
 
-Output has three sections:
+YAML on a terminal, JSON when piped (the agent's default); `--format yaml|json` overrides. Three sections:
 
 ```
 unlocked:
-  /home/me/vault/statements.7z
+- /home/me/vault/statements.7z
 checkouts:
-  7f9ce17c /home/me/vault/statements.7z expires 2026-11-28T00:17:33Z (unsaved edits)
+- id: 7f9ce17c
+  archive: /home/me/vault/statements.7z
+  expires: 2026-11-28 17:07 PST
+  unsaved-edits: true
 watchers:
-  /home/me/Downloads/statements -> /home/me/Downloads/statements/statements.7z (active)
-  ~/missing-dir -> ~/missing-dir/m.7z (inactive)
+- path: /home/me/Downloads
+  archive: /home/me/Downloads/statements.7z
+  state: waiting for key
+  pending: 1
+  fix: lokr unlock /home/me/Downloads/statements.7z
 ```
 
 - `unlocked` lists archives whose key the daemon holds (names only, never keys).
-- `(unsaved edits)` means a checkout holds changes that exist only on tmpfs. They are lost on reboot, crash or power loss until `lokr checkin <id>` runs. Tell the user.
-- An `(inactive)` watcher has a missing path or a bad config entry; the reason is in `~/.local/share/lokr/logs/lokr-daemon.log`.
+- `unsaved-edits: true` means a checkout holds changes that exist only on tmpfs. They are lost on reboot, crash or power loss until `lokr checkin <archive>` runs. Tell the user.
+- Expiry is local time.
+- Each watcher has a `state`, `pending` (files waiting to be archived) and, when something needs doing, a `fix`:
+  - `watching`: the daemon has the key; new files are archived.
+  - `waiting for key`: no key; files stay in place. Hand the `fix` (`lokr unlock <archive>`) to the user.
+  - `key error`: resolving the key failed; `fix` is the error.
+  - `inactive`: the watch never started (missing path, bad config entry); `fix` is the reason.
 
 ## When the daemon has no key
 
 Any lokr command run by the agent has no tty. If the daemon lacks the key, it fails with:
 
 ```
-Error: cannot read the password
-Caused by:
-    No such device or address (os error 6)
+Error: no terminal to ask for the password of <archive>; run lokr unlock <archive> in a terminal, or pass --password-stdin
 ```
 
 Do not retry with `--password-stdin`, and never ask the user to paste a password into the chat. Ask the user to run this in their own terminal, then rerun the original command:
@@ -47,4 +56,8 @@ The daemon also tries every key it already holds against a new archive before it
 
 ## When the daemon is down
 
-`lokr-daemon is not running: systemctl --user start lokr-daemon`. Run that start command, then `lokr status`. There is no direct mode.
+```
+Error: no lokr daemon at <socket>; run lokr daemon install, or systemctl --user start lokr-daemon
+```
+
+`lokr daemon status` shows the unit state and whether the socket answers. Ask the user before running `lokr daemon install` (it writes and enables a systemd user unit); `systemctl --user start lokr-daemon` starts an installed one. There is no direct mode.

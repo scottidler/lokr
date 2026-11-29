@@ -277,3 +277,55 @@ Design: `docs/plan/2026-11-28-lokr-ease-of-use.md`. One section per phase, appen
 
 ### Open questions
 - None.
+
+## Phase 8: Journey suite and docs
+
+### Design decisions
+- `crates/lokr/tests/journeys.rs` holds the five journeys as five tests, `journey_1_...` to `journey_5_...`, in the plan's order. Each drives only the `lokr` binary (plus plain filesystem calls a user would make: write a file, rename a `.part`, edit in the checkout dir) against a real daemon owned by the `Daemon` drop guard. Fixtures are small (2 B to 256 KiB). `otto test` already runs every `lokr` test target with `--test-threads=1`, so the new target needed no `.otto.yml` change.
+- What each journey asserts, beyond the steps the plan lists:
+  - 1: the folder lives outside the cwd (`<root>/pictures/trip`, cwd `<root>/work`); `ls` shows exactly `trip`, `trip/IMG_0001.jpg`, `trip/sub`, `trip/sub/IMG_0002.jpg`; the later photo's add output ends with `  IMG_0100.jpg`; `get -o` writes only that file, byte-identical, mode 0600; after `rm` the listing is back to the folder alone.
+  - 2: the second checkout prints the same dir and the edit is still in it; `checkin box.7z` prints `1 files written back` and removes the dir; `get` returns the edited bytes.
+  - 3: `status --format json` reaches `waiting for key` with `pending: 1` and the `lokr unlock <archive>` fix while the download is still on disk; after `unlock`, `ls` shows exactly `statement.pdf` (no `.part`) with the source gone, and the watcher returns to `watching` with `pending: 0`.
+  - 4: after `Daemon::terminate` (SIGTERM, clean exit), `ls` fails in the house shape with `no lokr daemon at <socket>; run lokr daemon install`. After the restart, "prompts once" is pinned three ways: `ls` with an empty `--password-stdin` fails with `no password for` (the restart dropped the key), `ls` with the password lists `taxes.pdf`, and a second `ls` with empty stdin succeeds.
+  - 5: a wrong password is `wrong password` in the house shape, then the right one lists; `rm box.7z statment.pdf` gets `...; did you mean statement.pdf?` and the listing is unchanged; `get` onto an existing `./statement.pdf` fails with `... already exists; lokr get never overwrites` and the user's file keeps its bytes.
+- Each journey was run with its feature reverted (one source edit, `Compiling lokr-daemon`/`lokr` seen in the output, then restored with `git checkout -- <file>` and rebuilt), and failed:
+  - Journey 1, file-name entries reverted (`add/plan.rs` `base_name` made to return the whole canonical path minus the leading `/`): failed at the first `ls` assertion. Journeys 3 and 4 failed too: the watch builds its batch through the same `add::plan` (`watch/worker.rs`), so journey 3 timed out waiting for `ls == ["statement.pdf"]`, and journey 4's listing was `["media/.../work/taxes.pdf"]`.
+  - Journey 2, checkout reuse reverted (`Checkouts::reusable` filter made to match nothing): failed with `a second checkout reuses the live one`, two different checkout dirs. Checkin by archive reverted separately (`server.rs` `checkin_target` made to treat every argument as an id): failed at `checkin` with `malformed checkout id "<archive path>"`.
+  - Journey 3, watch state reverted (`worker.rs` `current_state` made to report `Watching` with no cached key): failed with `timed out waiting for status to show the download waiting for the key`.
+  - Journey 4, the no-daemon message reverted to its pre-Phase-3 text (`client.rs` `no_daemon` returning `lokr-daemon is not running: systemctl --user start lokr-daemon`): failed on the message assertion.
+  - Journey 5, did-you-mean reverted (`select.rs` `suggest` returning `None`): failed with stderr `statment.pdf matches no entry in <archive>` and no hint. Never-overwrite reverted separately (`get.rs` `check_targets` returning `Ok` at once and `anchor.rs` opening with `O_TRUNC` instead of `O_EXCL`): `get` succeeded over the user's file and the journey failed at its exit-code check. With only `check_targets` disabled it would still pass, because `O_EXCL` refuses at write time with the same message; both layers had to go.
+  - Every other journey passed under each revert except where listed.
+- `otto ci` wall time: the journeys target runs in 1.20 s (`finished in 1.20s` in the `otto ci` test log). The whole `otto ci` was 1m12s, with the test task at 1m11s.
+- Docs:
+  - `README.md`: the names table, the one-add clash and `TwoNames` refusals, keep-both with `--replace`, the per-entry output lines (kept-both form shown verbatim), new `ls`, `get`, checkout reuse, checkin by `<ID|ARCHIVE>`, the watcher state table with pending and fix, `status --format`, `daemon`, the error shape with local time and canonical paths, the no-tty text, did-you-mean (rm and get), and the watch's keep-both. The `.lokr-lock` bullets, the checkout "writable archive directory" sentence and the 245-byte `ArchiveNameTooLong` bullet are gone; the add section says where the lock now lives and to delete old sidecars by hand. A "Shared archives are not supported" subsection under the custody model states the D2 boundary. The test section names `journeys.rs`.
+  - `plugin/README.md`: the skill line for `lokr:checkout` names `ls` and `get`; the password rule quotes the no-tty text; prerequisites point at `otto install` and `lokr daemon install` instead of `cargo install` and `systemctl --user enable --now`.
+  - `plugin/skills/add`: names from the real path, keep-both, `--replace`, the name lines, the one-add clash and dir-over-file refusals; the `.lokr-lock` line now says an old sidecar is safe to delete.
+  - `plugin/skills/checkout`: rewritten around three tools (`ls`, `get`, `checkout`+`checkin`), with reuse, checkin by archive and its two named errors.
+  - `plugin/skills/rm`: `ls` replaces "there is no `ls`", names as `ls` prints them, the did-you-mean hint, the `.lokr-lock` line removed.
+  - `plugin/skills/status`: the YAML output with state, pending and fix, the new no-tty and no-daemon texts, `lokr daemon status`.
+  - `plugin/.claude-plugin/plugin.json`: the description names listing and getting entries.
+  - `CLAUDE.md`: the ease-of-use design and notes, `otto install` restarting the daemon, `lokr daemon install` owning the unit (no static unit file), and rules for journeys, runtime-dir locks, entry names and the error shape. No line numbers or counts.
+- The `rg -n 'lokr-lock|ArchiveNameTooLong|is not running|cannot read the password|enable --now|\(active\)' README.md plugin/ CLAUDE.md lokr.example.yml` sweep leaves only legacy-sidecar mentions (README add refusals, README lock bullet, README watch exclusions, `add` skill, CLAUDE.md lock rule) and README's Install sentence "If the daemon is not running, ..." which quotes the current message.
+
+### Deviations
+- The plan lists `ls`, `get` and the rest under `plugin/skills/*`, and no skill existed for them. They went into `lokr:checkout` (whose description already claimed "what's in statements.7z") instead of two new skills, so the plugin keeps its five skills and the README's "five skills" line stays true.
+- Journey 4's "prompts once" is asserted through `--password-stdin` (an empty stdin fails before the password is given, succeeds after), since an e2e test has no tty to count prompts on.
+- Journey 5 checks wrong password with `ls` rather than an archive-writing verb: `ls` is the lightest command that needs the key, and the error path is the same `unlock`.
+
+### Tradeoffs
+- Five separate tests vs one long test: a failure names the journey, and each gets a fresh daemon and temp dirs.
+- Asserting through `lokr ls --format json` vs opening the archive through the engine as the older e2e tests do: the journeys are about what the user sees, so they read state only through the CLI. The bytes-level checks already live in the per-feature tests.
+- Polling `status` and `ls` under a 20 s deadline vs fixed sleeps: as the watch tests do, no fixed sleep anywhere.
+
+### Open questions
+- None.
+
+## Orchestrator rulings
+
+Decisions made by the orchestrator on the workers' open questions:
+
+- Phase 2: a directory added over an archived file without `--replace` is refused (`DirOverFileNeedsReplace`). `--replace` counts replaced entries but does not list them.
+- Phase 3: `status` renders checkout expiry in local time (the design's Time rule).
+- Phase 4: `status --format json` also shows local time, per the design's Time rule, which makes no JSON exception.
+- Phase 5: `get -o` into a live checkout dir stays allowed (an explicit user act, like copying a file in). `--output` is the long form of `-o`.
+- Phase 6: checkin by archive counts a checkout parked for a key (it still holds edits). No `(reused)` marker on a reused checkout (not asked for).

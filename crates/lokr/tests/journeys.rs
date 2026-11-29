@@ -1,0 +1,290 @@
+//! User journeys: a person's day with lokr, driven only through the `lokr` binary against a real
+//! `lokr-daemon`, on small files. Each journey is the bar for done of the features it walks:
+//! file-name entries, `ls`, `get`, checkout reuse and checkin by archive, honest watch state, the
+//! no-daemon message after a restart, and the errors a mistake gets. Every daemon is owned by the
+//! [`common::Daemon`] drop guard; run with `--test-threads=1`, as `otto ci` does.
+
+mod common;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::time::{Duration, Instant};
+
+use common::{Env, text};
+
+const PASSWORD: &str = "Juniper-Flint-4417-journey";
+const WAIT: Duration = Duration::from_secs(20);
+
+fn stdin() -> String {
+    format!("{PASSWORD}\n")
+}
+
+/// `len` bytes of a pattern seeded by `seed`, so two photos never share bytes.
+fn photo(seed: u8, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
+
+fn write(path: &Path, bytes: &[u8]) {
+    fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    fs::write(path, bytes).expect("write");
+}
+
+fn ok(what: &str, out: Output) -> String {
+    assert!(out.status.success(), "{what}: {}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+/// A failed run in the house error shape; returns its stderr.
+fn failed(what: &str, out: &Output) -> String {
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{what}: {err}");
+    assert!(
+        err.starts_with("Error: ") && !err.contains("Location:"),
+        "{what}: {err}"
+    );
+    err
+}
+
+/// `lokr ls --format json <archive>`, with the key already cached: the entry names in order.
+fn ls(env: &Env, archive: &str) -> Vec<String> {
+    let out = ok(
+        "ls",
+        env.lokr(&["--password-stdin", "ls", "--format", "json", archive], ""),
+    );
+    names_of(&out)
+}
+
+fn names_of(json: &str) -> Vec<String> {
+    let listing: serde_json::Value = serde_json::from_str(json).expect("ls json");
+    listing["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|e| e["name"].as_str().expect("name").to_string())
+        .collect()
+}
+
+fn status_watcher(env: &Env) -> serde_json::Value {
+    let out = ok("status", env.lokr(&["status", "--format", "json"], ""));
+    let report: serde_json::Value = serde_json::from_str(&out).expect("status json");
+    report["watchers"][0].clone()
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Lock a photo folder that lives somewhere other than the cwd, add one more photo later by its
+/// absolute path, see it by its file name, take it out, and remove it.
+#[test]
+fn journey_1_lock_a_photo_folder_then_add_get_and_remove_one_photo() {
+    let env = Env::new();
+    let trip = env.root().join("pictures/trip");
+    write(&trip.join("IMG_0001.jpg"), &photo(1, 48 * 1024));
+    write(&trip.join("sub/IMG_0002.jpg"), &photo(2, 96 * 1024));
+    let daemon = env.start_daemon();
+
+    let trip_arg = trip.display().to_string();
+    let out = ok(
+        "add folder",
+        env.lokr(&["--password-stdin", "add", "box.7z", &trip_arg], &stdin()),
+    );
+    assert!(out.contains("  trip/IMG_0001.jpg\n"), "{out}");
+    assert!(!trip.exists(), "the folder is gone once it is archived");
+    assert_eq!(
+        ls(&env, "box.7z"),
+        ["trip", "trip/IMG_0001.jpg", "trip/sub", "trip/sub/IMG_0002.jpg"]
+    );
+
+    let later = env.root().join("camera/IMG_0100.jpg");
+    let later_bytes = photo(100, 200 * 1024);
+    write(&later, &later_bytes);
+    let out = ok(
+        "add photo",
+        env.lokr(&["add", "box.7z", &later.display().to_string()], ""),
+    );
+    assert!(out.ends_with("\n  IMG_0100.jpg\n"), "{out}");
+    assert!(ls(&env, "box.7z").contains(&"IMG_0100.jpg".to_string()));
+
+    let dest = env.work().join("out");
+    fs::create_dir(&dest).expect("mkdir out");
+    let dest_arg = dest.display().to_string();
+    ok("get", env.lokr(&["get", "-o", &dest_arg, "box.7z", "IMG_0100.jpg"], ""));
+    let got = dest.join("IMG_0100.jpg");
+    assert_eq!(fs::read(&got).expect("read got"), later_bytes);
+    assert_eq!(fs::metadata(&got).expect("stat").permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read_dir(&dest).expect("read_dir").count(), 1, "only the one photo");
+
+    let out = ok("rm", env.lokr(&["rm", "box.7z", "IMG_0100.jpg"], ""));
+    assert!(out.contains("removed 1\n  IMG_0100.jpg\n"), "{out}");
+    assert_eq!(
+        ls(&env, "box.7z"),
+        ["trip", "trip/IMG_0001.jpg", "trip/sub", "trip/sub/IMG_0002.jpg"]
+    );
+    drop(daemon);
+}
+
+/// Edit a document: check it out, edit it, check it out again (same dir, edit still there), check
+/// it in by the archive's name, and get the edited copy back out.
+#[test]
+fn journey_2_edit_a_document_through_a_reused_checkout() {
+    let env = Env::new();
+    write(&env.work().join("report.txt"), b"draft one\n");
+    let daemon = env.start_daemon();
+    ok(
+        "add",
+        env.lokr(&["--password-stdin", "add", "box.7z", "report.txt"], &stdin()),
+    );
+
+    let first = PathBuf::from(ok("checkout", env.lokr(&["checkout", "box.7z"], "")).trim());
+    fs::write(first.join("report.txt"), b"draft two, edited\n").expect("edit");
+    let second = PathBuf::from(ok("second checkout", env.lokr(&["checkout", "box.7z"], "")).trim());
+    assert_eq!(second, first, "a second checkout reuses the live one");
+    assert_eq!(
+        fs::read(second.join("report.txt")).expect("read"),
+        b"draft two, edited\n"
+    );
+
+    let out = ok("checkin", env.lokr(&["checkin", "box.7z"], ""));
+    assert!(out.contains(": 1 files written back"), "{out}");
+    assert!(!first.exists(), "checkin removes the checkout");
+
+    let dest = env.work().join("out");
+    fs::create_dir(&dest).expect("mkdir out");
+    ok(
+        "get",
+        env.lokr(&["get", "-o", &dest.display().to_string(), "box.7z", "report.txt"], ""),
+    );
+    assert_eq!(fs::read(dest.join("report.txt")).expect("read"), b"draft two, edited\n");
+    drop(daemon);
+}
+
+/// A browser downloads into a watched folder: a `.part` is written, then renamed. With no key the
+/// watcher says it is waiting and how many files; an unlock archives the download.
+#[test]
+fn journey_3_download_into_a_watched_folder_waits_for_the_key() {
+    let env = Env::new();
+    let inbox = env.work().join("downloads");
+    fs::create_dir_all(&inbox).expect("mkdir inbox");
+    let config = env.root().join("config/lokr");
+    fs::create_dir_all(&config).expect("mkdir config");
+    fs::write(
+        config.join("lokr.yml"),
+        format!(
+            "watch:\n  - path: {}\n    patterns: [\"*.pdf\"]\n    archive: vault.7z\n    debounce: 300ms\n",
+            inbox.display()
+        ),
+    )
+    .expect("write config");
+    let archive = inbox.join("vault.7z").display().to_string();
+    let daemon = env.start_daemon();
+
+    let part = inbox.join("statement.pdf.part");
+    let bytes = photo(7, 256 * 1024);
+    fs::write(&part, &bytes[..1024]).expect("write part");
+    fs::write(&part, &bytes).expect("finish part");
+    let download = inbox.join("statement.pdf");
+    fs::rename(&part, &download).expect("rename");
+
+    wait_until("status to show the download waiting for the key", || {
+        let w = status_watcher(&env);
+        w["state"] == "waiting for key" && w["pending"] == 1
+    });
+    assert_eq!(status_watcher(&env)["fix"], format!("lokr unlock {archive}"));
+    assert!(download.exists(), "nothing is archived without the key");
+
+    ok("unlock", env.lokr(&["--password-stdin", "unlock", &archive], &stdin()));
+    wait_until("the download archived and its source gone", || {
+        !download.exists() && Path::new(&archive).exists() && ls(&env, &archive) == ["statement.pdf"]
+    });
+    wait_until("the watcher to show watching with nothing pending", || {
+        let w = status_watcher(&env);
+        w["state"] == "watching" && w["pending"] == 0
+    });
+    drop(daemon);
+}
+
+/// The daemon stops (a reboot, an upgrade): the CLI names the fix instead of a socket error. Once
+/// it is back, the keys are gone, so `ls` asks once, and not again.
+#[test]
+fn journey_4_restart_names_the_fix_and_asks_for_the_password_once() {
+    let env = Env::new();
+    write(&env.work().join("taxes.pdf"), b"%PDF-1.7 taxes");
+    let daemon = env.start_daemon();
+    ok(
+        "add",
+        env.lokr(&["--password-stdin", "add", "box.7z", "taxes.pdf"], &stdin()),
+    );
+    assert!(daemon.terminate().success(), "the daemon stops cleanly");
+
+    let err = failed("ls with no daemon", &env.lokr(&["ls", "box.7z"], ""));
+    assert!(
+        err.contains(&format!(
+            "no lokr daemon at {}; run lokr daemon install",
+            env.socket().display()
+        )),
+        "{err}"
+    );
+
+    let daemon = env.start_daemon();
+    let err = failed(
+        "ls after the restart, no password given",
+        &env.lokr(&["--password-stdin", "ls", "box.7z"], ""),
+    );
+    assert!(err.contains("no password for"), "the restart dropped the key: {err}");
+    let out = ok(
+        "ls with the password",
+        env.lokr(&["--password-stdin", "ls", "--format", "json", "box.7z"], &stdin()),
+    );
+    assert_eq!(names_of(&out), ["taxes.pdf"]);
+    assert_eq!(ls(&env, "box.7z"), ["taxes.pdf"], "the second ls does not ask");
+    drop(daemon);
+}
+
+/// Mistakes: a wrong password, a typo in `rm`, and a `get` onto a file that is already there. Each
+/// is a one-line error that names the way out, and none of them changes anything.
+#[test]
+fn journey_5_mistakes_get_errors_that_name_the_way_out() {
+    let env = Env::new();
+    let daemon = env.start_daemon();
+    let archive = env.make_archive("box.7z", PASSWORD);
+
+    let err = failed(
+        "wrong password",
+        &env.lokr(&["--password-stdin", "ls", "box.7z"], "Juniper-Flint-4417-typo\n"),
+    );
+    assert!(err.contains("wrong password"), "{err}");
+    let out = ok(
+        "right password",
+        env.lokr(&["--password-stdin", "ls", "--format", "json", "box.7z"], &stdin()),
+    );
+    assert_eq!(names_of(&out), ["statement.pdf"]);
+
+    let err = failed("typo", &env.lokr(&["rm", "box.7z", "statment.pdf"], ""));
+    assert!(
+        err.contains(&format!(
+            "statment.pdf matches no entry in {}; did you mean statement.pdf?",
+            archive.display()
+        )),
+        "{err}"
+    );
+    assert_eq!(ls(&env, "box.7z"), ["statement.pdf"], "a typo removes nothing");
+
+    let mine = env.work().join("statement.pdf");
+    fs::write(&mine, b"my own copy").expect("write mine");
+    let err = failed("get onto a file", &env.lokr(&["get", "box.7z", "statement.pdf"], ""));
+    assert!(
+        err.contains(&format!("{} already exists; lokr get never overwrites", mine.display())),
+        "{err}"
+    );
+    assert_eq!(fs::read(&mine).expect("read mine"), b"my own copy");
+    drop(daemon);
+}

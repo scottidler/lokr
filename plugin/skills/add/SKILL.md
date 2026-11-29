@@ -2,13 +2,13 @@
 name: add
 description: Use when the user wants files locked away, encrypted, or moved into a lokr/7z archive - "lock these statements up", "add these PDFs to the vault", "encrypt this folder into statements.7z", "lokr add". Moves files into an AES-256 7z archive and DELETES the sources after verifying the archive holds them, so confirm the file list with the user first.
 user-invocable: true
-argument-hint: "<archive.7z> <path|'glob'>..."
+argument-hint: "[--replace] <archive.7z> <path|'glob'>..."
 ---
 
 # lokr:add
 
 ```bash
-lokr add <ARCHIVE> <PATH|GLOB>...
+lokr add [--replace] <ARCHIVE> <PATH|GLOB>...
 ```
 
 **This deletes the source files.** After the write is verified, each source is unlinked directly (no trash, no `rkvr`). Before running it, show the user the exact files that will go in and get a yes, unless they already named them.
@@ -17,15 +17,17 @@ lokr add <ARCHIVE> <PATH|GLOB>...
 
 - Creates the archive if missing, or adds to it. A new archive needs a password: see `lokr:status` for the hand-off. The agent never supplies one.
 - Quote globs so lokr expands them: `lokr add vault.7z '*.pdf'`. No match is an error and nothing is written.
-- Entry names are the paths as typed, tar-style. `cd` to the folder and pass relative paths for short names; an absolute path stores the full path minus the leading `/`.
+- Entry names come from the real path, not the typed one: a file is stored as its file name (`~/Downloads/IMG_0006.jpg` -> `IMG_0006.jpg`, `../notes.txt` -> `notes.txt`); a directory as its own name plus the paths under it (`~/Pictures/trip` -> `trip/IMG_0001.jpg`). `.` takes the directory's own name; `docs/` is the same as `docs`.
 - A directory argument recurses. Empty directories are removed afterwards; the cwd never is.
-- Same name and same content: no new entry (`unchanged`). Same name and new content: the entry is replaced.
-- Output: `<archive>: added N, replaced N, unchanged N`.
+- Same name and same content: no new entry (`unchanged`), the source is still deleted.
+- Same name and different content: both kept. The new file is stored as `<stem>.lokr-<8 hex><.ext>` and the output says so. Pass `--replace` only when the user wants the archived version replaced.
+- Output: `<archive>: added N, replaced N, unchanged N`, then one indented line per added entry, a kept-both one as `  notes.lokr-1170c893.txt  (kept both: notes.txt already held different bytes)`, then `... and M more` for a long list. These are the names `lokr ls`, `lokr get` and `lokr rm` take.
 
 ## Refusals (exit 1, nothing written)
 
-- symlinks, FIFOs, sockets, devices, `..` segments, the archive itself
-- an entry under a name the archive holds as a file (`a` then `a/b`)
+- symlinks, FIFOs, sockets, devices, `/`, the archive itself
+- two sources in one add with the same entry name (`a/notes.txt b/notes.txt`): add them in two runs to keep both
+- a directory onto an archived file of the same name, unless `--replace`
 - an archive or source under `$XDG_RUNTIME_DIR/lokr/`
 - an archive lokr did not write (plaintext header, weak KDF)
 
@@ -34,4 +36,4 @@ lokr add <ARCHIVE> <PATH|GLOB>...
 - `archive written, durability not confirmed`: every source is kept. Rerun the same command.
 - A source that changed during the write is kept and named in the output. It was not deleted.
 
-A `<archive>.lokr-lock` file next to the archive is lokr's lock file. Leave it.
+The archive is the only file lokr leaves next to it. An old empty `<archive>.lokr-lock` sidecar from an older build is safe to delete.
