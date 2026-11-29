@@ -519,6 +519,30 @@ fn a_checkout_whose_dir_was_moved_away_is_not_reused() {
     drop(daemon);
 }
 
+/// Implementation audit round 1 follow-up: a checkout whose dir was moved away does not make
+/// `checkin <archive>` ambiguous; it checks in the fresh checkout beside it.
+#[test]
+fn checkin_by_archive_ignores_a_checkout_whose_dir_was_moved_away() {
+    let env = Env::new();
+    let archive = make_box(&env);
+    let daemon = start(&env);
+    let gone = checkout(&env, &["--for", "1h", "box.7z"]);
+    fs::rename(&gone, gone.with_file_name(format!("{}.saved", id_of(&gone)))).expect("move away");
+    let fresh = checkout(&env, &["--for", "1h", "box.7z"]);
+    assert_ne!(fresh, gone);
+    fs::write(fresh.join("a.txt"), b"alpha edited").expect("edit");
+
+    let out = env.lokr(&["--password-stdin", "checkin", "box.7z"], &stdin());
+    assert!(out.status.success(), "checkin: {}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        format!("checked in {}: 1 files written back\n", id_of(&fresh))
+    );
+    assert!(!fresh.exists() && !manifest_of(&fresh).exists());
+    assert_eq!(archived(&archive)["a.txt"], sha(b"alpha edited"));
+    drop(daemon);
+}
+
 /// G5: `lokr checkin <archive>` checks in the archive's one checkout, from any spelling of its
 /// path.
 #[test]

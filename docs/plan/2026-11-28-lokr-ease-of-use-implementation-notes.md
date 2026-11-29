@@ -375,3 +375,10 @@ The first Mode 2 audit of this design (review-panel run `7fd2efe6`, round 2 over
   - Checkin by archive across the unlock resend, for a checkout parked for a key: the fix is to resolve the id before the password exchange. Narrow.
   - The low-value list: add output over 64 KiB with many kept-both lines; `--replace` hashing suffix-shaped entries; a sibling symlink into `target/`; `daemon uninstall` mapping every metadata error to "not installed"; `daemon status` with no socket read timeout.
   - AC3 ("matches no entry suggests a name") gives no suggestion for a dissimilar literal or a glob. Disclosed in the Phase 3 notes; the AC wording could be narrowed.
+
+### Audit fold follow-up: check in by archive ignores a vanished checkout
+- Design decision: `crates/lokr-daemon/src/checkout.rs` `Checkouts::checkin_candidates(archive)` is `live_of` filtered by `on_disk` (dir and manifest exist). `server.rs` `checkin_target` uses it. A checkout parked for a key that is on disk still counts (Phase 6 ruling); one whose dir or manifest is gone does not, so it never makes a fresh checkout beside it ambiguous. `rm`'s live-checkout check still uses `live_of`, unchanged.
+- Test: e2e `checkin_by_archive_ignores_a_checkout_whose_dir_was_moved_away` (checkout, move the dir away, checkout again for a fresh dir, edit it, `checkin box.7z` checks in the fresh one and writes the edit back). Broken once: `checkin_target` back on `live_of` (`Compiling lokr-daemon` and `Compiling lokr` in the output). It failed with `<archive> has 2 checkouts (...); check one in by id`. The source was restored by content with a fresh mtime, and `otto ci` was green afterwards.
+- Deviations: None.
+- Tradeoffs: filtering at the checkin target vs dropping the vanished checkout from tracking: the filter fixes the ambiguity without changing tracking or recovery.
+- Open questions, deferred and pre-existing (they predate this branch): a vanished checkout stays tracked (its expiry fails and retries every `ERROR_RETRY`, `status` lists it, `rm` counts it), and startup recovery deletes a dir whose manifest is gone, edits included. Neither was changed.

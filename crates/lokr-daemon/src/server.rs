@@ -333,7 +333,7 @@ fn checkin_target(daemon: &Daemon, id_or_archive: &str) -> Result<String> {
         return Ok(id_or_archive.to_string());
     }
     let identity = custody::identity_of(id_or_archive)?;
-    let ids = daemon.checkouts.live_of(&identity)?;
+    let ids = daemon.checkouts.checkin_candidates(&identity)?;
     match ids.as_slice() {
         [id] => {
             log::debug!("checkin_target: {} is checkout {id}", identity.display());

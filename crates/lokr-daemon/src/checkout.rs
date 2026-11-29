@@ -525,6 +525,17 @@ impl Checkouts {
             .collect())
     }
 
+    /// Ids of the tracked checkouts of `archive` that `checkin <archive>` may name: every one whose
+    /// dir and manifest are on disk, sorted. One parked for a key counts; one moved or deleted by
+    /// hand does not, so it never makes a fresh checkout beside it ambiguous.
+    pub fn checkin_candidates(&self, archive: &Path) -> Result<Vec<String>> {
+        Ok(self
+            .live_of(archive)?
+            .into_iter()
+            .filter(|id| self.on_disk(id))
+            .collect())
+    }
+
     /// One line per live checkout, for `lokr status`. Hashes the checkout files: run it on a
     /// worker.
     pub fn status(&self) -> Result<Vec<CheckoutInfo>> {
