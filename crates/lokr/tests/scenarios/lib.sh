@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # Shared helpers for the lokr scenario scripts. A scenario sources this file, calls `sandbox`,
 # then drives the `lokr` binary in `$LOKR_BIN_DIR` (built here when unset) step by step.
-# Scenarios assert on files, hashes and exit codes, never on screen text.
+# Scenarios assert on files, hashes and exit codes. The journey scripts also pin the exact lines a
+# person reads (`ok`, `failed`, `has`): they are the bar for done of a user-visible feature.
 
 set -euo pipefail
 set -E
@@ -150,6 +151,87 @@ fails() {
     [ "$rc" -eq 1 ] || fail "$label: want exit 1, got $rc; stderr: $(cat "$W/last.err")"
 }
 
+# `ok LABEL CMD...`: CMD must exit 0. Its stdout and stderr land in OUT and ERR, trailing
+# newlines kept, so an exact line can be compared with `eq`.
+ok() {
+    local label=$1 rc
+    shift
+    rc=0
+    "$@" >"$W/last.out" 2>"$W/last.err" || rc=$?
+    [ "$rc" -eq 0 ] || fail "$label: want exit 0, got $rc; stderr: $(cat "$W/last.err")"
+    captured
+}
+
+# `failed LABEL CMD...`: CMD must exit 1 with one house-shaped error (`Error: `, no eyre
+# `Location:` block). OUT and ERR as `ok` sets them.
+failed() {
+    local label=$1
+    shift
+    fails "$label" "$@"
+    captured
+    case "$ERR" in
+        "Error: "*) ;;
+        *) fail "$label: stderr does not start with 'Error: ': <$ERR>" ;;
+    esac
+    case "$ERR" in
+        *"Location:"*) fail "$label: stderr carries a Location: block: <$ERR>" ;;
+    esac
+}
+
+captured() {
+    OUT=$(
+        cat "$W/last.out"
+        printf x
+    )
+    OUT=${OUT%x}
+    ERR=$(
+        cat "$W/last.err"
+        printf x
+    )
+    ERR=${ERR%x}
+}
+
+# `has LABEL NEEDLE HAYSTACK`: HAYSTACK contains NEEDLE.
+has() {
+    case "$3" in
+        *"$2"*) ;;
+        *) fail "has $1: <$2> is not in <$3>" ;;
+    esac
+}
+
+# `lacks LABEL NEEDLE HAYSTACK`: HAYSTACK does not contain NEEDLE.
+lacks() {
+    case "$3" in
+        *"$2"*) fail "lacks $1: <$2> is in <$3>" ;;
+    esac
+}
+
+# `ends LABEL SUFFIX TEXT`: TEXT ends with SUFFIX.
+ends() {
+    case "$3" in
+        *"$2") ;;
+        *) fail "ends $1: <$3> does not end with <$2>" ;;
+    esac
+}
+
+# `starts LABEL PREFIX TEXT`: TEXT starts with PREFIX.
+starts() {
+    case "$3" in
+        "$2"*) ;;
+        *) fail "starts $1: <$3> does not start with <$2>" ;;
+    esac
+}
+
+# The archive's entry names in `ls` order, one per line, read with no password prompt.
+names() {
+    lkn ls --format json "$1" | jq -r '.entries[].name'
+}
+
+# The first watcher in `status --format json`.
+watcher() {
+    lk status --format json | jq -c '.watchers[0]'
+}
+
 start_daemon() {
     "$LOKR_BIN_DIR/lokr-daemon" </dev/null >>"$W/daemon.out" 2>&1 &
     DAEMON_PID=$!
@@ -175,6 +257,21 @@ stop_daemon() {
     done
     wait "$DAEMON_PID" 2>/dev/null || true
     DAEMON_PID=
+}
+
+# SIGTERM, as a reboot or an upgrade stops it: the daemon must exit 0 on its own within 20s.
+stop_daemon_cleanly() {
+    [ -n "$DAEMON_PID" ] || fail "stop_daemon_cleanly: no daemon is running"
+    local rc=0
+    kill -TERM "$DAEMON_PID"
+    wait_for "lokr-daemon exits on SIGTERM" 20 daemon_gone
+    wait "$DAEMON_PID" || rc=$?
+    DAEMON_PID=
+    [ "$rc" -eq 0 ] || fail "stop_daemon_cleanly: lokr-daemon exited $rc"
+}
+
+daemon_gone() {
+    ! kill -0 "$DAEMON_PID" 2>/dev/null
 }
 
 restart_daemon() {
