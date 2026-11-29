@@ -77,3 +77,24 @@
 
 ### Open questions
 - None.
+
+## Phase 2: Error fixes (E2, E3, E6, C4) (appended after Phase 5; omitted from 5ccc5d8)
+### Design decisions
+- `lokr_ipc::is_checkout_id` and `CHECKOUT_ID_LEN` replace the daemon's `manifest::is_valid_id` and `ID_LEN` (no duplicate definition, no shim): one definition for the CLI's id-vs-path split and the daemon's path-safety check.
+- `cmd_checkin` (`crates/lokr/src/bin/lokr.rs`): an existing file is an archive, an 8-hex-digit argument is an id, anything else is `no archive at <identity>, and it is not a checkout id`. The daemon's `malformed checkout id` check stays as the wire-level backstop.
+- `Operands::offering_glob()` (`crates/lokr-daemon/src/select.rs`) is called by `rm` only. `NoMatch.glob_hint` is true for an unmatched literal operand holding `*`, `?` or `[`. `get` never calls it, so it never hints.
+- `runtime::check_socket_len(runtime_dir)` (`crates/lokr-core/src/runtime.rs`): the limit is 107 bytes (`sun_path` is 108 with the NUL). Called from the CLI's `socket_path()` (so `daemon status` is covered too), at the top of daemon `run`, and in `InstanceLock::bind_socket`.
+- `WatcherView.reason` is set for `key error` and `inactive`. `fix` for key error is `fix the key error in reason, then run lokr unlock <archive>`; for inactive it is `fix that watch entry in the lokr config, then restart lokr-daemon`. A key error from `watch/worker.rs` (unrelated to the config) points at the key, not the config.
+- README status table, rm/checkin/socket text, and `plugin/skills/status/SKILL.md` updated to match.
+
+### Deviations
+- The daemon's length check runs before `prepare_runtime_dir`, earlier than "before startup recovery": same effect, stronger (the `lokr` runtime dir is not created either). The e2e test asserts the `lokr` dir does not exist, which covers the checkouts dir.
+- Inverted tests that pinned the old behavior: `crates/lokr/tests/checkout.rs` `checkin_of_an_unknown_or_malformed_id_is_an_error` and the `nothere.7z` case now expect `no archive at` (`../../etc` is no longer id-shaped). The inactive-watcher JSON in `crates/lokr/tests/watch.rs` gains `reason` and the new `fix`.
+- The `reason`/`fix` wording for both watcher states is tested by unit tests in `lokr.rs`, not new e2e tests, apart from the existing inactive-watcher e2e.
+
+### Tradeoffs
+- One generic config fix for every inactive reason vs a per-reason fix: the reasons are all config errors, so one fix; the reason line carries the specifics.
+- `offering_glob()` builder vs a flag on `select`: keeps `select`'s signature and the `get` call site unchanged.
+
+### Open questions
+- None.
