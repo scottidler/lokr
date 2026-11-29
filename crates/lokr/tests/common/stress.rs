@@ -126,11 +126,11 @@ pub fn codec_baseline() -> u64 {
     })
 }
 
-/// `lokr --password-stdin unlock <archive>`; it must exit 0.
+/// `lokr --password-stdin unlock <archive>` of a new archive (the password twice); it must exit 0.
 pub fn unlock(env: &Env, archive: &Path, password: &str) {
     let out = env.lokr(
         &["--password-stdin", "unlock", &archive.display().to_string()],
-        &format!("{password}\n"),
+        &format!("{password}\n{password}\n"),
     );
     assert!(
         out.status.success(),

@@ -1,5 +1,5 @@
 //! Where passwords come from: the tty (rpassword, confirmed twice for a new archive) or
-//! `--password-stdin` (one line per prompt, in prompt order, no confirmation, like `7z -p`).
+//! `--password-stdin` (one line per prompt, in prompt order; a new archive reads the line twice, like the tty).
 //! Every password lives in a `Zeroizing` buffer.
 
 use std::io::{self, Read};
@@ -40,15 +40,20 @@ impl StdinPasswords<std::fs::File> {
     }
 }
 
-impl<R: Read> PasswordSource for StdinPasswords<R> {
-    fn password(&mut self, archive: &str, create: bool) -> Result<Zeroizing<String>> {
-        log::debug!("password: reading stdin for {archive} (create={create})");
+impl<R: Read> StdinPasswords<R> {
+    /// One line, without its newline or a trailing CR. The flag is true when stdin ended before
+    /// any byte of the line arrived (nothing left to read, as opposed to an empty line).
+    fn line(&mut self, archive: &str) -> Result<(Zeroizing<Vec<u8>>, bool)> {
         let mut bytes = Zeroizing::new(Vec::with_capacity(PASSWORD_CAPACITY));
         // Zeroized on every return, the read-error one included.
         let mut byte = Zeroizing::new([0u8; 1]);
+        let mut exhausted = false;
         loop {
             match self.reader.read(&mut *byte) {
-                Ok(0) => break,
+                Ok(0) => {
+                    exhausted = bytes.is_empty();
+                    break;
+                }
                 Ok(_) if byte[0] == b'\n' => break,
                 Ok(_) if bytes.len() == PASSWORD_CAPACITY => {
                     bail!("--password-stdin: the password for {archive} is longer than {PASSWORD_CAPACITY} bytes")
@@ -61,8 +66,29 @@ impl<R: Read> PasswordSource for StdinPasswords<R> {
         if bytes.last() == Some(&b'\r') {
             bytes.pop();
         }
+        Ok((bytes, exhausted))
+    }
+}
+
+impl<R: Read> PasswordSource for StdinPasswords<R> {
+    /// An existing archive takes one line. A new archive takes two, which must match, like the
+    /// tty's confirmation prompt: a typo must not become the archive's password.
+    fn password(&mut self, archive: &str, create: bool) -> Result<Zeroizing<String>> {
+        log::debug!("password: reading stdin for {archive} (create={create})");
+        let (bytes, _) = self.line(archive)?;
         if bytes.is_empty() {
             bail!("--password-stdin: no password for {archive}");
+        }
+        if create {
+            let (confirm, exhausted) = self.line(archive)?;
+            if exhausted {
+                bail!(
+                    "--password-stdin: no confirmation line for new archive {archive}; a new archive reads its password twice"
+                );
+            }
+            if *confirm != *bytes {
+                bail!("passwords do not match");
+            }
         }
         let text = std::str::from_utf8(&bytes).context("--password-stdin: password is not UTF-8")?;
         let mut password = Zeroizing::new(String::with_capacity(text.len()));
@@ -131,8 +157,35 @@ mod tests {
     fn one_line_per_prompt_in_order() {
         let mut source = StdinPasswords::new(&b"first\r\nsecond\nthird"[..]);
         assert_eq!(source.password("/a.7z", false).unwrap().as_str(), "first");
-        assert_eq!(source.password("/b.7z", true).unwrap().as_str(), "second");
+        assert_eq!(source.password("/b.7z", false).unwrap().as_str(), "second");
         assert_eq!(source.password("/c.7z", false).unwrap().as_str(), "third");
+    }
+
+    #[test]
+    fn a_new_archive_reads_its_password_twice() {
+        let mut source = StdinPasswords::new(&b"a\r\na\nnext\n"[..]);
+        assert_eq!(source.password("/new.7z", true).unwrap().as_str(), "a");
+        assert_eq!(source.password("/old.7z", false).unwrap().as_str(), "next");
+    }
+
+    #[test]
+    fn a_new_archive_refuses_a_mismatch() {
+        let err = StdinPasswords::new(&b"a\nb\n"[..])
+            .password("/new.7z", true)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "passwords do not match");
+        let err = StdinPasswords::new(&b"a\n\n"[..])
+            .password("/new.7z", true)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "passwords do not match");
+    }
+
+    #[test]
+    fn a_new_archive_without_a_confirmation_line_is_refused() {
+        for input in [&b"a\n"[..], &b"a"[..]] {
+            let err = StdinPasswords::new(input).password("/new.7z", true).unwrap_err();
+            assert!(err.to_string().contains("no confirmation line"), "{err}");
+        }
     }
 
     /// Audit round 3 finding 9: the buffer never grows past its reserved capacity (a reallocation

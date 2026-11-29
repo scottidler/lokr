@@ -25,6 +25,11 @@ fn stdin() -> String {
     format!("{PASSWORD}\n")
 }
 
+/// A new archive's password, then its confirmation line.
+fn new_archive() -> String {
+    format!("{PASSWORD}\n{PASSWORD}\n")
+}
+
 fn write(path: &Path, bytes: &[u8]) {
     fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
     fs::write(path, bytes).expect("write");
@@ -91,7 +96,7 @@ fn add_removes_sources_after_verify() {
 
     let out = env.lokr(
         &["--password-stdin", "add", "box.7z", "docs", "c.txt", "*.log"],
-        &stdin(),
+        &new_archive(),
     );
     assert!(out.status.success(), "add: {}", text(&out.stderr));
     let archive = work.join("box.7z");
@@ -168,7 +173,7 @@ fn add_leaves_only_the_archive_in_its_dir() {
     };
     let only_the_archive = |step: &str| assert_eq!(listing(&vault), vec!["box.7z"], "after {step}");
 
-    lokr_ok(&["add", "vault/box.7z", "a.txt", "b.txt"], &stdin());
+    lokr_ok(&["add", "vault/box.7z", "a.txt", "b.txt"], &new_archive());
     only_the_archive("add");
 
     let dir = PathBuf::from(lokr_ok(&["checkout", "vault/box.7z"], &stdin()).trim());
@@ -182,7 +187,7 @@ fn add_leaves_only_the_archive_in_its_dir() {
     lokr_ok(&["rm", "vault/box.7z", "b.txt"], &stdin());
     only_the_archive("rm");
 
-    lokr_ok(&["add", "src.7z", "c.txt"], &stdin());
+    lokr_ok(&["add", "src.7z", "c.txt"], &new_archive());
     lokr_ok(
         &["merge", "src.7z", "vault/box.7z"],
         &format!("{PASSWORD}\n{PASSWORD}\n"),
@@ -210,7 +215,7 @@ fn add_glob_with_no_match_writes_nothing() {
     let work = env.work();
     write(&work.join("a.txt"), b"alpha");
     let daemon = env.start_daemon();
-    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt", "*.pdf"], &stdin());
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt", "*.pdf"], &new_archive());
     assert_eq!(out.status.code(), Some(1));
     assert!(
         text(&out.stderr).contains("no match for *.pdf"),
@@ -240,7 +245,7 @@ fn add_keeps_source_changed_during_write() {
         ),
     );
 
-    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt", "b.txt"], &stdin());
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt", "b.txt"], &new_archive());
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     let err = text(&out.stderr);
     assert!(err.contains("1 sources archived but not deleted"), "{err}");
@@ -281,7 +286,7 @@ if [ "$1" = after-stage ] && [ "$2" = {b} ]; then replace {b} 'bravo v2'; fi"#,
         ),
     );
 
-    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt", "b.txt"], &stdin());
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt", "b.txt"], &new_archive());
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     let err = text(&out.stderr);
     assert!(
@@ -312,7 +317,7 @@ fn add_leaves_changed_source_under_delete_name_when_name_taken() {
         r#"if [ "$1" = after-stage ]; then printf ' appended' >> "$3"; printf 'new' > "$2"; fi"#,
     );
 
-    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt"], &stdin());
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt"], &new_archive());
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     let staged = names::delete_staging_path_for_pid(&a, daemon_pid(&env));
     let err = text(&out.stderr);
@@ -348,7 +353,7 @@ fn add_keeps_sources_when_publish_uncertain() {
     // The archive is renamed into place, then the directory fsync "fails".
     let daemon = daemon_with_seam(&env, r#"if [ "$1" = after-rename ]; then exit 1; fi"#);
 
-    let out = env.lokr(&["--password-stdin", "add", "box.7z", "docs", "b.txt"], &stdin());
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "docs", "b.txt"], &new_archive());
     assert_eq!(out.status.code(), Some(1));
     let err = text(&out.stderr);
     assert!(err.contains("archive written, durability not confirmed"), "{err}");
@@ -372,7 +377,10 @@ fn add_refuses_an_archive_under_the_runtime_dir() {
     let archive = env.root().join("run/lokr/merge/saved.7z");
     let archive_arg = archive.display().to_string();
 
-    let out = env.lokr(&["--password-stdin", "add", &archive_arg, "statement.pdf"], &stdin());
+    let out = env.lokr(
+        &["--password-stdin", "add", &archive_arg, "statement.pdf"],
+        &new_archive(),
+    );
     assert_eq!(out.status.code(), Some(1), "stdout: {}", text(&out.stdout));
     let err = text(&out.stderr);
     assert!(err.contains("is under lokr's runtime dir"), "{err}");
@@ -409,12 +417,12 @@ fn add_retry_after_uncertain_publish_deletes_only_after_fsync() {
         assert_eq!(fs::read(work.join("b.txt")).expect("kept"), b"bravo");
     };
 
-    assert_kept(&env.lokr(&args, &stdin()));
+    assert_kept(&env.lokr(&args, &new_archive()));
     // The identical retry: nothing to write, and the fsync still fails.
-    assert_kept(&env.lokr(&args, &stdin()));
+    assert_kept(&env.lokr(&args, &new_archive()));
 
     fs::remove_file(&failing).expect("clear the fsync failure");
-    let out = env.lokr(&args, &stdin());
+    let out = env.lokr(&args, &new_archive());
     assert!(out.status.success(), "retry: {}", text(&out.stderr));
     assert!(
         text(&out.stdout).ends_with("added 0, replaced 0, unchanged 3\n"),
@@ -439,12 +447,12 @@ fn add_refuses_an_entry_under_an_archived_file() {
     let daemon = env.start_daemon();
 
     write(&work.join("a"), b"one\n");
-    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a"], &stdin());
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a"], &new_archive());
     assert!(out.status.success(), "first add: {}", text(&out.stderr));
     assert!(!work.join("a").exists());
 
     write(&work.join("a/b"), b"two\n");
-    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a"], &stdin());
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a"], &new_archive());
     assert_eq!(out.status.code(), Some(1), "stdout: {}", text(&out.stdout));
     let err = text(&out.stderr);
     assert!(
@@ -470,13 +478,13 @@ fn add_same_content_twice_has_one_entry() {
     let daemon = env.start_daemon();
 
     write(&a, b"alpha");
-    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt"], &stdin());
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt"], &new_archive());
     assert!(out.status.success(), "first add: {}", text(&out.stderr));
     let archive = work.join("box.7z");
     let first = fs::read(&archive).expect("archive");
 
     write(&a, b"alpha");
-    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt"], &stdin());
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt"], &new_archive());
     assert!(out.status.success(), "second add: {}", text(&out.stderr));
     assert!(
         text(&out.stdout).ends_with("added 0, replaced 0, unchanged 1\n"),
@@ -502,7 +510,7 @@ fn replace_flag_replaces() {
     let daemon = env.start_daemon();
 
     write(&a, b"newer content");
-    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt"], &stdin());
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt"], &new_archive());
     assert!(out.status.success(), "first add: {}", text(&out.stderr));
 
     write(&a, b"older content");
@@ -513,7 +521,10 @@ fn replace_flag_replaces() {
         .expect("open")
         .set_modified(year_ago)
         .expect("set mtime");
-    let out = env.lokr(&["--password-stdin", "add", "--replace", "box.7z", "a.txt"], &stdin());
+    let out = env.lokr(
+        &["--password-stdin", "add", "--replace", "box.7z", "a.txt"],
+        &new_archive(),
+    );
     assert!(out.status.success(), "second add: {}", text(&out.stderr));
     let archive = work.join("box.7z");
     assert_eq!(
@@ -565,14 +576,14 @@ fn add_rejects_archive_internal_and_runtime_paths() {
     let work = env.work();
     write(&work.join("a.txt"), b"alpha");
     let daemon = env.start_daemon();
-    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt"], &stdin());
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a.txt"], &new_archive());
     assert!(out.status.success(), "{}", text(&out.stderr));
     let archive = work.join("box.7z");
     let before = fs::read(&archive).expect("archive");
 
     write(&work.join("b.txt"), b"bravo");
     // The cwd as a directory argument: its sorted walk reaches the archive first.
-    let out = env.lokr(&["--password-stdin", "add", "box.7z", "."], &stdin());
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "."], &new_archive());
     assert_eq!(out.status.code(), Some(1));
     assert!(
         text(&out.stderr).contains("box.7z is the archive itself"),
@@ -594,7 +605,7 @@ fn add_rejects_archive_internal_and_runtime_paths() {
     ] {
         let mut argv = vec!["--password-stdin", "add", "box.7z"];
         argv.extend(&args);
-        let out = env.lokr(&argv, &stdin());
+        let out = env.lokr(&argv, &new_archive());
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         let err = text(&out.stderr);
         assert!(err.contains(says), "{args:?}: {err}");
@@ -653,7 +664,7 @@ fn absolute_file_is_stored_by_its_file_name() {
             &glob,
             "deep/er/c.txt",
         ],
-        &stdin(),
+        &new_archive(),
     );
     assert!(out.status.success(), "add: {}", text(&out.stderr));
     let archive = work.join("box.7z");
@@ -686,7 +697,10 @@ fn directory_keeps_its_own_name() {
     let daemon = env.start_daemon();
 
     let trip_arg = trip.display().to_string();
-    let out = env.lokr(&["--password-stdin", "add", "box.7z", &trip_arg, "docs/"], &stdin());
+    let out = env.lokr(
+        &["--password-stdin", "add", "box.7z", &trip_arg, "docs/"],
+        &new_archive(),
+    );
     assert!(out.status.success(), "add: {}", text(&out.stderr));
     let archive = work.join("box.7z");
     assert_eq!(
@@ -716,7 +730,12 @@ fn directory_keeps_its_own_name() {
 
     // `.` takes the cwd's own name; the cwd itself stays.
     let here = work.join("here");
-    let out = lokr_in(&env, &here, &["--password-stdin", "add", "../dot.7z", "."], &stdin());
+    let out = lokr_in(
+        &env,
+        &here,
+        &["--password-stdin", "add", "../dot.7z", "."],
+        &new_archive(),
+    );
     assert!(out.status.success(), "add .: {}", text(&out.stderr));
     assert_eq!(
         archived(&work.join("dot.7z")).into_keys().collect::<Vec<_>>(),
@@ -768,14 +787,14 @@ fn second_add_of_a_different_same_named_file_keeps_both() {
     let daemon = env.start_daemon();
     let archive = work.join("box.7z");
 
-    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a/notes.txt"], &stdin());
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "a/notes.txt"], &new_archive());
     assert!(out.status.success(), "first add: {}", text(&out.stderr));
     assert_eq!(
         text(&out.stdout),
         format!("{}: added 1, replaced 0, unchanged 0\n  notes.txt\n", archive.display())
     );
 
-    let out = env.lokr(&["--password-stdin", "add", "box.7z", "b/notes.txt"], &stdin());
+    let out = env.lokr(&["--password-stdin", "add", "box.7z", "b/notes.txt"], &new_archive());
     assert!(out.status.success(), "second add: {}", text(&out.stderr));
     let kept_as = conflict_name("notes.txt", &Sha256Digest::of(b"second"), SuffixForm::Short);
     assert!(
@@ -812,7 +831,7 @@ fn keep_both_name_of_a_255_byte_file_fits_255_bytes() {
 
     for dir in ["one", "two"] {
         let arg = format!("{dir}/{name}");
-        let out = env.lokr(&["--password-stdin", "add", "box.7z", &arg], &stdin());
+        let out = env.lokr(&["--password-stdin", "add", "box.7z", &arg], &new_archive());
         assert!(out.status.success(), "add {dir}: {}", text(&out.stderr));
     }
     let entries: Vec<String> = archived(&archive).into_keys().collect();
@@ -845,7 +864,7 @@ fn add_255_byte_name_deletes_the_source() {
     write(&work.join(&name), &bytes);
     let daemon = env.start_daemon_with_nofile(1024, 524_288);
 
-    let out = env.lokr(&["--password-stdin", "add", "long.7z", &name], &stdin());
+    let out = env.lokr(&["--password-stdin", "add", "long.7z", &name], &new_archive());
     assert!(out.status.success(), "add: {}{}", text(&out.stdout), text(&out.stderr));
     let archive = work.join("long.7z");
     assert_eq!(
@@ -875,7 +894,7 @@ fn add_2000_files_under_a_1024_fd_soft_limit() {
     corpus::write_to(&work, &model);
     let daemon = env.start_daemon_with_nofile(1024, 524_288);
 
-    let out = env.lokr(&["--password-stdin", "add", "many.7z", "many"], &stdin());
+    let out = env.lokr(&["--password-stdin", "add", "many.7z", "many"], &new_archive());
     assert!(out.status.success(), "add: {}{}", text(&out.stdout), text(&out.stderr));
     let archive = work.join("many.7z");
     let stdout = text(&out.stdout);
@@ -897,5 +916,57 @@ fn add_2000_files_under_a_1024_fd_soft_limit() {
         ["Max", "open", "files", "524288", "524288", "files"],
         "the daemon raised its soft limit to the hard one"
     );
+    drop(daemon);
+}
+
+/// E5: a new archive on stdin reads a second line and refuses a mismatch. Nothing is written and
+/// the source stays.
+#[test]
+fn stdin_create_with_mismatched_confirmation_writes_nothing() {
+    let env = Env::new();
+    let daemon = env.start_daemon();
+    write(&env.work().join("m.txt"), b"keep me");
+
+    let out = env.lokr(&["--password-stdin", "add", "m.7z", "m.txt"], "a\nb\n");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    assert!(
+        text(&out.stderr).contains("passwords do not match"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(env.work().join("m.txt").exists(), "the source must stay");
+    assert!(!env.work().join("m.7z").exists(), "no archive may be written");
+    drop(daemon);
+}
+
+#[test]
+fn stdin_create_with_matching_confirmation_archives_and_deletes_the_source() {
+    let env = Env::new();
+    let daemon = env.start_daemon();
+    write(&env.work().join("m.txt"), b"archive me");
+
+    let out = env.lokr(&["--password-stdin", "add", "m.7z", "m.txt"], "a\na\n");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(!env.work().join("m.txt").exists(), "the source is deleted");
+    assert!(env.work().join("m.7z").exists());
+    drop(daemon);
+}
+
+/// Stdin ending after the first line of a create: refused, nothing written.
+#[test]
+fn stdin_create_without_a_confirmation_line_writes_nothing() {
+    let env = Env::new();
+    let daemon = env.start_daemon();
+    write(&env.work().join("m.txt"), b"keep me");
+
+    let out = env.lokr(&["--password-stdin", "add", "m.7z", "m.txt"], "a\n");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    assert!(
+        text(&out.stderr).contains("no confirmation line"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(env.work().join("m.txt").exists());
+    assert!(!env.work().join("m.7z").exists());
     drop(daemon);
 }

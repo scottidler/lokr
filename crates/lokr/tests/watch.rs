@@ -72,7 +72,7 @@ impl Watched {
     fn unlock(&self) {
         let out = self.env.lokr(
             &["--password-stdin", "unlock", &self.archive().display().to_string()],
-            &format!("{PASSWORD}\n"),
+            &format!("{PASSWORD}\n{PASSWORD}\n"),
         );
         assert!(out.status.success(), "unlock: {}", text(&out.stderr));
     }

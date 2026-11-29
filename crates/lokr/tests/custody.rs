@@ -56,15 +56,25 @@ fn password_never_logged() {
     assert_eq!(text(&out.stdout), format!("unlocked {}\n", existing.display()));
 
     let fresh = env.work().join("new.7z");
-    let out = env.lokr(&["--password-stdin", "unlock", "new.7z"], &format!("{PASSWORD}\n"));
+    let out = env.lokr(
+        &["--password-stdin", "unlock", "new.7z"],
+        &format!("{PASSWORD}\n{PASSWORD}\n"),
+    );
     assert!(out.status.success(), "unlock new: {}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        format!(
+            "unlocked {} (new: the first add creates it with this password)\n",
+            fresh.display()
+        )
+    );
 
     // `add` to an archive with no key: the daemon asks, the CLI prompts (stdin), unlocks, resends.
     let doc = env.work().join("doc.txt");
     fs::write(&doc, b"statement body").expect("write doc");
     let out = env.lokr(
         &["--password-stdin", "add", "added.7z", "doc.txt"],
-        &format!("{PASSWORD}\n"),
+        &format!("{PASSWORD}\n{PASSWORD}\n"),
     );
     assert!(out.status.success(), "add: {}", text(&out.stderr));
     assert!(!doc.exists(), "add did not delete its source");
@@ -347,5 +357,40 @@ fn runtime_dir_and_socket_are_private() {
     let mode = |path: &Path| fs::symlink_metadata(path).expect("stat").mode() & 0o777;
     assert_eq!(mode(&env.root().join("run").join("lokr")), 0o700);
     assert_eq!(mode(&env.socket()), 0o600);
+    drop(daemon);
+}
+
+/// E5: unlock of a missing archive reads a confirmation line; one line is refused, and a
+/// mismatch is refused. Nothing is cached for a refused unlock.
+#[test]
+fn unlock_of_a_missing_archive_confirms_the_password() {
+    let env = Env::new();
+    let daemon = env.start_daemon();
+
+    let out = env.lokr(&["--password-stdin", "unlock", "new.7z"], &format!("{PASSWORD}\n"));
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    assert!(
+        text(&out.stderr).contains("no confirmation line"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    let out = env.lokr(
+        &["--password-stdin", "unlock", "new.7z"],
+        &format!("{PASSWORD}\nother\n"),
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    assert!(
+        text(&out.stderr).contains("passwords do not match"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    let status = env.lokr(&["status"], "");
+    assert!(
+        text(&status.stdout).contains("\"unlocked\":[]"),
+        "{}",
+        text(&status.stdout)
+    );
     drop(daemon);
 }

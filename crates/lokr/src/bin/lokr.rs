@@ -228,7 +228,11 @@ fn cmd_unlock(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource,
         .with_context(|| format!("cannot stat {}", archive.display()))?;
     let shown = archive.display().to_string();
     client::unlock(transport, passwords, &shown, create)?;
-    println!("unlocked {shown}");
+    if create {
+        println!("unlocked {shown} (new: the first add creates it with this password)");
+    } else {
+        println!("unlocked {shown}");
+    }
     Ok(())
 }
 

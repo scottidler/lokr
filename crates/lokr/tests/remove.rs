@@ -55,7 +55,10 @@ impl Fixture {
     fn added(env: Env, daemon: Daemon, model: Model) -> Self {
         let archive = env.work().join("box.7z");
         corpus::write_to(&env.work(), &model);
-        let out = env.lokr(&["--password-stdin", "add", "box.7z", "corpus"], &line());
+        let out = env.lokr(
+            &["--password-stdin", "add", "box.7z", "corpus"],
+            &format!("{PW}\n{PW}\n"),
+        );
         assert!(out.status.success(), "add: {}", text(&out.stderr));
         assert!(!env.work().join("corpus").exists(), "add deletes every source");
         corpus::assert_archive_eq(&archive, PW, &model);

@@ -21,6 +21,11 @@ fn line(password: &str) -> String {
     format!("{password}\n")
 }
 
+/// A new archive's password, then its confirmation line.
+fn new_archive(password: &str) -> String {
+    format!("{password}\n{password}\n")
+}
+
 /// The entry names `lokr add` listed, sorted.
 fn listed_sorted(stdout: &str) -> Vec<String> {
     let mut names = added_names(stdout);
@@ -124,7 +129,7 @@ fn lifecycle_round_trip_is_byte_identical() {
     // 1. Add the whole corpus from disk; every source is deleted.
     let mut first = testdata::default_corpus();
     corpus::write_to(&work, &first);
-    let out = lokr_ok(&env, &["add", "first.7z", "corpus"], &line(FIRST_PW));
+    let out = lokr_ok(&env, &["add", "first.7z", "corpus"], &new_archive(FIRST_PW));
     assert_eq!(
         counts_line(&out),
         format!(
@@ -230,7 +235,7 @@ fn lifecycle_round_trip_is_byte_identical() {
     );
     second.add_parent_dirs();
     corpus::write_to(&work, &second);
-    let out = lokr_ok(&env, &["add", "second.7z", "corpus"], &line(SECOND_PW));
+    let out = lokr_ok(&env, &["add", "second.7z", "corpus"], &new_archive(SECOND_PW));
     assert_eq!(
         listed_sorted(&out),
         second.entries().keys().cloned().collect::<Vec<_>>(),

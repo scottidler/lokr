@@ -21,6 +21,11 @@ fn stdin() -> String {
     format!("{PASSWORD}\n")
 }
 
+/// A new archive's password, then its confirmation line.
+fn new_archive() -> String {
+    format!("{PASSWORD}\n{PASSWORD}\n")
+}
+
 /// `len` bytes of a pattern seeded by `seed`, so two photos never share bytes.
 fn photo(seed: u8, len: usize) -> Vec<u8> {
     (0..len)
@@ -95,7 +100,7 @@ fn journey_1_lock_a_photo_folder_then_add_get_and_remove_one_photo() {
     let trip_arg = trip.display().to_string();
     let out = ok(
         "add folder",
-        env.lokr(&["--password-stdin", "add", "box.7z", &trip_arg], &stdin()),
+        env.lokr(&["--password-stdin", "add", "box.7z", &trip_arg], &new_archive()),
     );
     assert!(out.contains("  trip/IMG_0001.jpg\n"), "{out}");
     assert!(!trip.exists(), "the folder is gone once it is archived");
@@ -141,7 +146,7 @@ fn journey_2_edit_a_document_through_a_reused_checkout() {
     let daemon = env.start_daemon();
     ok(
         "add",
-        env.lokr(&["--password-stdin", "add", "box.7z", "report.txt"], &stdin()),
+        env.lokr(&["--password-stdin", "add", "box.7z", "report.txt"], &new_archive()),
     );
 
     let first = PathBuf::from(ok("checkout", env.lokr(&["checkout", "box.7z"], "")).trim());
@@ -201,7 +206,10 @@ fn journey_3_download_into_a_watched_folder_waits_for_the_key() {
     assert_eq!(status_watcher(&env)["fix"], format!("lokr unlock {archive}"));
     assert!(download.exists(), "nothing is archived without the key");
 
-    ok("unlock", env.lokr(&["--password-stdin", "unlock", &archive], &stdin()));
+    ok(
+        "unlock",
+        env.lokr(&["--password-stdin", "unlock", &archive], &new_archive()),
+    );
     wait_until("the download archived and its source gone", || {
         !download.exists() && Path::new(&archive).exists() && ls(&env, &archive) == ["statement.pdf"]
     });
@@ -221,7 +229,7 @@ fn journey_4_restart_names_the_fix_and_asks_for_the_password_once() {
     let daemon = env.start_daemon();
     ok(
         "add",
-        env.lokr(&["--password-stdin", "add", "box.7z", "taxes.pdf"], &stdin()),
+        env.lokr(&["--password-stdin", "add", "box.7z", "taxes.pdf"], &new_archive()),
     );
     assert!(daemon.terminate().success(), "the daemon stops cleanly");
 

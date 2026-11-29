@@ -41,6 +41,11 @@ fn line(password: &str) -> String {
     format!("{password}\n")
 }
 
+/// A new archive's password, then its confirmation line.
+fn new_archive(password: &str) -> String {
+    format!("{password}\n{password}\n")
+}
+
 /// The stress corpus without its 5,000-file count axis: the video, the document, the photos and
 /// the notes, every parent a dir entry. What one `lokr add box.7z stress` puts in a single solid
 /// block.
@@ -84,7 +89,7 @@ fn checkin(env: &Env, dir: &Path, stdin: &str) -> String {
 fn add_in_setup(s: &mut Stress, model: &Model, archive: &str, top: &str, password: &str) {
     s.step(format!("setup: add {top} to {archive}"));
     corpus::write_to(&s.env.work(), model);
-    s.lokr_ok(&["add", archive, top], &line(password));
+    s.lokr_ok(&["add", archive, top], &new_archive(password));
     assert!(!s.env.work().join(top).exists(), "add deletes every source");
 }
 

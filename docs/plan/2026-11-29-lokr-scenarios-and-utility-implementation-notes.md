@@ -16,3 +16,19 @@
 
 ### Open questions
 - None.
+
+## Phase 3: Stdin confirms a new password (E5)
+### Design decisions
+- `StdinPasswords::password` in `crates/lokr/src/password.rs`: a new `line` helper reads one line and reports whether stdin was exhausted before any byte. A create reads a second line; exhausted stdin is `no confirmation line`, a differing line (an empty line included) is `passwords do not match`. Both fail before anything reaches the daemon, so nothing is written or cached.
+- `cmd_unlock` in `crates/lokr/src/bin/lokr.rs` prints `unlocked <archive> (new: the first add creates it with this password)` for a missing archive, for the tty as well as stdin: the wording describes the archive, not the source.
+- Test helpers: `new_archive()` helpers (password twice) in `add.rs`, `journeys.rs`, `lifecycle.rs`, `stress.rs`; the stress `unlock` helper, `watch.rs` unlock and `remove.rs` corpus add send two lines. Existing-archive paths keep one line, so ls/get/checkout tests still prove the one-line rule. The merge SRC-then-DST two-password test (`merge.rs`) already existed and passes unchanged.
+- Published surface: README `unlock` and `--password-stdin` paragraphs. The plugin skills do not describe the stdin create, so they are unchanged.
+
+### Deviations
+- None.
+
+### Tradeoffs
+- Requiring the second line on create vs peeking for an extra line: peeking is impossible by design (the reader stops at one line so merge's second prompt works), so the create path simply requires the second line.
+
+### Open questions
+- `passwd`'s new password also reads stdin per the design's "applies to" list; `passwd` does not exist yet, so the phase that adds it must call `password(.., true)` for the new password.

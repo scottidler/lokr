@@ -118,7 +118,7 @@ An archive has at most one live checkout. A second `lokr checkout` of the same a
 - Removing the last entry leaves a valid empty archive; the archive file is never deleted.
 - No secure erase. The old archive's encrypted bytes stay in free space until overwritten, same as deleted sources.
 
-**unlock.** Hands the daemon a key without doing an operation. This is how a watch archive gets its key. It also works for an archive that does not exist yet: the key is cached and used when the archive is created. With `--password-stdin` that is one unconfirmed line, so a typo becomes the new archive's password.
+**unlock.** Hands the daemon a key without doing an operation. This is how a watch archive gets its key. It also works for an archive that does not exist yet: the key is cached and used when the archive is created. A missing archive prints `unlocked <archive> (new: the first add creates it with this password)`, and `--password-stdin` reads its password twice (two lines that must match).
 
 **status.** Lists unlocked archives (names only), checkouts (id, archive, expiry in local time, `unsaved-edits`), and watchers. Same format rule as `ls`: YAML on a terminal, JSON when piped, `--format yaml|json` overrides. Each watcher has a `state`, a `pending` count of files waiting to be archived, and a `reason` line when it is `key error` or `inactive`, and a `fix` line when one applies:
 
@@ -142,7 +142,7 @@ watchers:
 
 **No terminal.** Without a tty and without `--password-stdin`, a command that needs a password the daemon lacks fails with `Error: no terminal to ask for the password of <archive>; run lokr unlock <archive> in a terminal, or pass --password-stdin`.
 
-**--password-stdin.** Reads one line per prompt, in prompt order, instead of the tty. A line longer than 4096 bytes is refused. A new archive reads one line with no confirmation. It exists for scripts and the end-to-end tests. The tty prompt is the default.
+**--password-stdin.** Reads one line per prompt, in prompt order, instead of the tty. A line longer than 4096 bytes is refused. A new archive reads two lines, the password and its confirmation, and refuses a mismatch (`passwords do not match`) or a missing second line (`no confirmation line`) before anything is written. An existing archive reads one line. It exists for scripts and the end-to-end tests. The tty prompt is the default.
 
 Logs go to `~/.local/share/lokr/logs/lokr.log` and `lokr-daemon.log`, at info and above unless `RUST_LOG` says otherwise.
 
