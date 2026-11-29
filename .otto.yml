@@ -334,7 +334,21 @@ tasks:
 
   # Install locally
   install:
-    help: "Install lokr and lokr-daemon locally via cargo"
+    help: "Build release, stop an active lokr-daemon, install lokr and lokr-daemon, start it again (keys are dropped)"
     bash: |
-      cargo install --path crates/lokr
+      cargo build --release --locked
+      # Only a running daemon is restarted: a host that never ran one keeps none. The trap is set
+      # before the stop so a failed stop or install still starts what it stopped.
+      RESTART=""
+      if systemctl --user is-active --quiet lokr-daemon.service; then
+        RESTART=1
+        trap 'systemctl --user start lokr-daemon.service' EXIT
+        systemctl --user stop lokr-daemon.service
+      fi
+      for bin in lokr lokr-daemon; do
+        install -m 0755 "target/release/$bin" "$HOME/.cargo/bin/$bin"
+      done
       echo "✅ lokr and lokr-daemon installed to ~/.cargo/bin"
+      if [ -n "$RESTART" ]; then
+        echo "keys dropped: run lokr unlock <archive>"
+      fi

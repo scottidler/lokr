@@ -10,4 +10,5 @@ pub mod got;
 pub mod output;
 pub mod password;
 pub mod removed;
+pub mod service;
 pub mod time;

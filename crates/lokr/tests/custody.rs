@@ -20,7 +20,7 @@ const GET_PASSWORD: &str = "Kestrel-Marble-3378-getting";
 /// What `lokr` says when nothing answers on `env`'s socket.
 fn no_daemon(env: &Env) -> String {
     format!(
-        "no lokr daemon at {}; run systemctl --user start lokr-daemon",
+        "no lokr daemon at {}; run lokr daemon install, or systemctl --user start lokr-daemon",
         env.socket().display()
     )
 }

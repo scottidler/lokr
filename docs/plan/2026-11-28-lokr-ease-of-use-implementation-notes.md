@@ -246,3 +246,34 @@ Design: `docs/plan/2026-11-28-lokr-ease-of-use.md`. One section per phase, appen
 - Checkin by archive counts a checkout parked for a key (the edits are still there and checkin is how it gets the password). Confirm this reading of "live" for checkin, as against the stricter reuse definition.
 - `lokr checkout` prints the same lines for a reused checkout as for a new one. Should it say it is reusing one, for example `checkout <id> of <archive> (reused) expires ...`? The design does not ask for it.
 - `README.md` and `plugin/skills/*` still describe one checkout per call, checkin by id only, and `(active)` watchers. Phase 8 owns them.
+
+## Phase 7: Daemon install
+
+### Design decisions
+- `crates/lokr/src/service.rs` (library half of `lokr`, so the integration tests reach it): `render_unit` is pure; `install`, `uninstall` and `unit_status` take the unit dir and a `&dyn UserManager`; the bin's `cmd_daemon` is the thin shell. The trait has two methods, `systemctl(args)` and `unit_state(unit)`, because `status` needs the `is-active` stdout and `is-active` exits non-zero for every state but `active`.
+- `ExecStart` is the `lokr-daemon` beside `current_exe`. `install` refuses when either the `lokr` path or the sibling daemon path has a `target` component, and fails with a named error when no sibling exists. Both checks run before anything is written or any `systemctl` call.
+- The unit file is written by temp file + rename in the unit dir (mode 0644), so a hand-copied unit or a symlinked one is replaced, not written through; re-running is idempotent.
+- `uninstall` with no unit file prints `lokr-daemon is not installed` and exits 0, touching no `systemctl`. With a unit: `disable`, `stop`, remove the file, `daemon-reload`.
+- `SystemctlUser::run` checks stderr for systemd's `Failed to connect to` prefix and returns the typed `BusUnreachable` (message: `the systemd user bus is unreachable (...); run this from a login session with a systemd user manager`). It applies to `install`, `uninstall` and `status` alike.
+- `status` prints `unit: <state>` and `socket: answering|not answering (<socket>)`; the socket probe is `SocketTransport::ensure_running`.
+- `tests/unit_file.rs` keeps its INI parser and the shape asserts (Type, Restart, WantedBy, TimeoutStopSec, no Environment line), now over the unit `install` wrote into a temp dir instead of `systemd/lokr-daemon.service`, which is deleted. Two CLI tests drive the real `lokr` binary: one proves a `target/` build is refused with an empty `PATH` (any `systemctl` call would fail it), one puts a fake `systemctl` first on `PATH` that prints the bus failure.
+- No-daemon message is now `no lokr daemon at <socket>; run lokr daemon install, or systemctl --user start lokr-daemon` (`client.rs::no_daemon`); the asserting tests in `client.rs`, `errors.rs`, `custody.rs`, `skeleton.rs` are updated.
+- `otto install` follows second-brain's `install`: `cargo build --release --locked`, then if `lokr-daemon.service` is active an `EXIT` trap that starts it is set before the stop, stop, `install -m 0755` both binaries, then `keys dropped: run lokr unlock <archive>` (printed only when a daemon was restarted). Not run: it would restart the live daemon. Read only.
+- Each new named test was broken once on purpose and seen to fail (clean `Compiling lokr` each time), then restored byte for byte:
+  - `rendered_unit_execs_the_sibling_daemon` (and `install_overwrites_a_hand_copied_unit`): `ExecStart` hard-coded to `%h/.cargo/bin/lokr-daemon`. Both failed.
+  - `install_refuses_a_binary_under_target` (and `cli_install_from_a_build_dir_is_refused_and_writes_nothing`): `refuse_build_dir` disabled. Both failed.
+  - `cli_status_with_an_unreachable_bus_is_a_named_error`: the bus prefix changed. It failed.
+  - `install_overwrites_a_hand_copied_unit`: rename replaced by copy (leaves the temp file). It failed.
+  - The unit tests in `service.rs`, `install_with_no_sibling_daemon_is_a_named_error` and `uninstall_disables_stops_and_removes` were not mutated.
+
+### Deviations
+- `UserManager` has an extra `unit_state` method beyond the `slack-cli` precedent's single `systemctl` method, for `status` (see Design decisions). Same effect, the seam `status` needs.
+- `uninstall` is a no-op success when no unit file exists. The design says only "disables, stops and removes it"; a missing unit makes `disable` fail, which would turn a repeat uninstall into an error.
+- The README "If the daemon is not running" sentence sits in the Install section and still carried the pre-Phase-3 text, so it was updated with the install steps. The rest of README, `plugin/README.md` (`systemctl --user enable --now lokr-daemon`) and `plugin/skills/status/SKILL.md` (old not-running text) are left for Phase 8.
+
+### Tradeoffs
+- `install` does not restart an already-running daemon whose unit changed: `enable --now` is the design's command and a restart drops every cached key. `otto install` is the path that restarts.
+- `status` reads the unit state with `is-active` (one word) rather than `show` properties: that is all the design asks for.
+
+### Open questions
+- None.

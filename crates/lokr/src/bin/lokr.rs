@@ -9,6 +9,7 @@ use eyre::{Context, Result, bail};
 use lokr::client::{self, SocketTransport, Transport};
 use lokr::output::{self, Format};
 use lokr::password::{PasswordSource, StdinPasswords, TtyPasswords};
+use lokr::service;
 use lokr_core::Config;
 use lokr_core::identity::archive_identity;
 use lokr_ipc::{OpResult, Request, Response, StatusReport, WatchState, WatcherInfo};
@@ -100,6 +101,21 @@ enum Command {
         #[arg(long, value_enum, ignore_case = true)]
         format: Option<Format>,
     },
+    /// Manage the lokr-daemon systemd user unit
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum DaemonAction {
+    /// Write the unit for the lokr-daemon beside this lokr, then enable and start it
+    Install,
+    /// Disable and stop the unit, then remove it
+    Uninstall,
+    /// Show the unit state and whether the daemon's socket answers
+    Status,
 }
 
 impl Command {
@@ -114,6 +130,7 @@ impl Command {
             Command::Ls { .. } => "ls",
             Command::Get { .. } => "get",
             Command::Status { .. } => "status",
+            Command::Daemon { .. } => "daemon",
         }
     }
 }
@@ -149,6 +166,7 @@ fn run() -> Result<()> {
             cmd_unlock(&mut transport, passwords.as_mut(), archive)
         }
         Command::Status { format } => cmd_status(&mut transport()?, *format),
+        Command::Daemon { action } => cmd_daemon(action),
         Command::Ls { archive, format } => {
             let mut transport = transport()?;
             let mut passwords = password_source(cli.password_stdin)?;
@@ -192,8 +210,7 @@ fn run() -> Result<()> {
 }
 
 fn transport() -> Result<SocketTransport> {
-    let runtime_dir = lokr_core::runtime::runtime_dir()?;
-    Ok(SocketTransport::new(lokr_core::runtime::socket_path(&runtime_dir)))
+    Ok(SocketTransport::new(socket_path()?))
 }
 
 fn password_source(password_stdin: bool) -> Result<Box<dyn PasswordSource>> {
@@ -471,6 +488,45 @@ fn cmd_get(
         }
         other => bail!("unexpected response to get: {other:?}"),
     }
+}
+
+fn cmd_daemon(action: &DaemonAction) -> Result<()> {
+    let manager = service::SystemctlUser;
+    match action {
+        DaemonAction::Install => {
+            let lokr_exe = std::env::current_exe().context("cannot find the running lokr binary")?;
+            let unit = service::install(&unit_dir()?, &lokr_exe, &manager)?;
+            println!("installed {} and started lokr-daemon", unit.display());
+            Ok(())
+        }
+        DaemonAction::Uninstall => {
+            let unit = unit_dir()?.join(service::UNIT_NAME);
+            if service::uninstall(&unit_dir()?, &manager)? {
+                println!("removed {}", unit.display());
+            } else {
+                println!("lokr-daemon is not installed: no {}", unit.display());
+            }
+            Ok(())
+        }
+        DaemonAction::Status => {
+            let state = service::unit_status(&manager)?;
+            let socket = socket_path()?;
+            let answers = SocketTransport::new(socket.clone()).ensure_running().is_ok();
+            print!("{}", service::render_status(&state, &socket, answers));
+            Ok(())
+        }
+    }
+}
+
+/// `$XDG_CONFIG_HOME/systemd/user`, where a user unit lives.
+fn unit_dir() -> Result<PathBuf> {
+    let config = lokr_core::config::xdg_config_dir().ok_or_else(|| eyre::eyre!("cannot find the config dir"))?;
+    Ok(config.join("systemd").join("user"))
+}
+
+fn socket_path() -> Result<PathBuf> {
+    let runtime_dir = lokr_core::runtime::runtime_dir()?;
+    Ok(lokr_core::runtime::socket_path(&runtime_dir))
 }
 
 fn cmd_status(transport: &mut dyn Transport, format: Option<Format>) -> Result<()> {

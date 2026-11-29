@@ -15,7 +15,7 @@ use crate::password::PasswordSource;
 /// The error for a socket nobody answers on, naming the fix.
 pub fn no_daemon(socket: &Path) -> String {
     format!(
-        "no lokr daemon at {}; run systemctl --user start lokr-daemon",
+        "no lokr daemon at {}; run lokr daemon install, or systemctl --user start lokr-daemon",
         socket.display()
     )
 }
@@ -246,7 +246,7 @@ mod tests {
     fn the_no_daemon_message_names_the_socket_and_the_fix() {
         assert_eq!(
             no_daemon(Path::new("/run/user/1000/lokr/daemon.sock")),
-            "no lokr daemon at /run/user/1000/lokr/daemon.sock; run systemctl --user start lokr-daemon"
+            "no lokr daemon at /run/user/1000/lokr/daemon.sock; run lokr daemon install, or systemctl --user start lokr-daemon"
         );
     }
 
