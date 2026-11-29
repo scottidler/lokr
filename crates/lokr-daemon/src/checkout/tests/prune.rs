@@ -20,7 +20,7 @@ fn lost(names: &[&str]) -> BTreeSet<String> {
 
 /// Every file under `dir` with its bytes, for "the checkout survives unchanged".
 fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    tree::scan(dir)
+    tree::scan(dir, &BTreeMap::new())
         .unwrap()
         .into_iter()
         .map(|file| (file.name, fs::read(&file.path).unwrap()))
@@ -81,6 +81,7 @@ fn prune_removes_the_lost_names_with_the_edits() {
             written: 1,
             saved_as: Vec::new(),
             deleted: lost(&["d"]),
+            deleted_unknown: false,
             pruned: 1,
         }
     );
@@ -131,6 +132,7 @@ fn plain_checkin_keeps_the_deleted_names_and_lists_them() {
             written: 0,
             saved_as: Vec::new(),
             deleted: lost(&["a.txt", "d"]),
+            deleted_unknown: false,
             pruned: 0,
         }
     );
@@ -218,6 +220,73 @@ fn prune_refuses_after_lokr_unlinked_files_itself() {
         fs::read(manifest_path(checkouts.root(), &manifest.id)).unwrap(),
         manifest_before
     );
+}
+
+/// Staff-engineer audit, P2 (Phase 9): after keyless expiry removed the unchanged files itself, a
+/// plain checkin cannot tell lokr's removals from the user's deletions, so it names none (a
+/// `lokr rm` hint would remove files the user kept) and says why.
+#[test]
+fn a_plain_checkin_after_lokr_unlinked_files_names_no_deleted_files() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    let manifest = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let dir = checkouts.dir_of(&manifest.id);
+    fs::write(dir.join("a.txt"), b"edited").unwrap();
+    let settled = checkouts.settle(&manifest.id, None, SettleMode::Finish).unwrap();
+    assert_eq!(
+        settled,
+        Settled::WaitingForKey {
+            unsaved: 1,
+            unlinked: 1
+        }
+    );
+    assert!(!dir.join("d/b.txt").exists(), "lokr removed the unchanged file");
+
+    let settled = checkouts
+        .settle(&manifest.id, Some(&key()), SettleMode::Finish)
+        .unwrap();
+    assert!(
+        matches!(&settled, Settled::CheckedIn { written: 1, deleted, deleted_unknown: true, .. } if deleted.is_empty()),
+        "{settled:?}"
+    );
+    assert_eq!(names(&fx), ["a.txt", "d/b.txt"], "every entry survives");
+}
+
+/// Staff-engineer audit, P2 (Phase 9), won't fix: the manifest tracks files only, so an archived
+/// empty dir removed from the checkout is not lost and `checkin --prune` keeps it, the mirror of
+/// the Resolved Decision that an empty dir created in a checkout is not written back. A dir with
+/// files under it is still pruned with them (`prune_removes_the_lost_names_with_the_edits`).
+#[test]
+fn prune_keeps_an_archived_empty_dir_removed_from_the_checkout() {
+    let fx = Fixture::new();
+    add(
+        &fx.archive(),
+        &key(),
+        vec![NewEntry::Dir { name: "empty".into() }],
+        ClashRule::Replace,
+        &fx.locks(),
+        &WriteHooks::none(),
+    )
+    .unwrap();
+    let checkouts = fx.checkouts();
+    let manifest = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let dir = checkouts.dir_of(&manifest.id);
+    assert!(dir.join("empty").is_dir(), "the empty dir is extracted");
+    assert!(!manifest.entries.contains_key("empty"), "the manifest holds files only");
+    fs::remove_dir(dir.join("empty")).unwrap();
+
+    let settled = checkouts
+        .settle(&manifest.id, Some(&key()), SettleMode::FinishPruning)
+        .unwrap();
+    assert!(
+        matches!(&settled, Settled::CheckedIn { pruned: 0, deleted, .. } if deleted.is_empty()),
+        "{settled:?}"
+    );
+    assert_eq!(names(&fx), ["a.txt", "d/b.txt", "empty"]);
 }
 
 /// A prune with no key unlinks nothing (so a resend with the key can still prune) and waits.
@@ -370,6 +439,67 @@ fn a_retry_after_an_uncertain_prune_publish_checks_in() {
     assert_eq!(fx.contents()["a.txt"], sha(b"edited"));
 }
 
+/// Staff-engineer audit, P1 (Phase 9): a deletion-only prune whose publish could not be confirmed
+/// leaves nothing to write back or prune on the retry, and the retry must still confirm the
+/// archive's durability before it removes the checkout. A retry whose fsync fails again keeps
+/// the checkout; the next one confirms and checks in.
+#[test]
+fn a_deletion_only_retry_after_an_uncertain_prune_publish_confirms_durability_first() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts().with_seams(CheckoutSeams {
+        write: WriteHooks {
+            after_rename: Some(Box::new(|_: &Path| Err(io::Error::other("injected dir fsync")))),
+            ..WriteHooks::none()
+        },
+        ..CheckoutSeams::none()
+    });
+    let manifest = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let dir = checkouts.dir_of(&manifest.id);
+    fs::remove_file(dir.join("d/b.txt")).unwrap();
+    let err = checkouts
+        .settle(&manifest.id, Some(&key()), SettleMode::FinishPruning)
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("durability not confirmed"), "{err:#}");
+    assert_eq!(names(&fx), ["a.txt"], "the prune was published");
+
+    let syncs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&syncs);
+    let checkouts = fx.checkouts().with_seams(CheckoutSeams {
+        write: WriteHooks {
+            before_unchanged_sync: Some(Box::new(move |_: &Path| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(io::Error::other("injected fsync, again"))
+            })),
+            ..WriteHooks::none()
+        },
+        ..CheckoutSeams::none()
+    });
+    checkouts.recover().unwrap();
+    let settled = checkouts.settle(&manifest.id, Some(&key()), SettleMode::Finish);
+    assert_eq!(syncs.load(std::sync::atomic::Ordering::SeqCst), 1, "the retry fsynced");
+    let err = settled.unwrap_err();
+    assert!(format!("{err:#}").contains("durability not confirmed"), "{err:#}");
+    assert!(dir.join("a.txt").exists(), "the checkout is kept");
+    assert!(
+        checkouts.needs_key(&manifest.id, false).unwrap(),
+        "confirming the publish needs the key"
+    );
+
+    let checkouts = fx.checkouts();
+    checkouts.recover().unwrap();
+    let settled = checkouts
+        .settle(&manifest.id, Some(&key()), SettleMode::FinishPruning)
+        .unwrap();
+    assert!(
+        matches!(&settled, Settled::CheckedIn { pruned: 0, deleted, .. } if deleted.is_empty()),
+        "{settled:?}"
+    );
+    assert!(!dir.exists());
+    assert_eq!(names(&fx), ["a.txt"]);
+}
+
 /// Expiry and the shutdown save never prune, with the key cached.
 #[test]
 fn expiry_and_the_shutdown_save_never_prune() {
@@ -422,4 +552,52 @@ fn a_finished_checkout_remembers_its_archive() {
         checkouts.lookup(&manifest.id).unwrap(),
         Lookup::Finished { archive: fx.archive() }
     );
+}
+
+/// Staff-engineer audit, P1 (Phases 7/9): an entry named like a lokr helper file (`mv` to
+/// `report.lokr-lock`, a merge, another tool's archive) is extracted into the checkout, so the
+/// scan must see it. An untouched checkout loses nothing, prunes nothing, and checks in with the
+/// entries intact and the dir gone.
+#[test]
+fn an_entry_named_like_a_lokr_helper_is_not_lost_from_an_untouched_checkout() {
+    let fx = Fixture::new();
+    let helper_named = ["report.lokr-lock", "d/.c.txt.lokr-tmp-12", ".e.txt.lokr-del-7"];
+    add(
+        &fx.archive(),
+        &key(),
+        helper_named
+            .iter()
+            .map(|name| NewEntry::File {
+                name: name.to_string(),
+                source: EntrySource::Bytes(format!("kept: {name}").into_bytes()),
+            })
+            .collect(),
+        ClashRule::Replace,
+        &fx.locks(),
+        &WriteHooks::none(),
+    )
+    .unwrap();
+    let before = names(&fx);
+    let checkouts = fx.checkouts();
+    let manifest = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let dir = checkouts.dir_of(&manifest.id);
+    for name in helper_named {
+        assert!(dir.join(name).is_file(), "{name} extracted");
+    }
+    assert!(
+        !checkouts.needs_key(&manifest.id, true).unwrap(),
+        "nothing lost, nothing edited"
+    );
+
+    let settled = checkouts
+        .settle(&manifest.id, Some(&key()), SettleMode::FinishPruning)
+        .unwrap();
+    assert!(
+        matches!(&settled, Settled::CheckedIn { pruned: 0, deleted, .. } if deleted.is_empty()),
+        "{settled:?}"
+    );
+    assert_eq!(names(&fx), before, "every entry survives");
+    assert!(!dir.exists());
 }

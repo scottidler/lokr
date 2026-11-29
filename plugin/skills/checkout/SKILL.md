@@ -44,7 +44,7 @@ lokr checkin <ARCHIVE>
 ```
 
 - Takes the archive path or the checkout id. An existing file is read as the archive.
-- Unchanged files are removed. Edited and new files are written back. Deleted files stay in the archive by default: checkin lists them (a deleted directory stands for its subtree) and prints the `lokr rm <archive> <name>` line that removes them.
+- Unchanged files are removed. Edited and new files are written back. Deleted files stay in the archive by default: checkin lists them (a deleted directory stands for its subtree) and prints the `lokr rm <archive> <name>` line that removes them. If lokr itself removed unchanged files from the checkout (keyless expiry), checkin names none and says it cannot tell which files the user deleted; run `lokr ls` with the user to see what is left. Only files are tracked: an empty directory removed from the checkout stays in the archive, even with `--prune`.
 - If the archive entry also changed since checkout, both are kept and the edit is saved as `<stem>.lokr-<8 hex><.ext>`; the output says so.
 - Output: `checked in <id>: N file(s) written back`.
 

@@ -240,6 +240,7 @@ mod tests {
                 saved_as: Vec::new(),
                 deleted: vec!["one.log".into()],
                 deleted_more: 0,
+                deleted_unknown: false,
                 pruned: 1,
             },
         }

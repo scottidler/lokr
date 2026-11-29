@@ -76,11 +76,14 @@ pub enum SettleMode {
 pub enum Settled {
     /// Written back (`written` files) and removed. `deleted` is what the checkout lost (a gone
     /// directory stands for its subtree); `pruned` counts the archive entries
-    /// [`SettleMode::FinishPruning`] removed for them, and is 0 otherwise.
+    /// [`SettleMode::FinishPruning`] removed for them, and is 0 otherwise. `deleted_unknown`: files
+    /// were missing, but lokr had removed unchanged files from the checkout itself, so it cannot
+    /// tell the user's deletions from its own; `deleted` is then empty rather than a guess.
     CheckedIn {
         written: u32,
         saved_as: Vec<SavedAs>,
         deleted: BTreeSet<String>,
+        deleted_unknown: bool,
         pruned: usize,
     },
     /// No key and unsaved files: `unlinked` unchanged files removed, `unsaved` kept.
@@ -394,6 +397,7 @@ impl Checkouts {
                 entries: extracted.files,
                 archive_stamp: Some(extracted.stamp),
                 lokr_unlinked: false,
+                publish_unconfirmed: false,
             };
             manifest.save(&self.root)?;
             Ok(manifest)
@@ -535,7 +539,7 @@ impl Checkouts {
         let Some(saved) = self.state()?.live.get(id).map(|t| t.manifest.entries.clone()) else {
             return Ok(false);
         };
-        Ok(match tree::scan(&self.dir_of(id)) {
+        Ok(match tree::scan(&self.dir_of(id), &saved) {
             Ok(files) => !tree::unsaved(&files, &saved).is_empty(),
             Err(e) => {
                 log::warn!("has_unsaved: checkout {id}: {e:#}");
@@ -544,15 +548,15 @@ impl Checkouts {
         })
     }
 
-    /// Whether `checkin` of checkout `id` needs a key: it holds edited or new files, or `prune` is
-    /// set and it lost files. A prune that would be refused ([`check_prunable`]) is refused here,
+    /// Whether `checkin` of checkout `id` needs a key: it holds edited or new files, an earlier
+    /// write-back's durability is not confirmed yet, or `prune` is set and it lost files. A prune that would be refused ([`check_prunable`]) is refused here,
     /// before any password is asked for. An unreadable checkout needs a key.
     pub fn needs_key(&self, id: &str, prune: bool) -> Result<bool> {
         let Some(manifest) = self.state()?.live.get(id).map(|t| t.manifest.clone()) else {
             return Ok(false);
         };
         let dir = self.dir_of(id);
-        let files = match tree::scan(&dir) {
+        let files = match tree::scan(&dir, &manifest.entries) {
             Ok(files) => files,
             Err(e) => {
                 log::warn!("needs_key: checkout {id}: {e:#}");
@@ -563,7 +567,7 @@ impl Checkouts {
             check_prunable(&manifest)?;
             return Ok(true);
         }
-        Ok(!tree::unsaved(&files, &manifest.entries).is_empty())
+        Ok(manifest.publish_unconfirmed || !tree::unsaved(&files, &manifest.entries).is_empty())
     }
 
     /// Ids of the live checkouts of `archive` (an archive identity), sorted.
@@ -634,18 +638,28 @@ impl Checkouts {
         let mut written = 0u32;
         let mut saved_as = Vec::new();
         let mut deleted = BTreeSet::new();
+        let mut deleted_unknown = false;
         let mut pruned = 0usize;
         for round in 1..=SETTLE_ROUNDS {
-            let files = tree::scan(&dir)?;
+            let files = tree::scan(&dir, &manifest.entries)?;
             let prune = if round == 1 {
                 deleted = tree::lost(&dir, &files, &manifest.entries)?;
-                match mode {
+                let prune = match mode {
                     SettleMode::FinishPruning if !deleted.is_empty() => Some(Prune {
                         names: deleted.clone(),
                         at_checkout: check_prunable(&manifest)?,
                     }),
                     _ => None,
+                };
+                if manifest.lokr_unlinked && !deleted.is_empty() {
+                    log::info!(
+                        "settle: checkout {id} misses {} names, but lokr removed files from it itself; naming none",
+                        deleted.len()
+                    );
+                    deleted.clear();
+                    deleted_unknown = true;
                 }
+                prune
             } else {
                 None
             };
@@ -658,7 +672,7 @@ impl Checkouts {
                     sha256: file.sha256,
                 })
                 .collect();
-            if !unsaved.is_empty() || prune.is_some() {
+            if !unsaved.is_empty() || prune.is_some() || manifest.publish_unconfirmed {
                 let Some(key) = key else {
                     let unlinked = match mode {
                         SettleMode::Finish => {
@@ -688,9 +702,11 @@ impl Checkouts {
                     manifest.entries.retain(|name, _| !prune.covers(name));
                 }
                 if let Some(Publish::PublishedUncertain { error }) = &report.publish {
+                    manifest.publish_unconfirmed = true;
                     self.save_manifest(id, &manifest)?;
                     bail!("archive written, durability not confirmed: {error}; checkout {id} is kept");
                 }
+                manifest.publish_unconfirmed = false;
                 for item in report.items {
                     match &item.action {
                         WriteBackAction::AlreadyThere { .. } => {}
@@ -727,6 +743,7 @@ impl Checkouts {
                     written,
                     saved_as,
                     deleted,
+                    deleted_unknown,
                     pruned,
                 });
             }

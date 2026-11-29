@@ -404,7 +404,7 @@ fn checkin(daemon: &Daemon, id_or_archive: &str, prune: bool) -> Result<Response
     let archive = match daemon.checkouts.lookup(id)? {
         Lookup::Live { archive } => archive,
         Lookup::Finished { archive } if !prune => {
-            return Ok(checked_in(id, &archive, 0, Vec::new(), &BTreeSet::new(), 0));
+            return Ok(checked_in(id, &archive, 0, Vec::new(), &BTreeSet::new(), false, 0));
         }
         Lookup::Finished { .. } => bail!("checkout {id} is already checked in; pruned nothing"),
         Lookup::Unknown => bail!("no checkout {id}"),
@@ -433,9 +433,18 @@ fn checkin(daemon: &Daemon, id_or_archive: &str, prune: bool) -> Result<Response
             written,
             saved_as,
             deleted,
+            deleted_unknown,
             pruned,
-        } => Ok(checked_in(id, &archive, written, saved_as, &deleted, pruned)),
-        Settled::Gone if !prune => Ok(checked_in(id, &archive, 0, Vec::new(), &BTreeSet::new(), 0)),
+        } => Ok(checked_in(
+            id,
+            &archive,
+            written,
+            saved_as,
+            &deleted,
+            deleted_unknown,
+            pruned,
+        )),
+        Settled::Gone if !prune => Ok(checked_in(id, &archive, 0, Vec::new(), &BTreeSet::new(), false, 0)),
         Settled::Gone => bail!("checkout {id} is already checked in; pruned nothing"),
         Settled::WaitingForKey { .. } => Ok(need_password(!archive.exists())),
         Settled::Saved { .. } => bail!("checkout {id} was saved, not checked in"),
@@ -450,6 +459,7 @@ fn checked_in(
     written: u32,
     saved_as: Vec<SavedAs>,
     deleted: &BTreeSet<String>,
+    deleted_unknown: bool,
     pruned: usize,
 ) -> Response {
     let (deleted, deleted_more) = preview(deleted, NAME_PREVIEW_BYTES);
@@ -461,6 +471,7 @@ fn checked_in(
             saved_as,
             deleted,
             deleted_more,
+            deleted_unknown,
             pruned: u64::try_from(pruned).unwrap_or(u64::MAX),
         },
     }
@@ -928,9 +939,12 @@ fn passwd(daemon: &Daemon, archive: &str, new_password: &str) -> Result<Response
 /// After `passwd`'s publish, under the archive lock: the new key replaces this archive's key, and
 /// only this archive's. A publish whose durability is not confirmed caches neither key, since
 /// either archive may be the one on disk after a crash. A `lock` that ran during the rekey stands:
-/// the new key is not cached.
+/// the new key is not cached. Whatever the outcome, the identity's key version moves first
+/// ([`KeyStore::rekeyed`]), so an unlock or a probe that checked a password against the old
+/// archive does not cache it.
 fn cache_new_key(daemon: &Daemon, identity: &Path, new_password: &str, publish: &Publish) -> Result<()> {
     let mut store = lock_keys(&daemon.keys)?;
+    store.rekeyed(identity);
     match publish {
         Publish::Published if store.is_locked(identity) => {
             log::info!(

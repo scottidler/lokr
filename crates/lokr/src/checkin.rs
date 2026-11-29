@@ -1,7 +1,10 @@
 //! `lokr checkin`'s stdout: `checked in <id>: N files written back`, a line per file kept both
 //! ways, then what the checkout lost. With `--prune`: `<archive>: pruned N` and the deleted names.
 //! Without it, when the checkout lost files: `N deleted in the checkout are still in the archive:`,
-//! the names, and the `lokr rm` line that removes them. Names are escaped as `rm` escapes them.
+//! the names, and the `lokr rm` line that removes them. When lokr had removed unchanged files
+//! from the checkout itself, it cannot tell the user's deletions from its own: it names none and
+//! says so, so no `lokr rm` line ever names a file the user kept. Names are escaped as `rm`
+//! escapes them.
 
 use lokr_ipc::SavedAs;
 
@@ -17,6 +20,7 @@ pub struct CheckedIn<'a> {
     pub saved_as: &'a [SavedAs],
     pub deleted: &'a [String],
     pub deleted_more: u64,
+    pub deleted_unknown: bool,
     pub pruned: u64,
 }
 
@@ -32,6 +36,12 @@ pub fn render(checked_in: &CheckedIn<'_>, prune: bool) -> String {
         out.push_str(&format!(
             "  {} changed in the archive since checkout; your version is saved as {}\n",
             kept.name, kept.saved_as
+        ));
+    }
+    if checked_in.deleted_unknown {
+        out.push_str(&format!(
+            "lokr removed unchanged files from this checkout itself, so it cannot tell which files you deleted; they are still in the archive (lokr ls {})\n",
+            shell_word(checked_in.archive)
         ));
     }
     let lost = u64::try_from(checked_in.deleted.len())
@@ -100,6 +110,7 @@ mod tests {
             saved_as: &[],
             deleted,
             deleted_more,
+            deleted_unknown: false,
             pruned,
         }
     }
@@ -113,6 +124,21 @@ mod tests {
         assert_eq!(
             render(&checked_in(&[], 0, 0), true),
             "checked in a1b2c3d4: 1 file written back\n"
+        );
+    }
+
+    /// Staff-engineer audit, P2: lokr removed files from the checkout itself, so no names and no
+    /// `lokr rm` line, and the reason instead.
+    #[test]
+    fn deletions_lokr_cannot_tell_apart_name_nothing_and_say_why() {
+        let checked_in = CheckedIn {
+            deleted_unknown: true,
+            ..checked_in(&[], 0, 0)
+        };
+        assert_eq!(
+            render(&checked_in, false),
+            "checked in a1b2c3d4: 1 file written back\n\
+             lokr removed unchanged files from this checkout itself, so it cannot tell which files you deleted; they are still in the archive (lokr ls ~/box.7z)\n"
         );
     }
 

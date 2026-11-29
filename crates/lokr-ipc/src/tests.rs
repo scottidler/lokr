@@ -117,6 +117,7 @@ fn every_response_round_trips() {
             }],
             deleted: vec!["d".into(), "one.log".into()],
             deleted_more: 3,
+            deleted_unknown: true,
             pruned: 4,
         },
     });

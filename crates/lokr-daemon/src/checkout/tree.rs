@@ -24,18 +24,26 @@ pub struct CheckoutFile {
 }
 
 /// Every regular file under `dir`, sorted by name. Symlinks, FIFOs, sockets and devices are not
-/// archive content: they are logged and skipped (never followed). lokr's own helper files
-/// ([`names::is_lokr_internal`]: the lock, temp archive and delete staging files a write to an
-/// archive inside the checkout leaves beside it) are skipped too. A name that cannot be an entry
-/// name (not UTF-8, a backslash) is an error, so it is never silently dropped.
-pub fn scan(dir: &Path) -> Result<Vec<CheckoutFile>> {
+/// archive content: they are logged and skipped (never followed). A file named like one of lokr's
+/// own helper files ([`names::is_lokr_internal`]: the temp archive and delete staging files a
+/// write to an archive inside the checkout leaves beside it, a legacy lock sidecar) is skipped
+/// unless `archived` holds its name: then it is an entry the checkout extracted (an archive can
+/// hold such a name, from `mv`, `merge` or another tool), and scanning it is what keeps
+/// [`lost`] from counting it as deleted. A name that cannot be an entry name (not UTF-8, a
+/// backslash) is an error, so it is never silently dropped.
+pub fn scan(dir: &Path, archived: &BTreeMap<String, Sha256Digest>) -> Result<Vec<CheckoutFile>> {
     let mut files = Vec::new();
-    walk(dir, dir, &mut files)?;
+    walk(dir, dir, archived, &mut files)?;
     files.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(files)
 }
 
-fn walk(root: &Path, dir: &Path, files: &mut Vec<CheckoutFile>) -> Result<()> {
+fn walk(
+    root: &Path,
+    dir: &Path,
+    archived: &BTreeMap<String, Sha256Digest>,
+    files: &mut Vec<CheckoutFile>,
+) -> Result<()> {
     for entry in fs::read_dir(dir).with_context(|| format!("cannot list {}", dir.display()))? {
         let entry = entry.with_context(|| format!("cannot list {}", dir.display()))?;
         let path = entry.path();
@@ -43,8 +51,8 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<CheckoutFile>) -> Result<()> {
             .file_type()
             .with_context(|| format!("cannot stat {}", path.display()))?;
         if file_type.is_dir() {
-            walk(root, &path, files)?;
-        } else if names::is_lokr_internal(&path) {
+            walk(root, &path, archived, files)?;
+        } else if names::is_lokr_internal(&path) && !is_archived(root, &path, archived) {
             log::debug!("scan: {} is a lokr helper file; it is not written back", path.display());
         } else if file_type.is_file() {
             let name = entry_name(root, &path)?;
@@ -61,6 +69,14 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<CheckoutFile>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `path` under `root` is the file of an entry `archived` holds.
+fn is_archived(root: &Path, path: &Path, archived: &BTreeMap<String, Sha256Digest>) -> bool {
+    path.strip_prefix(root)
+        .ok()
+        .and_then(Path::to_str)
+        .is_some_and(|name| archived.contains_key(name))
 }
 
 fn entry_name(root: &Path, path: &Path) -> Result<String> {
@@ -118,7 +134,7 @@ pub fn lost(dir: &Path, files: &[CheckoutFile], saved: &BTreeMap<String, Sha256D
 /// meanwhile is never the file removed. Returns how many were unlinked.
 pub fn unlink_saved(dir: &Path, saved: &BTreeMap<String, Sha256Digest>) -> Result<usize> {
     let mut unlinked = 0;
-    for file in scan(dir)? {
+    for file in scan(dir, saved)? {
         let Some(archived) = saved.get(&file.name) else {
             continue;
         };
@@ -233,7 +249,7 @@ mod tests {
             ("x/y/w.txt", b"w"),
             ("one.log", b"log"),
         ]);
-        let files = scan(&root).unwrap();
+        let files = scan(&root, &BTreeMap::new()).unwrap();
         let lost: Vec<String> = lost(&root, &files, &saved).unwrap().into_iter().collect();
         assert_eq!(lost, ["d/gone.txt", "one.log", "x"]);
         drop(dir);
@@ -244,7 +260,7 @@ mod tests {
         let (dir, root) = tree();
         fs::write(root.join("new.txt"), b"new").unwrap();
         let saved = saved(&[("a.txt", b"edited at checkout time"), ("d/b.txt", b"bravo")]);
-        let files = scan(&root).unwrap();
+        let files = scan(&root, &BTreeMap::new()).unwrap();
         assert!(lost(&root, &files, &saved).unwrap().is_empty());
         drop(dir);
     }
@@ -254,7 +270,7 @@ mod tests {
         let (dir, root) = tree();
         fs::write(root.join("x"), b"now a file").unwrap();
         let saved = saved(&[("x/y.txt", b"y")]);
-        let files = scan(&root).unwrap();
+        let files = scan(&root, &BTreeMap::new()).unwrap();
         let lost: Vec<String> = lost(&root, &files, &saved).unwrap().into_iter().collect();
         assert_eq!(lost, ["x/y.txt"]);
         drop(dir);
@@ -264,7 +280,7 @@ mod tests {
     fn scan_lists_regular_files_with_digests_and_skips_symlinks() {
         let (dir, root) = tree();
         std::os::unix::fs::symlink(root.join("a.txt"), root.join("link")).unwrap();
-        let files = scan(&root).unwrap();
+        let files = scan(&root, &BTreeMap::new()).unwrap();
         let names: Vec<_> = files.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, vec!["a.txt", "d/b.txt"]);
         assert_eq!(files[1].sha256, Sha256Digest::of(b"bravo"));
@@ -275,7 +291,7 @@ mod tests {
     fn scan_refuses_a_name_that_cannot_be_an_entry() {
         let (dir, root) = tree();
         fs::write(root.join("back\\slash"), b"x").unwrap();
-        let err = scan(&root).unwrap_err();
+        let err = scan(&root, &BTreeMap::new()).unwrap_err();
         assert!(format!("{err:#}").contains("cannot be written back"), "{err:#}");
         drop(dir);
     }
@@ -286,8 +302,34 @@ mod tests {
         for helper in ["inner.7z.lokr-lock", ".inner.7z.lokr-tmp-42", "d/.b.txt.lokr-del-7"] {
             fs::write(root.join(helper), b"").unwrap();
         }
-        let names: Vec<_> = scan(&root).unwrap().into_iter().map(|f| f.name).collect();
+        let names: Vec<_> = scan(&root, &BTreeMap::new())
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
         assert_eq!(names, vec!["a.txt", "d/b.txt"]);
+        drop(dir);
+    }
+
+    /// Staff-engineer audit, P1: a helper-named file the archive holds is an extracted entry, so
+    /// the scan lists it and `lost` does not count it as deleted. Other helper names stay skipped.
+    #[test]
+    fn scan_lists_a_helper_named_file_the_archive_holds() {
+        let (dir, root) = tree();
+        fs::write(root.join("report.lokr-lock"), b"quarterly").unwrap();
+        fs::write(root.join("d/.b.txt.lokr-del-7"), b"").unwrap();
+        let archived = saved(&[
+            ("a.txt", b"alpha"),
+            ("d/b.txt", b"bravo"),
+            ("report.lokr-lock", b"quarterly"),
+        ]);
+        let files = scan(&root, &archived).unwrap();
+        let names: Vec<_> = files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["a.txt", "d/b.txt", "report.lokr-lock"]);
+        assert!(lost(&root, &files, &archived).unwrap().is_empty());
+        assert_eq!(unlink_saved(&root, &archived).unwrap(), 3);
+        assert!(!root.join("report.lokr-lock").exists());
+        assert!(root.join("d/.b.txt.lokr-del-7").exists(), "not archived: skipped");
         drop(dir);
     }
 
@@ -318,7 +360,7 @@ mod tests {
     fn unsaved_is_edited_or_new() {
         let (dir, root) = tree();
         fs::write(root.join("new.txt"), b"new").unwrap();
-        let files = scan(&root).unwrap();
+        let files = scan(&root, &BTreeMap::new()).unwrap();
         let got: Vec<_> = unsaved(&files, &saved(&[("a.txt", b"alpha"), ("d/b.txt", b"old")]))
             .into_iter()
             .map(|f| f.name.clone())

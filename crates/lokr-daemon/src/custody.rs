@@ -47,15 +47,60 @@ pub fn identity_of(archive: &str) -> Result<PathBuf> {
 /// A missing archive caches the password as the key it will be created with. A wrong password,
 /// or a password whose pages cannot be locked, caches nothing. A cached key clears the identity's
 /// `lokr lock` mark: unlock is the only thing that does.
+///
+/// The password is cached only if the identity's key version (see [`KeyStore`]) is the one read
+/// before the check. A `passwd` that published in between moved it: the password is checked
+/// again, against the archive now on disk, so the old password is refused rather than cached
+/// over the new key.
 pub fn unlock(keys: &Mutex<KeyStore>, identity: &Path, password: &str) -> Result<()> {
+    unlock_with(keys, identity, password, &|| {})
+}
+
+/// [`unlock`], with `before_insert` run after the password was checked and before it is cached:
+/// the point a test holds an unlock at while a `passwd` runs.
+pub(crate) fn unlock_with(
+    keys: &Mutex<KeyStore>,
+    identity: &Path,
+    password: &str,
+    before_insert: &dyn Fn(),
+) -> Result<()> {
     log::debug!("unlock: {}", identity.display());
     let key = ArchiveKey::new(password)?;
+    for attempt in 1..=CHECK_ATTEMPTS {
+        let version = lock_keys(keys)?.key_version(identity);
+        check_password(identity, &key)?;
+        before_insert();
+        let mut store = lock_keys(keys)?;
+        if store.key_version(identity) != version {
+            log::info!(
+                "unlock: the key of {} changed during the check (attempt {attempt}); checking again",
+                identity.display()
+            );
+            continue;
+        }
+        store.insert(identity.to_path_buf(), password)?;
+        store.clear_lock_mark(identity);
+        log::info!("unlock: {} unlocked", identity.display());
+        return Ok(());
+    }
+    bail!(
+        "the key of {} kept changing while it was checked; run lokr unlock {} again",
+        shown(identity),
+        shown(identity)
+    )
+}
+
+/// How many times an unlock whose check a key change overtook checks again before it fails.
+const CHECK_ATTEMPTS: usize = 3;
+
+/// [`unlock`]'s check of `key` against the archive at `identity` as it is on disk now.
+fn check_password(identity: &Path, key: &ArchiveKey) -> Result<()> {
     match fs::symlink_metadata(identity) {
         Ok(_) => match engine::protection(identity)? {
             Protection::HeaderEncrypted => {
-                engine::open(identity, &key)?;
+                engine::open(identity, key)?;
             }
-            Protection::BlocksEncrypted => engine::check_block_password(identity, &key)?,
+            Protection::BlocksEncrypted => engine::check_block_password(identity, key)?,
             Protection::Plaintext => bail!("{} is not encrypted: it needs no password", shown(identity)),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -63,10 +108,6 @@ pub fn unlock(keys: &Mutex<KeyStore>, identity: &Path, password: &str) -> Result
         }
         Err(e) => return Err(e).with_context(|| format!("cannot stat {}", identity.display())),
     }
-    let mut store = lock_keys(keys)?;
-    store.insert(identity.to_path_buf(), password)?;
-    store.clear_lock_mark(identity);
-    log::info!("unlock: {} unlocked", identity.display());
     Ok(())
 }
 
@@ -83,10 +124,12 @@ pub fn resolve_key(keys: &Mutex<KeyStore>, identity: &Path) -> Result<KeyResolut
 }
 
 /// [`resolve_key`], with `before_insert` run after a probe opened the archive and before its key
-/// is inserted: the point a test holds a probe at while a `lock` runs. The probe runs without the
-/// mutex; its key is inserted only if, under the mutex, the identity is unmarked and the lock
-/// generation is the one read before probing. A changed generation with no mark is retried from
-/// the top, since the lock may have dropped the key the probe used.
+/// is inserted: the point a test holds a probe at while a `lock` or a `passwd` runs. The probe
+/// runs without the mutex; its key is inserted only if, under the mutex, the identity is unmarked
+/// and both the lock generation and the identity's key version are the ones read before probing.
+/// A change with no mark is retried from the top: a lock may have dropped the key the probe used,
+/// and a `passwd` may have replaced the archive it opened (its new key is then cached, and the
+/// retry returns it).
 pub(crate) fn resolve_key_with(
     keys: &Mutex<KeyStore>,
     identity: &Path,
@@ -109,13 +152,17 @@ pub(crate) fn resolve_key_with(
             log::debug!("resolve_key: {} has a plaintext header; no probing", identity.display());
             return Ok(KeyResolution::NeedPassword { create: false });
         }
-        let (candidates, generation) = {
+        let (candidates, generation, version) = {
             let store = lock_keys(keys)?;
             if store.is_locked(identity) {
                 log::debug!("resolve_key: {} is locked; no probing", identity.display());
                 return Ok(KeyResolution::NeedPassword { create: false });
             }
-            (store.distinct_passwords()?, store.generation())
+            (
+                store.distinct_passwords()?,
+                store.generation(),
+                store.key_version(identity),
+            )
         };
         log::debug!(
             "resolve_key: probing {} with {} cached keys (attempt {attempt}, generation {generation})",
@@ -135,9 +182,9 @@ pub(crate) fn resolve_key_with(
                         );
                         return Ok(KeyResolution::NeedPassword { create: false });
                     }
-                    if store.generation() != generation {
+                    if store.generation() != generation || store.key_version(identity) != version {
                         log::debug!(
-                            "resolve_key: a lock ran during the probe of {}; probing again",
+                            "resolve_key: a lock or a key change ran during the probe of {}; probing again",
                             identity.display()
                         );
                         continue 'attempt;

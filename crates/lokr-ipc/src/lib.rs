@@ -255,6 +255,10 @@ pub enum OpResult {
         deleted: Vec<String>,
         /// Deleted names past the cap, not listed.
         deleted_more: u64,
+        /// Files were missing from the checkout, but lokr had removed unchanged files from it
+        /// itself (keyless expiry), so it cannot tell which the user deleted: `deleted` is empty
+        /// rather than naming files the user kept.
+        deleted_unknown: bool,
         /// Archive entries `prune` removed: the deleted files, and each deleted directory's
         /// entries.
         pruned: u64,

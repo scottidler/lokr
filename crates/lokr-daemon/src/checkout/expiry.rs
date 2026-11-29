@@ -87,12 +87,18 @@ fn expire_once(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) -> Resul
             written,
             saved_as,
             deleted,
+            deleted_unknown,
             ..
         } => {
             log::info!(
-                "expire: checkout {id} done, {written} files written back, {} kept both, {} deleted in the checkout kept in the archive",
+                "expire: checkout {id} done, {written} files written back, {} kept both, {} deleted in the checkout kept in the archive{}",
                 saved_as.len(),
-                deleted.len()
+                deleted.len(),
+                if deleted_unknown {
+                    " (lokr removed files from it itself, so it named none)"
+                } else {
+                    ""
+                }
             );
             Ok(Attempt::Done)
         }

@@ -382,8 +382,12 @@ fn rescan_offers_files_that_had_no_event() {
     assert_eq!(fx.archived().len(), 1);
 }
 
+/// Inverted by the staff-engineer audit (was `no_key_holds_the_batch_until_a_flush`, which
+/// asserted that a key cached without a flush left the batch held): a held batch now also retries
+/// when the archive's key changes, so a key `passwd` caches releases it without an unlock. With
+/// no change it stays held.
 #[test]
-fn no_key_holds_the_batch_until_a_flush() {
+fn no_key_holds_the_batch_until_the_key_changes() {
     let fx = Fixture::new();
     let keys = Arc::new(Mutex::new(KeyStore::default()));
     let mut worker = fx.worker(&["*.pdf"], &keys);
@@ -393,11 +397,9 @@ fn no_key_holds_the_batch_until_a_flush() {
     assert!(a.exists() && !fx.dir().join("box.7z").exists());
     assert_eq!(worker.held, BTreeSet::from([a.clone()]));
     assert_eq!(worker.pending.len(), 1, "the held batch stays pending");
-    keys.lock().unwrap().insert(fx.dir().join("box.7z"), PW).unwrap();
-    // Still held: nothing retries a held batch but a flush or a new file.
     worker.tick(later() + DEBOUNCE);
-    assert!(a.exists());
-    worker.flush();
+    assert!(a.exists(), "no retry while nothing changed");
+    keys.lock().unwrap().insert(fx.dir().join("box.7z"), PW).unwrap();
     worker.tick(later() + DEBOUNCE * 2);
     assert!(!a.exists());
     assert_eq!(fx.archived().len(), 1);
@@ -620,4 +622,50 @@ fn a_re_downloaded_file_with_new_bytes_is_kept_both() {
             (kept_as, Sha256Digest::of(b"december")),
         ])
     );
+}
+
+/// Staff-engineer audit, P1 (Phase 8): a batch whose `add` failed because the cached key was
+/// replaced under it (`passwd` rekeyed the archive after the batch resolved the old key) is held,
+/// and the new key that `passwd` caches releases it: the next tick retries with the new key, with
+/// no new file and no unlock.
+#[test]
+fn a_batch_that_failed_with_a_replaced_key_retries_when_the_key_changes() {
+    const NEW_PW: &str = "watch-test-new-password";
+    let fx = Fixture::new();
+    let box_7z = fx.dir().join("box.7z");
+    let new_key = ArchiveKey::new(NEW_PW).unwrap();
+    engine::add(
+        &box_7z,
+        &new_key,
+        vec![engine::NewEntry::File {
+            name: "old.pdf".into(),
+            source: engine::EntrySource::Bytes(b"from before".to_vec()),
+        }],
+        engine::ClashRule::Replace,
+        &engine::LockDir::new(fx.root()),
+        &engine::WriteHooks::none(),
+    )
+    .unwrap();
+    // The cache still holds the old password: the archive was rekeyed under the watcher.
+    let keys = unlocked_keys(&box_7z);
+    let mut worker = fx.worker(&["*.pdf"], &keys);
+    let a = fx.write("a.pdf", b"alpha");
+    worker.on_event(closed(&a));
+    worker.tick(later());
+    assert!(a.exists(), "the add with the old key failed");
+    assert_eq!(worker.held, BTreeSet::from([a.clone()]));
+    worker.tick(later() + DEBOUNCE);
+    assert!(a.exists(), "no retry while the key is the same");
+
+    keys.lock().unwrap().insert(box_7z.clone(), NEW_PW).unwrap();
+    worker.tick(later() + DEBOUNCE * 2);
+    assert!(!a.exists(), "the held batch was not retried with the new key");
+    let names: Vec<String> = engine::open(&box_7z, &new_key)
+        .unwrap()
+        .entries()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(worker.current_state(), WatchState::Watching { pending: 0 });
 }

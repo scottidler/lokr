@@ -457,6 +457,7 @@ fn cmd_checkin(
             saved_as,
             deleted,
             deleted_more,
+            deleted_unknown,
             pruned,
         } => {
             let archive = shown(&archive);
@@ -467,6 +468,7 @@ fn cmd_checkin(
                 saved_as: &saved_as,
                 deleted: &deleted,
                 deleted_more,
+                deleted_unknown,
                 pruned,
             };
             print!("{}", lokr::checkin::render(&checked_in, prune));

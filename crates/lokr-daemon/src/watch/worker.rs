@@ -32,8 +32,12 @@ pub(super) struct Worker {
     pub(super) pending: Pending,
     /// The batch last held for want of a key, or whose `add` failed. Its files stay pending, so
     /// `lokr status` counts them. It is not retried, nor warned about again, until a new file
-    /// joins it or the archive is unlocked, so a failing batch never retries in a loop.
+    /// joins it, the archive is unlocked, or the archive's key changes (`passwd` caching the new
+    /// key after the batch failed with the old one), so a failing batch never retries in a loop.
     pub(super) held: BTreeSet<PathBuf>,
+    /// The archive's key version ([`KeyStore::key_version`]) when [`Worker::held`] was held;
+    /// `None` when it could not be read.
+    held_version: Option<u64>,
     /// Why the last key resolution failed, when it failed for a reason other than a missing key.
     /// Cleared by the next resolution that gets a key or finds none, and by an unlock.
     pub(super) key_error: Option<String>,
@@ -59,6 +63,7 @@ impl Worker {
             tick: spec.tick(),
             spec,
             held: BTreeSet::new(),
+            held_version: None,
             key_error: None,
             state,
             keys,
@@ -223,16 +228,41 @@ impl Worker {
         let spec = &self.spec;
         self.pending.refresh(now, |path| spec.snapshot(path));
         let ready = self.pending.ready(now);
-        if ready.is_empty() || ready.is_subset(&self.held) {
+        if ready.is_empty() {
             return;
         }
+        if ready.is_subset(&self.held) {
+            if self.key_version() == self.held_version {
+                return;
+            }
+            log::info!(
+                "watch {}: the key of {} changed; retrying the held batch",
+                self.dir(),
+                self.spec.archive.display()
+            );
+        }
         self.archive_batch(ready);
+    }
+
+    /// The archive's key version, or `None` when the key store cannot be read.
+    fn key_version(&self) -> Option<u64> {
+        custody::lock_keys(&self.keys)
+            .ok()
+            .map(|keys| keys.key_version(&self.spec.archive))
+    }
+
+    /// Hold `batch` against the key version read after its key resolution.
+    fn hold(&mut self, batch: BTreeSet<PathBuf>, version: Option<u64>) {
+        self.held = batch;
+        self.held_version = version;
     }
 
     /// Archive one ready batch with one `add`, or hold it until the archive is unlocked.
     pub(super) fn archive_batch(&mut self, batch: BTreeSet<PathBuf>) {
         let archive = self.spec.archive.clone();
-        let key = match custody::resolve_key(&self.keys, &archive) {
+        let resolved = custody::resolve_key(&self.keys, &archive);
+        let version = self.key_version();
+        let key = match resolved {
             Ok(KeyResolution::Ready(key)) => {
                 self.key_error = None;
                 key
@@ -246,7 +276,7 @@ impl Worker {
                     batch.len(),
                     archive.display()
                 );
-                self.held = batch;
+                self.hold(batch, version);
                 return;
             }
             Err(e) => {
@@ -257,7 +287,7 @@ impl Worker {
                     batch.len()
                 );
                 self.key_error = Some(format!("{e:#}"));
-                self.held = batch;
+                self.hold(batch, version);
                 return;
             }
         };
@@ -306,12 +336,12 @@ impl Worker {
             }
             Err(e) => {
                 log::error!(
-                    "watch {}: batch into {} failed: {e:#}; its {} files stay where they are, pending, until a new file or an unlock",
+                    "watch {}: batch into {} failed: {e:#}; its {} files stay where they are, pending, until a new file, an unlock or a key change",
                     self.dir(),
                     archive.display(),
                     batch.len()
                 );
-                self.held = batch;
+                self.hold(batch, version);
             }
         }
     }

@@ -77,6 +77,29 @@ fn lock_one_archive_leaves_its_siblings_unlocked() {
     drop(daemon);
 }
 
+/// Staff-engineer audit, coverage gap (Phase 6): the specified precondition, with nothing run
+/// against `a.7z` before the lock. `a.7z` has no cached key and its sibling `b.7z` shares its
+/// password; `lock a.7z` marks it, so the probe that would have opened it never runs.
+#[test]
+fn lock_of_an_uncached_archive_stops_a_sibling_probe() {
+    let env = Env::new();
+    let a = env.make_archive("a.7z", SHARED);
+    env.make_archive("b.7z", SHARED);
+    let daemon = env.start_daemon();
+    unlock(&env, "b.7z", SHARED);
+
+    assert_eq!(lock(&env, &["a.7z"]), format!("locked {}\n", env.shown(&a)));
+    let out = ls_without_password(&env, "a.7z");
+    assert_eq!(out.status.code(), Some(1), "ls a.7z: {}", text(&out.stdout));
+    assert_eq!(
+        text(&out.stderr),
+        format!("Error: --password-stdin: no password for {}\n", env.shown(&a))
+    );
+    let out = ls_without_password(&env, "b.7z");
+    assert!(out.status.success(), "ls b.7z: {}", text(&out.stderr));
+    drop(daemon);
+}
+
 fn write_watch_config(env: &Env, inbox: &Path) {
     let dir = env.root().join("config/lokr");
     fs::create_dir_all(&dir).expect("mkdir config");

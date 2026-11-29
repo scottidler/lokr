@@ -304,3 +304,32 @@ fn checkin_help_lists_prune() {
     assert!(help.contains("--prune"), "{help}");
     assert!(help.contains("changed since the"), "{help}");
 }
+
+/// Staff-engineer audit, P1 (Phases 7/9): `mv` can name an entry like a lokr helper file. The
+/// checkout extracts it and must also see it, so `checkin --prune` of an untouched checkout
+/// removes nothing.
+#[test]
+fn checkin_prune_keeps_an_entry_moved_to_a_lokr_helper_name() {
+    let env = Env::new();
+    let archive = make_box(&env);
+    let daemon = start(&env);
+    let out = env.lokr(
+        &["--password-stdin", "mv", "box.7z", "one.log", "report.lokr-lock"],
+        &stdin(),
+    );
+    assert!(out.status.success(), "mv: {}", text(&out.stderr));
+    let entries = archived(&archive);
+    assert!(entries.contains_key("report.lokr-lock"));
+    let dir = checkout(&env);
+    assert!(dir.join("report.lokr-lock").is_file());
+
+    let out = env.lokr(&["checkin", "--prune", "box.7z"], "");
+    assert!(out.status.success(), "checkin --prune: {}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        format!("checked in {}: 0 files written back\n", id_of(&dir))
+    );
+    assert_eq!(archived(&archive), entries, "every entry survives");
+    assert!(!dir.exists());
+    drop(daemon);
+}

@@ -42,7 +42,9 @@ Write a checkout back and remove it now, as expiry would.
 Takes the checkout id (8 hex digits) or the archive whose one checkout to check in. Unchanged
 files are removed; edited and new files are written back. A file deleted in the checkout stays
 in the archive: checkin lists it (a deleted directory stands for its subtree) and prints the
-`lokr rm` line that removes it.
+`lokr rm` line that removes it. When lokr itself removed unchanged files from the checkout
+(keyless expiry), it cannot tell those from yours, so it names none and says so. Only files are
+tracked: an empty directory removed from the checkout stays in the archive.
 
 --prune removes those files in the same write instead. It refuses, exits 1 and writes nothing
 back (`pruned nothing`) when the archive changed since the checkout or when lokr itself removed

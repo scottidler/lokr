@@ -159,6 +159,7 @@ fn live_of_lists_only_that_archives_checkouts() {
             written: 0,
             saved_as: Vec::new(),
             deleted: BTreeSet::new(),
+            deleted_unknown: false,
             pruned: 0,
         }
     );
@@ -688,6 +689,7 @@ fn settlement_unlinks_a_legacy_sidecar() {
             written: 0,
             saved_as: Vec::new(),
             deleted: BTreeSet::new(),
+            deleted_unknown: false,
             pruned: 0,
         }
     );
@@ -717,6 +719,7 @@ fn finish_writes_back_and_removes() {
             written: 2,
             saved_as: Vec::new(),
             deleted: ["d/b.txt".to_string()].into(),
+            deleted_unknown: false,
             pruned: 0,
         }
     );

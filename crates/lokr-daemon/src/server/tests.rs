@@ -363,6 +363,7 @@ async fn checkout_asks_for_a_password_then_extracts_and_checkin_removes_it() {
                 saved_as: Vec::new(),
                 deleted: Vec::new(),
                 deleted_more: 0,
+                deleted_unknown: false,
                 pruned: 0,
             }
         }
@@ -446,6 +447,7 @@ async fn a_cold_key_prune_by_archive_names_the_checkout_then_prunes_on_the_resen
                 saved_as: Vec::new(),
                 deleted: vec!["one.log".into()],
                 deleted_more: 0,
+                deleted_unknown: false,
                 pruned: 1,
             }
         }
@@ -1040,4 +1042,179 @@ fn passwd_subject_and_log_line_never_carry_the_new_password() {
         request_subject(&ready_request(std::path::Path::new("/a.7z"))),
         "ready /a.7z"
     );
+}
+
+/// Two rendezvous for a thread held inside a custody hook: `reached` once the hook runs, then
+/// it waits for `release`. Only the first call waits, so a retry runs through.
+struct Hold {
+    reached: Arc<std::sync::Barrier>,
+    release: Arc<std::sync::Barrier>,
+    first: std::sync::atomic::AtomicBool,
+}
+
+impl Hold {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            reached: Arc::new(std::sync::Barrier::new(2)),
+            release: Arc::new(std::sync::Barrier::new(2)),
+            first: std::sync::atomic::AtomicBool::new(true),
+        })
+    }
+
+    fn hook(&self) {
+        if self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.reached.wait();
+            self.release.wait();
+        }
+    }
+
+    async fn wait_reached(self: &Arc<Self>) {
+        let reached = Arc::clone(&self.reached);
+        tokio::task::spawn_blocking(move || reached.wait()).await.unwrap();
+    }
+
+    async fn release(self: &Arc<Self>) {
+        let release = Arc::clone(&self.release);
+        tokio::task::spawn_blocking(move || release.wait()).await.unwrap();
+    }
+}
+
+/// Staff-engineer audit, P1 (Phase 8): an `unlock` that checked the old password against the
+/// archive before `passwd` published must not cache it after `passwd` cached the new key. The
+/// unlock checks again and fails, and the cache keeps the key that opens the archive.
+#[tokio::test]
+async fn an_unlock_that_checked_the_old_password_before_passwd_does_not_cache_it() {
+    let (dir, real) = scratch();
+    let archive = real.join("box.7z");
+    make_archive(&archive, &["a.txt"]);
+    let d = daemon_in(&real);
+    exchange(&d, unlock_request(&archive)).await;
+
+    let hold = Hold::new();
+    let unlocking = {
+        let (keys, archive, hold) = (Arc::clone(&d.keys), archive.clone(), Arc::clone(&hold));
+        std::thread::spawn(move || custody::unlock_with(&keys, &archive, PW, &|| hold.hook()))
+    };
+    hold.wait_reached().await;
+    assert_eq!(
+        exchange(&d, passwd_request(&archive, NEW_PW)).await,
+        Response::Ok {
+            result: OpResult::Rekeyed
+        }
+    );
+    hold.release().await;
+    let unlocked = tokio::task::spawn_blocking(move || unlocking.join().unwrap())
+        .await
+        .unwrap();
+    assert!(unlocked.is_err(), "the stale unlock succeeded: {unlocked:?}");
+    assert!(cached_opens(&d, &archive), "the cache holds the old password");
+    drop(dir);
+}
+
+/// Staff-engineer audit, P1 (Phase 8): a probe that opened the archive with a sibling's key
+/// before `passwd` published must not cache that key after `passwd` cached the new one. It
+/// resolves again and returns the new key.
+#[tokio::test]
+async fn a_probe_that_opened_the_archive_before_passwd_does_not_cache_the_old_key() {
+    let (dir, real) = scratch();
+    let (archive, sibling) = (real.join("box.7z"), real.join("sibling.7z"));
+    make_archive(&archive, &["a.txt"]);
+    make_archive(&sibling, &["s.txt"]);
+    let d = daemon_in(&real);
+    exchange(&d, unlock_request(&sibling)).await;
+
+    let hold = Hold::new();
+    let probing = {
+        let (keys, archive, hold) = (Arc::clone(&d.keys), archive.clone(), Arc::clone(&hold));
+        std::thread::spawn(move || custody::resolve_key_with(&keys, &archive, &|| hold.hook()))
+    };
+    hold.wait_reached().await;
+    assert_eq!(
+        exchange(&d, passwd_request(&archive, NEW_PW)).await,
+        Response::Ok {
+            result: OpResult::Rekeyed
+        }
+    );
+    hold.release().await;
+    let resolved = tokio::task::spawn_blocking(move || probing.join().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let KeyResolution::Ready(key) = resolved else {
+        panic!("expected a key, got {resolved:?}");
+    };
+    assert!(engine::open(&archive, &key).is_ok(), "the probe returned the old key");
+    assert!(cached_opens(&d, &archive), "the cache holds the old key");
+    assert!(cached_opens(&d, &sibling), "the sibling keeps its key");
+    drop(dir);
+}
+
+/// Staff-engineer audit, P1 (Phase 8): `lock` ran while `passwd` was staging, so `passwd`
+/// publishes and caches no key. An unlock that checked the old password after the lock and
+/// before the publish must still not cache it: the rekey moves the key version even when it
+/// caches nothing.
+#[tokio::test]
+async fn an_unlock_across_a_passwd_that_cached_nothing_does_not_cache_the_old_password() {
+    let (dir, real) = scratch();
+    let archive = real.join("box.7z");
+    make_archive(&archive, &["a.txt"]);
+    let runtime_dir = real.join("run");
+    crate::instance::prepare_runtime_dir(&runtime_dir, own_uid()).unwrap();
+    let staged = Hold::new();
+    let hooks = RekeyHooks {
+        after_staged: Some(Box::new({
+            let staged = Arc::clone(&staged);
+            move |_: &std::path::Path| {
+                staged.hook();
+                Ok(())
+            }
+        })),
+        ..RekeyHooks::none()
+    };
+    let d = Arc::new(
+        Daemon::new(
+            KeyStore::default(),
+            own_uid(),
+            Box::new(SoPeerCred),
+            Duration::from_secs(5),
+            runtime_dir,
+        )
+        .with_rekey_hooks(hooks),
+    );
+    exchange(&d, unlock_request(&archive)).await;
+    let passwd = tokio::spawn({
+        let (d, archive) = (Arc::clone(&d), archive.clone());
+        async move { exchange(&d, passwd_request(&archive, NEW_PW)).await }
+    });
+    staged.wait_reached().await;
+    let lock = Request::Lock {
+        archive: Some(archive.display().to_string()),
+        all: false,
+    };
+    assert!(matches!(exchange(&d, lock).await, Response::Ok { .. }));
+
+    let checked = Hold::new();
+    let unlocking = {
+        let (keys, archive, checked) = (Arc::clone(&d.keys), archive.clone(), Arc::clone(&checked));
+        std::thread::spawn(move || custody::unlock_with(&keys, &archive, PW, &|| checked.hook()))
+    };
+    checked.wait_reached().await;
+    staged.release().await;
+    assert_eq!(
+        passwd.await.unwrap(),
+        Response::Ok {
+            result: OpResult::Rekeyed
+        }
+    );
+    assert!(opens_with(&archive, NEW_PW));
+    checked.release().await;
+    let unlocked = tokio::task::spawn_blocking(move || unlocking.join().unwrap())
+        .await
+        .unwrap();
+    assert!(unlocked.is_err(), "the stale unlock succeeded: {unlocked:?}");
+    let store = lock_keys(&d.keys).unwrap();
+    assert!(store.key(&archive).unwrap().is_none(), "a key is cached");
+    assert!(store.is_locked(&archive), "the lock mark was cleared");
+    drop(store);
+    drop(dir);
 }

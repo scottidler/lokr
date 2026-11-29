@@ -5,7 +5,7 @@
 //! { "id": "a1b2c3d4", "archive": "/abs/path/x.7z", "expires-at": "2026-11-27T18:00:00Z",
 //!   "entries": { "dir/file.pdf": "<sha256>" },
 //!   "archive-stamp": { "dev": 64769, "ino": 1234, "size": 4096, "mtime-ns": 1795802400000000000 },
-//!   "lokr-unlinked": false }
+//!   "lokr-unlinked": false, "publish-unconfirmed": false }
 //! ```
 //!
 //! `entries` holds, per file, the SHA-256 the archive holds for it: the content at checkout, then
@@ -18,6 +18,11 @@
 //! write-backs), and `lokr-unlinked` is set and saved before lokr itself removes any file from
 //! the checkout dir, and never cleared. A manifest written before either existed loads with no
 //! stamp and `lokr-unlinked` false; with no stamp, prune refuses.
+//!
+//! `publish-unconfirmed` is set when a write-back of this checkout published but its fsync failed
+//! (`PublishedUncertain`), and cleared once a later write-back confirms the archive is durable. While
+//! it is set, a settle writes back (with nothing to add, that is the confirming fsync) even when
+//! there is nothing to write or prune, so the checkout is never removed before the confirmation.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -47,6 +52,9 @@ pub struct Manifest {
     /// lokr removed files from the checkout dir itself (keyless expiry, settlement): what is
     /// missing may not be the user's deletions, so prune refuses.
     pub lokr_unlinked: bool,
+    /// A write-back of this checkout published but its durability was not confirmed: the next
+    /// settle must confirm it before the checkout goes.
+    pub publish_unconfirmed: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -60,6 +68,8 @@ struct ManifestFile {
     archive_stamp: Option<StampFile>,
     #[serde(default)]
     lokr_unlinked: bool,
+    #[serde(default)]
+    publish_unconfirmed: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -166,6 +176,7 @@ impl Manifest {
                 .collect(),
             archive_stamp: self.archive_stamp.map(StampFile::from),
             lokr_unlinked: self.lokr_unlinked,
+            publish_unconfirmed: self.publish_unconfirmed,
         };
         Ok(serde_json::to_string_pretty(&file)?)
     }
@@ -198,6 +209,7 @@ impl Manifest {
             entries,
             archive_stamp: file.archive_stamp.map(ArchiveStamp::from),
             lokr_unlinked: file.lokr_unlinked,
+            publish_unconfirmed: file.publish_unconfirmed,
         })
     }
 
@@ -257,6 +269,7 @@ mod tests {
                 mtime_ns: 1_795_802_400_123_456_789,
             }),
             lokr_unlinked: true,
+            publish_unconfirmed: true,
         }
     }
 
@@ -268,6 +281,7 @@ mod tests {
         assert!(json.contains(&format!("\"dir/file.pdf\": \"{}\"", Sha256Digest::of(b"pdf").to_hex())));
         assert!(json.contains("\"mtime-ns\": 1795802400123456789"), "{json}");
         assert!(json.contains("\"lokr-unlinked\": true"), "{json}");
+        assert!(json.contains("\"publish-unconfirmed\": true"), "{json}");
         assert_eq!(Manifest::from_json(&json).unwrap(), manifest);
     }
 
@@ -283,6 +297,7 @@ mod tests {
         let manifest = Manifest::from_json(&old).unwrap();
         assert_eq!(manifest.archive_stamp, None);
         assert!(!manifest.lokr_unlinked);
+        assert!(!manifest.publish_unconfirmed);
     }
 
     #[test]

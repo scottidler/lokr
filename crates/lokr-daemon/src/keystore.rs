@@ -10,6 +10,13 @@
 //! sibling's key, and only an unlock clears the mark. Every lock also bumps a generation counter,
 //! so a probe that ran across a lock can tell, under the mutex, that its result is stale. Marks and
 //! generation live in memory, like the keys: a restart clears all three.
+//!
+//! Each identity also has a key version, bumped by every change to its key (an insert, a removal,
+//! a lock) and by `passwd`'s rekey of the archive ([`KeyStore::rekeyed`]), whether or not a key
+//! was cached. An unlock or a probe that checked a password against the archive reads it first
+//! and caches the password only if it is unchanged, so a password checked against the archive
+//! `passwd` replaced is never cached over the new key. A watcher holding a failed batch retries
+//! it once the version moves.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -38,6 +45,9 @@ pub struct KeyStore {
     locked: BTreeSet<PathBuf>,
     /// Bumped by every `lock`.
     generation: u64,
+    /// Per identity, bumped by every change to its key and by a rekey of its archive. An identity
+    /// never changed reads 0.
+    versions: BTreeMap<PathBuf, u64>,
     page_lock: PageLock,
 }
 
@@ -53,6 +63,7 @@ impl fmt::Debug for KeyStore {
             .field("unlocked", &self.keys.keys().collect::<Vec<_>>())
             .field("locked", &self.locked)
             .field("generation", &self.generation)
+            .field("versions", &self.versions)
             .field("keys", &format_args!("<redacted>"))
             .finish()
     }
@@ -64,6 +75,7 @@ impl KeyStore {
             keys: BTreeMap::new(),
             locked: BTreeSet::new(),
             generation: 0,
+            versions: BTreeMap::new(),
             page_lock,
         }
     }
@@ -82,8 +94,30 @@ impl KeyStore {
             )
         })?;
         log::debug!("keystore: cached a key for {}", archive.display());
+        self.bump_version(&archive);
         self.keys.insert(archive, secret);
         Ok(())
+    }
+
+    /// The key version of `archive`: see the module docs.
+    pub fn key_version(&self, archive: &Path) -> u64 {
+        self.versions.get(archive).copied().unwrap_or(0)
+    }
+
+    /// `passwd` published a rekey of `archive`: a password checked against the archive before it
+    /// is stale, so bump the key version whether or not a key is cached.
+    pub fn rekeyed(&mut self, archive: &Path) {
+        self.bump_version(archive);
+        log::debug!(
+            "keystore: {} was rekeyed, key version {}",
+            archive.display(),
+            self.key_version(archive)
+        );
+    }
+
+    fn bump_version(&mut self, archive: &Path) {
+        let version = self.versions.entry(archive.to_path_buf()).or_insert(0);
+        *version = version.wrapping_add(1);
     }
 
     /// The engine key for `archive`, if one is cached.
@@ -104,6 +138,9 @@ impl KeyStore {
     /// Drop the key cached for `archive`, zeroing it. Returns whether one was cached.
     pub fn remove(&mut self, archive: &Path) -> bool {
         let removed = self.keys.remove(archive).is_some();
+        if removed {
+            self.bump_version(archive);
+        }
         log::debug!("keystore: remove {}: removed={removed}", archive.display());
         removed
     }
@@ -113,6 +150,9 @@ impl KeyStore {
     /// it by probing. Returns whether a key was dropped.
     pub fn lock(&mut self, archive: &Path) -> bool {
         let dropped = self.remove(archive);
+        if !dropped {
+            self.bump_version(archive);
+        }
         self.locked.insert(archive.to_path_buf());
         self.generation += 1;
         log::debug!(
@@ -127,6 +167,9 @@ impl KeyStore {
     /// Returns the dropped identities, sorted.
     pub fn lock_all(&mut self) -> Vec<PathBuf> {
         let dropped: Vec<PathBuf> = std::mem::take(&mut self.keys).into_keys().collect();
+        for archive in &dropped {
+            self.bump_version(archive);
+        }
         self.locked.extend(dropped.iter().cloned());
         self.generation += 1;
         log::debug!(
@@ -202,6 +245,41 @@ mod tests {
         keys.insert(PathBuf::from("/a.7z"), "pw-one").unwrap();
         assert!(keys.has_key(Path::new("/a.7z")));
         assert!(!keys.has_key(Path::new("/b.7z")));
+    }
+
+    /// Staff-engineer audit (Phase 8): every change to an identity's key, and a rekey of its
+    /// archive, moves its key version; another identity's never does, and a failed insert does
+    /// not.
+    #[test]
+    fn key_version_moves_with_every_key_change_and_rekey() {
+        let (a, b) = (Path::new("/a.7z"), Path::new("/b.7z"));
+        let mut keys = KeyStore::default();
+        assert_eq!(keys.key_version(a), 0);
+        let mut last = 0;
+        let mut moved = |keys: &KeyStore, what: &str| {
+            let now = keys.key_version(a);
+            assert!(now != last, "{what} left the version at {now}");
+            last = now;
+        };
+        keys.insert(a.to_path_buf(), "pw-one").unwrap();
+        moved(&keys, "insert");
+        keys.rekeyed(a);
+        moved(&keys, "rekeyed");
+        assert!(keys.remove(a));
+        moved(&keys, "remove");
+        keys.lock(a);
+        moved(&keys, "lock with no key");
+        keys.insert(a.to_path_buf(), "pw-one").unwrap();
+        moved(&keys, "insert");
+        keys.lock_all();
+        moved(&keys, "lock_all");
+        assert!(!keys.remove(a));
+        assert_eq!(keys.key_version(a), last, "a remove of nothing");
+        assert_eq!(keys.key_version(b), 0, "another identity's version");
+
+        let mut failing = KeyStore::with_page_lock(failing_lock);
+        assert!(failing.insert(a.to_path_buf(), "pw-one").is_err());
+        assert_eq!(failing.key_version(a), 0, "a failed insert");
     }
 
     #[test]
