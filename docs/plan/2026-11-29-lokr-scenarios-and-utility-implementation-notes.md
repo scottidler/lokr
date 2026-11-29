@@ -226,3 +226,41 @@
 
 ### Open questions
 - Should `checkin --prune` of an already-finished checkout succeed when nothing was lost? Today it always exits 1, because the daemon keeps no record of what a finished checkout lost.
+
+## Phase 10: Scenario suite
+### Design decisions
+- `crates/lokr/tests/scenarios/lib.sh` plus sixteen `NN-name.sh` scripts, each marked `# tier: fast` or `# tier: slow` on its second line (8 and 16 are slow). A `.shellcheckrc` beside them (`source-path=SCRIPTDIR`, `external-sources=true`) lets a bare `shellcheck crates/lokr/tests/scenarios/*.sh` follow `source lib.sh`.
+- `otto scenarios [--slow]` (`.otto.yml`): fails if `jq` is missing, runs `cargo build --locked` with `CARGO_TARGET_DIR=<target_directory>/scenarios`, exports `LOKR_BIN_DIR=<target_directory>/scenarios/debug`, runs every fast script in order with `bash`, stops at the first failure, skips a slow one with a `SKIP` line unless `--slow`, and fails if no script ran. It prints `scenarios: N passed`. `ci.before` gains `scenarios`; `lint` gains `shellcheck crates/lokr/tests/scenarios/*.sh`. The scenario build has no `test-seams` (no `LOKR_TEST_` string in the binary): the feature comes only from `crates/lokr`'s dev-dependency.
+- `lib.sh` `bins`: when `LOKR_BIN_DIR` is unset it builds the same way itself, so `bash crates/lokr/tests/scenarios/NN-*.sh` runs alone.
+- `sandbox`: `W=$(mktemp -d /tmp/lokr-sc.XXXXXX)`; `HOME=$W/home`, `XDG_CONFIG_HOME=$W/config`, `XDG_DATA_HOME=$W/data`, `XDG_RUNTIME_DIR=$W/run` (0700), `RUST_LOG=debug` so the log grep covers debug lines; the socket path is checked under 108 bytes; `cd "$W"`. The EXIT trap stops the daemon, prints the daemon log tail on failure, removes `W`, and prints `PASS [name]` on success. An ERR trap names the failed command and the scenario line that led to it (`at lib.sh:98 lib.sh:103 05-tax-year.sh:31`).
+- Calls: `lk` (`timeout ${LK_TIMEOUT:-30}`), `lkn` (`--password-stdin </dev/null`, for a call that must not prompt), `lk_add` (records each source path for `no_plaintext`), `sources` (records paths a watcher archives), `fails LABEL CMD` (exit 1, output kept in `$W/last.{out,err}`). Passwords go in with `<<<"$(pw ...)"`, never argv; a here-string is written before the command starts, so a client that exits without reading stdin cannot SIGPIPE the writer.
+- `start_daemon` polls `lokr status` with a 10s deadline and fails with the daemon's output if it exits; `stop_daemon` sends SIGTERM, waits up to 10s, then SIGKILL, and reaps.
+- Assertions: `eq`, `hash_tree` (sorted `relpath kind sha256`, empty dirs included), `same_tree`, `assert_ls` (sorted `name kind size` from `ls --format json`, failing if the listing was cut), `no_plaintext`, `wait_for`. Each failure prints `FAIL [scenario] <assertion> <label>: ...`, with a diff for `same_tree` and `assert_ls`.
+- Fixtures: `gen FILE SEED SIZE` is AES-128-CTR of zeros under a key taken from the seed's sha256 (`openssl enc`), so every run writes the same bytes, fast. Each scenario generates its fixtures and snapshots or copies them (`snap NAME DIR`, or `cp -a` into `$W/expect`) before its first `lokr` call; expected trees for later steps are edited copies of that.
+- Every scenario calls `assert_ls` after each change, and `no_plaintext` at the end (2 also after the expiry). Expected listings come from `ls_tree DIR PREFIX`, which prints what `add DIR` stores (the dir's own name, its subdirs as dir entries, file sizes).
+- Results: `otto scenarios` exit 0, `PASS` for the 14 fast scripts and `scenarios: 14 passed`; `otto scenarios --slow` exit 0, all 16 PASS (8 took the bulk: LZMA2 on 1.1 GiB of incompressible data). Each script also passed run alone without `LOKR_BIN_DIR` (08 alone: 516 s), and two `otto scenarios` runs in parallel (alongside the `--slow` run) both passed.
+- Mutation checks, in a scratch copy of the scenarios dir:
+  - a byte flipped (`dd ... conv=notrunc`) in `2024/city/IMG_0130.jpg` right after `snap library` in 06: `FAIL [06-photo-library] same_tree snap:library out/library: the trees differ`, the diff naming that file's two hashes.
+  - `rmdir "out/odd/empty dir"` before the round-trip compare in 07: `FAIL [07-odd-inputs] same_tree snap:odd out/odd: the trees differ` (`< empty dir dir -`).
+  - an empty `$HOME/report.pdf.lokr-del-1234` before the final check in 04: `FAIL [04-remove] no_plaintext: lokr temp files left: .../report.pdf.lokr-del-1234`.
+- Whole-commit reverts, each in a `git worktree add --detach` under the session scratchpad with the uncommitted suite and `.otto.yml` copied in, and `CARGO_TARGET_DIR` in the scratchpad:
+  - `git revert --no-commit ece9b3f` (Phase 9) applied cleanly. `cargo build --locked` and `cargo check --all-targets --all-features` passed. `otto scenarios` passed 01-10, then exited 1 at 11: `lokr checkin --prune` exited 2 (clap has no `--prune`).
+  - `git revert --no-commit 91ee1b4` (Phase 4) conflicted in five files, because Phases 5, 7 and 8 build on it. Resolved by dropping Phase 4's code and keeping the later phases': `engine.rs` exports `get::{GetReport, get}` (no `Placement`) with Phase 8's hook exports; `select.rs` keeps Phase 5's `shown` import and Phase 7's `paths`/`selected_paths`, and drops `SameTarget`, `PlaceError`, `place` and `place_names`; `select/tests.rs` drops the placement tests and keeps Phase 5's tilde test; `crates/lokr/tests/get.rs` and this notes file keep HEAD's text. `cargo build --locked` and `cargo check --all-targets --all-features` passed. `otto scenarios` passed 01-04, then exited 1 at 05: `FAIL [05-tax-year] eq out holds only w2.pdf: want <w2.pdf>, got <2025>`.
+  - Both worktrees were removed with `git worktree remove --force`, after `git rerere clear` for the preimages the conflicted revert recorded.
+- No scenario found an integrity bug, so this phase changes no Rust code.
+
+### Deviations
+- `same_tree A B` takes a directory or `snap:NAME` on either side. `add` deletes its sources, so the original side is a snapshot taken before the first `lokr` call (or an edited `cp -a` copy for a scenario whose expected tree changes). The prefix keeps a snapshot name from being read as a relative dir.
+- Scenario 8 runs with `LK_TIMEOUT=1800`, not the 30s deadline: one 1.1 GiB add at about 2.9 MiB/s cannot finish in 30s. Every other call keeps 30s.
+- Scenario 11 does not assert that a plain checkin *lists* the deleted entry: that is screen text (Non-Goals). It asserts the entry stays in `ls` with its original bytes. After the refused prune in run 3, a plain `checkin` finishes the checkout, so the final `no_plaintext` holds; the refused prune itself is checked by its exit code, the archive's unchanged sha256, and the checkout dir still being there.
+- Additions beyond the listed steps, each one cheap and on files or exit codes: 4 checks a refused `get` writes nothing; 5 also gets the whole year; 6 checks that getting both `IMG_0001.jpg` at once is refused with `out` left empty, then gets each one alone; 13 checks `merge` leaves SRC's sha256 unchanged; 15 tries the wrong password on `ls`, `get` and `add` (the add's source survives); 16 runs `7z x` after an `add`, an `mv` and an `rm`, not only an `add`.
+- Scenario 4 passes with Phase 4 reverted: it gets top-level names, where the old and new layouts agree. Scenario 5 is the Phase 4 guard, as the doc says.
+
+### Tradeoffs
+- `lib.sh` builds the binaries itself when `LOKR_BIN_DIR` is unset vs requiring `otto scenarios` first: the Codex criterion asks each script to run alone, and building into the same `target/scenarios` the task uses costs nothing once built.
+- Seeded `openssl enc` fixtures vs a bash PRNG: deterministic and fast enough for 1.1 GiB; incompressible bytes are also the realistic case for photos and video.
+- `RUST_LOG=debug` vs the default info: the password grep then covers debug lines too. Trace would also cover the codec's per-chunk lines and slow scenario 8.
+- One `ERR` trap for every unassertioned failure vs wrapping every call: a step that should succeed reads as a plain command, and a failure still names the scenario line.
+
+### Open questions
+- `otto ci` now builds a second debug tree under `target/scenarios` (the separate target dir the doc requires); the first run after a clean costs a full build. The fast tier measured 38 s of wall time here (`otto scenarios`, binaries already built).

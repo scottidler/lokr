@@ -11,6 +11,10 @@ tasks:
     bash: |
       whitespace -r
       echo ""
+      echo "=== shellcheck the scenario scripts ==="
+      shellcheck crates/lokr/tests/scenarios/*.sh
+      echo "✅ shellcheck clean"
+      echo ""
       echo "=== Deny _variable binding pattern ==="
       if grep -rn --include='*.rs' -P '(\blet\s+(mut\s+)?|[(,]\s*|\|\s*|\bfor\s+)_[a-zA-Z]' crates/; then
         echo ""
@@ -305,10 +309,43 @@ tasks:
       fi
       echo "stress: ${passed} passed"
 
+  # The bash scenario suite: realistic user tasks through the lokr binary, byte-checked
+  scenarios:
+    help: "Run the scenario scripts in crates/lokr/tests/scenarios against their own build; --slow adds the slow tier (1.1 GiB file, 7z interop)"
+    params:
+      --slow:
+        default: false
+        help: "Also run the scripts marked '# tier: slow'"
+    bash: |
+      command -v jq >/dev/null || { echo "scenarios: jq is missing" >&2; exit 1; }
+      # Its own target dir: the parallel `test` task rebuilds target/debug/lokr{,-daemon} with
+      # test-seams on, which must not swap binaries under a running scenario.
+      target=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
+      CARGO_TARGET_DIR="$target/scenarios" cargo build --locked
+      export LOKR_BIN_DIR="$target/scenarios/debug"
+      ran=0
+      for script in crates/lokr/tests/scenarios/[0-9][0-9]-*.sh; do
+        name=$(basename "$script" .sh)
+        if grep -qx '# tier: slow' "$script" && [ "${slow}" != "true" ]; then
+          echo "SKIP [$name] slow tier; run otto scenarios --slow"
+          continue
+        fi
+        if ! bash "$script"; then
+          echo "scenarios: $name failed" >&2
+          exit 1
+        fi
+        ran=$((ran + 1))
+      done
+      if [ "$ran" -eq 0 ]; then
+        echo "scenarios: no script ran" >&2
+        exit 1
+      fi
+      echo "scenarios: $ran passed"
+
   # Full CI pipeline
   ci:
-    help: "Full CI pipeline (lint + bloat + check + test)"
-    before: [lint, bloat, check, test]
+    help: "Full CI pipeline (lint + bloat + check + test + fast-tier scenarios)"
+    before: [lint, bloat, check, test, scenarios]
     bash: |
       echo "✅ All CI checks passed!"
 
