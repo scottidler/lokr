@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use eyre::{Context, Result, bail, eyre};
+use lokr_core::display::shown;
 use lokr_core::engine::{self, ArchiveKey, EngineError, Protection};
 use lokr_core::identity::archive_identity;
 
@@ -54,7 +55,7 @@ pub fn unlock(keys: &Mutex<KeyStore>, identity: &Path, password: &str) -> Result
                 engine::open(identity, &key)?;
             }
             Protection::BlocksEncrypted => engine::check_block_password(identity, &key)?,
-            Protection::Plaintext => bail!("{} is not encrypted: it needs no password", identity.display()),
+            Protection::Plaintext => bail!("{} is not encrypted: it needs no password", shown(identity)),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             log::debug!("unlock: {} does not exist yet; caching its new key", identity.display());

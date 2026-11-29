@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eyre::{Result, bail, eyre};
+use lokr_core::display::shown;
 use lokr_core::engine::{
     self, ClashRule, EngineError, ExtractHooks, LockDir, MergeAction, PolicyViolation, Publish, WriteHooks,
 };
@@ -304,7 +305,7 @@ fn checkout(daemon: &Daemon, archive: &str, duration: Option<&str>) -> Result<Re
     let identity = custody::identity_of(archive)?;
     let duration = daemon.checkouts.duration(duration)?;
     if !identity.is_file() {
-        bail!("no archive at {}", identity.display());
+        bail!("no archive at {}", shown(&identity));
     }
     let key = match custody::resolve_key(&daemon.keys, &identity)? {
         KeyResolution::Ready(key) => key,
@@ -341,12 +342,12 @@ fn checkin_target(daemon: &Daemon, id_or_archive: &str) -> Result<String> {
         }
         [] => bail!(
             "{} has no checkout; run lokr checkout {} to make one",
-            identity.display(),
-            identity.display()
+            shown(&identity),
+            shown(&identity)
         ),
         many => bail!(
             "{} has {} checkouts ({}); check one in by id",
-            identity.display(),
+            shown(&identity),
             many.len(),
             many.join(", ")
         ),
@@ -454,12 +455,12 @@ fn merge(daemon: &Daemon, src: &str, dst: &str) -> Result<Response> {
     let src = custody::identity_of(src)?;
     let dst = custody::identity_of(dst)?;
     if src == dst {
-        bail!("cannot merge {} into itself", dst.display());
+        bail!("cannot merge {} into itself", shown(&dst));
     }
     check_archive_destination(&dst, &daemon.runtime_dir)?;
     for archive in [&src, &dst] {
         if !archive.is_file() {
-            bail!("no archive at {}", archive.display());
+            bail!("no archive at {}", shown(archive));
         }
     }
     if !engine::header_is_encrypted(&dst)? {
@@ -531,13 +532,10 @@ fn remove(daemon: &Daemon, archive: &str, names: &[String], glob: bool) -> Resul
     check_archive_destination(&identity, &daemon.runtime_dir)?;
     let operands = Operands::parse(names, glob)?.offering_glob();
     if !identity.is_file() {
-        bail!("no archive at {}", identity.display());
+        bail!("no archive at {}", shown(&identity));
     }
     if !engine::header_is_encrypted(&identity)? {
-        bail!(
-            "{} has a plaintext header; lokr does not write to it",
-            identity.display()
-        );
+        bail!("{} has a plaintext header; lokr does not write to it", shown(&identity));
     }
     let key = match custody::resolve_key(&daemon.keys, &identity)? {
         KeyResolution::Ready(key) => key,
@@ -553,7 +551,7 @@ fn remove(daemon: &Daemon, archive: &str, names: &[String], glob: bool) -> Resul
         if !live.is_empty() {
             bail!(
                 "{} has a live checkout ({}); check it in first",
-                identity.display(),
+                shown(&identity),
                 live.join(", ")
             );
         }
@@ -602,7 +600,7 @@ fn list(daemon: &Daemon, archive: &str) -> Result<Response> {
     let identity = custody::identity_of(archive)?;
     check_archive_destination(&identity, &daemon.runtime_dir)?;
     if !identity.is_file() {
-        bail!("no archive at {}", identity.display());
+        bail!("no archive at {}", shown(&identity));
     }
     refuse_plaintext_header(&identity)?;
     let key = match custody::resolve_key(&daemon.keys, &identity)? {
@@ -638,13 +636,13 @@ fn get(daemon: &Daemon, archive: &str, names: &[String], dir: &Path) -> Result<R
     check_archive_destination(&identity, &daemon.runtime_dir)?;
     let operands = Operands::parse(names, false)?;
     if !dir.is_absolute() {
-        bail!("output directory {} is not absolute", dir.display());
+        bail!("output directory {} is not absolute", shown(dir));
     }
     if !dir.is_dir() {
-        bail!("output directory {} is not a directory", dir.display());
+        bail!("output directory {} is not a directory", shown(dir));
     }
     if !identity.is_file() {
-        bail!("no archive at {}", identity.display());
+        bail!("no archive at {}", shown(&identity));
     }
     refuse_plaintext_header(&identity)?;
     let key = match custody::resolve_key(&daemon.keys, &identity)? {

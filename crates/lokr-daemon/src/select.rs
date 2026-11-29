@@ -21,6 +21,7 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobMatcher};
+use lokr_core::display::shown;
 use lokr_core::engine::{EntryInfo, Placement};
 use lokr_core::entry::{EntryNameError, normalize_entry_name};
 use thiserror::Error;
@@ -49,7 +50,7 @@ pub struct NoMatch {
 
 impl std::fmt::Display for NoMatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} matches no entry in {}", self.operand, self.archive.display())?;
+        write!(f, "{} matches no entry in {}", self.operand, shown(&self.archive))?;
         if let Some(name) = &self.suggestion {
             write!(f, "; did you mean {name}?")?;
         }
@@ -66,7 +67,7 @@ impl std::error::Error for NoMatch {}
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error(
     "{first} and {second} would both be written to {}; nothing was written; get them one at a time with different -o directories",
-    target.display()
+    shown(.target)
 )]
 pub struct SameTarget {
     pub first: String,

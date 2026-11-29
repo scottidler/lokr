@@ -11,6 +11,7 @@ use lokr::output::{self, Format};
 use lokr::password::{PasswordSource, StdinPasswords, TtyPasswords};
 use lokr::service;
 use lokr_core::Config;
+use lokr_core::display::shown;
 use lokr_core::identity::archive_identity;
 use lokr_ipc::{OpResult, Request, Response, StatusReport, WatchState, WatcherInfo};
 use serde::Serialize;
@@ -227,12 +228,14 @@ fn cmd_unlock(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource,
     let create = !archive
         .try_exists()
         .with_context(|| format!("cannot stat {}", archive.display()))?;
-    let shown = archive.display().to_string();
-    client::unlock(transport, passwords, &shown, create)?;
+    client::unlock(transport, passwords, &utf8(&archive)?, create)?;
     if create {
-        println!("unlocked {shown} (new: the first add creates it with this password)");
+        println!(
+            "unlocked {} (new: the first add creates it with this password)",
+            shown(&archive)
+        );
     } else {
-        println!("unlocked {shown}");
+        println!("unlocked {}", shown(&archive));
     }
     Ok(())
 }
@@ -267,14 +270,7 @@ fn cmd_add(
         } => {
             print!(
                 "{}",
-                lokr::added::render(
-                    &archive.display().to_string(),
-                    added,
-                    replaced,
-                    unchanged,
-                    &entries,
-                    more
-                )
+                lokr::added::render(&shown(&archive), added, replaced, unchanged, &entries, more)
             );
             if kept.is_empty() {
                 return Ok(());
@@ -283,9 +279,9 @@ fn cmd_add(
                 .iter()
                 .map(|k| {
                     if k.left_at == k.path {
-                        format!("  {}: {}", k.path, k.reason)
+                        format!("  {}: {}", shown(&k.path), k.reason)
                     } else {
-                        format!("  {} (now at {}): {}", k.path, k.left_at, k.reason)
+                        format!("  {} (now at {}): {}", shown(&k.path), shown(&k.left_at), k.reason)
                     }
                 })
                 .collect();
@@ -300,7 +296,7 @@ fn cmd_add(
 fn durability_line(archive: &Path) -> String {
     format!(
         "edits are saved only by `lokr checkin {}` or at expiry; until then they live on tmpfs and are lost on reboot, crash or power loss",
-        archive.display()
+        shown(archive)
     )
 }
 
@@ -322,7 +318,7 @@ fn cmd_checkout(
             println!("{dir}");
             eprintln!(
                 "checkout {id} of {} expires {}",
-                archive.display(),
+                shown(&archive),
                 lokr::time::local(&expires_at)
             );
             eprintln!("{}", durability_line(&archive));
@@ -342,7 +338,7 @@ fn cmd_checkin(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource
     } else {
         bail!(
             "no archive at {}, and it is not a checkout id",
-            identity(Path::new(id_or_archive))?.display()
+            shown(identity(Path::new(id_or_archive))?)
         );
     };
     let request = Request::Checkin { id_or_archive };
@@ -379,15 +375,15 @@ fn cmd_merge(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource, 
         } => {
             println!(
                 "merged {} into {}: added {added}, renamed {}, deduped {deduped}",
-                src.display(),
-                dst.display(),
+                shown(&src),
+                shown(&dst),
                 renamed.len()
             );
             for kept in renamed {
                 println!(
                     "  {} holds other content in {}; the incoming entry is saved as {}",
                     kept.name,
-                    dst.display(),
+                    shown(&dst),
                     kept.saved_as
                 );
             }
@@ -414,10 +410,7 @@ fn cmd_rm(
     };
     match client::request_with_password(transport, passwords, &request)? {
         OpResult::Removed { removed, names, more } => {
-            print!(
-                "{}",
-                lokr::removed::render(&archive.display().to_string(), removed, &names, more)
-            );
+            print!("{}", lokr::removed::render(&shown(&archive), removed, &names, more));
             Ok(())
         }
         other => bail!("unexpected response to rm: {other:?}"),
@@ -476,9 +469,9 @@ fn cmd_get(
     };
     let dir = dir
         .canonicalize()
-        .with_context(|| format!("cannot resolve output directory {}", dir.display()))?;
+        .with_context(|| format!("cannot resolve output directory {}", shown(&dir)))?;
     if !dir.is_dir() {
-        bail!("output directory {} is not a directory", dir.display());
+        bail!("output directory {} is not a directory", shown(&dir));
     }
     let request = Request::Get {
         archive: utf8(&archive)?,
@@ -494,7 +487,7 @@ fn cmd_get(
         } => {
             print!(
                 "{}",
-                lokr::got::render(&archive.display().to_string(), &dir, written, &names, more)
+                lokr::got::render(&shown(&archive), &shown(&dir), written, &names, more)
             );
             Ok(())
         }
@@ -555,7 +548,7 @@ fn cmd_status(transport: &mut dyn Transport, format: Option<Format>) -> Result<(
             result: OpResult::Status(report),
         } => {
             let format = output::resolve_format(format, std::io::stdout().is_terminal());
-            print!("{}", output::render(&StatusView::of(&report), format)?);
+            print!("{}", output::render(&StatusView::of(&report, format), format)?);
             Ok(())
         }
         Response::Error { message } => bail!(message),
@@ -563,7 +556,8 @@ fn cmd_status(transport: &mut dyn Transport, format: Option<Format>) -> Result<(
     }
 }
 
-/// `status` as printed: the report with each checkout expiry in local time.
+/// `status` as printed: the report with each checkout expiry in local time. YAML is for a person,
+/// so its paths read `~/...`; JSON is for scripts, so its paths stay canonical.
 #[derive(Serialize)]
 struct StatusView {
     unlocked: Vec<String>,
@@ -595,24 +589,30 @@ struct WatcherView {
     fix: Option<String>,
 }
 
+/// How `status` writes a path: `~/...` for YAML, canonical for JSON.
+fn status_path(path: &str, format: Format) -> String {
+    match format {
+        Format::Yaml => shown(path),
+        Format::Json => path.to_string(),
+    }
+}
+
 impl WatcherView {
-    fn of(info: &WatcherInfo) -> Self {
+    fn of(info: &WatcherInfo, format: Format) -> Self {
+        let archive = status_path(&info.archive, format);
         let (state, pending, reason, fix) = match &info.state {
             WatchState::Watching { pending } => ("watching", *pending, None, None),
             WatchState::WaitingForKey { pending } => (
                 "waiting for key",
                 *pending,
                 None,
-                Some(format!("lokr unlock {}", info.archive)),
+                Some(format!("lokr unlock {archive}")),
             ),
             WatchState::KeyError { pending, message } => (
                 "key error",
                 *pending,
                 Some(message.clone()),
-                Some(format!(
-                    "fix the key error in reason, then run lokr unlock {}",
-                    info.archive
-                )),
+                Some(format!("fix the key error in reason, then run lokr unlock {archive}")),
             ),
             WatchState::Inactive { reason } => (
                 "inactive",
@@ -622,8 +622,8 @@ impl WatcherView {
             ),
         };
         Self {
-            path: info.path.clone(),
-            archive: info.archive.clone(),
+            path: status_path(&info.path, format),
+            archive,
             state,
             pending,
             reason,
@@ -633,20 +633,24 @@ impl WatcherView {
 }
 
 impl StatusView {
-    fn of(report: &StatusReport) -> Self {
+    fn of(report: &StatusReport, format: Format) -> Self {
         Self {
-            unlocked: report.unlocked.clone(),
+            unlocked: report.unlocked.iter().map(|path| status_path(path, format)).collect(),
             checkouts: report
                 .checkouts
                 .iter()
                 .map(|c| CheckoutView {
                     id: c.id.clone(),
-                    archive: c.archive.clone(),
+                    archive: status_path(&c.archive, format),
                     expires: lokr::time::local(&c.expires_at),
                     unsaved_edits: c.unsaved_edits,
                 })
                 .collect(),
-            watchers: report.watchers.iter().map(WatcherView::of).collect(),
+            watchers: report
+                .watchers
+                .iter()
+                .map(|info| WatcherView::of(info, format))
+                .collect(),
         }
     }
 }
@@ -663,8 +667,12 @@ mod tests {
         }
     }
 
+    fn json_view(info: &WatcherInfo) -> WatcherView {
+        WatcherView::of(info, Format::Json)
+    }
+
     fn json(state: WatchState) -> String {
-        serde_json::to_string(&WatcherView::of(&info(state))).expect("json")
+        serde_json::to_string(&WatcherView::of(&info(state), Format::Json)).expect("json")
     }
 
     /// G4: each state renders its words, its pending count, and the fix when one applies.
@@ -693,10 +701,30 @@ mod tests {
         );
     }
 
+    /// E1: YAML is read by a person, so a path under the home dir reads `~/...`; JSON is read by a
+    /// script and keeps the canonical path, in the fix text too.
+    #[test]
+    fn status_paths_are_shown_in_yaml_and_canonical_in_json() {
+        let home = std::env::home_dir().expect("a home dir");
+        let archive = home.join("w/w.7z").display().to_string();
+        let info = WatcherInfo {
+            path: home.join("w").display().to_string(),
+            archive: archive.clone(),
+            state: WatchState::WaitingForKey { pending: 0 },
+        };
+        let yaml = WatcherView::of(&info, Format::Yaml);
+        assert_eq!((yaml.path.as_str(), yaml.archive.as_str()), ("~/w", "~/w/w.7z"));
+        assert_eq!(yaml.fix.as_deref(), Some("lokr unlock ~/w/w.7z"));
+        let json = WatcherView::of(&info, Format::Json);
+        assert_eq!((json.path, json.archive), (info.path.clone(), archive.clone()));
+        assert_eq!(json.fix, Some(format!("lokr unlock {archive}")));
+        assert_eq!(status_path("/srv/box.7z", Format::Yaml), "/srv/box.7z");
+    }
+
     /// C4: the fix follows the cause. A key error unrelated to the watch config points at the key.
     #[test]
     fn watcher_fix_matches_the_cause() {
-        let key_error = WatcherView::of(&info(WatchState::KeyError {
+        let key_error = json_view(&info(WatchState::KeyError {
             pending: 0,
             message: "cannot stat /w/w.7z".into(),
         }));
@@ -704,14 +732,14 @@ mod tests {
         let fix = key_error.fix.expect("key error has a fix");
         assert!(fix.contains("lokr unlock /w/w.7z"), "{fix}");
         assert!(!fix.contains("config"), "{fix}");
-        let inactive = WatcherView::of(&info(WatchState::Inactive {
+        let inactive = json_view(&info(WatchState::Inactive {
             reason: "watch path /w does not exist".into(),
         }));
         assert_eq!(inactive.reason.as_deref(), Some("watch path /w does not exist"));
         let fix = inactive.fix.expect("inactive has a fix");
         assert!(fix.contains("config") && fix.contains("restart lokr-daemon"), "{fix}");
         assert!(!fix.contains("unlock"), "{fix}");
-        let watching = WatcherView::of(&info(WatchState::Watching { pending: 0 }));
+        let watching = json_view(&info(WatchState::Watching { pending: 0 }));
         assert!(watching.reason.is_none() && watching.fix.is_none());
     }
 }

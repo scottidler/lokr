@@ -94,7 +94,7 @@ fn no_tty_password_names_unlock_and_password_stdin() {
     }
     let out = command.output().expect("spawn lokr");
     let err = assert_house_error("no tty", &out);
-    let archive = archive.display();
+    let archive = env.shown(&archive);
     assert!(
         err.contains(&format!(
             "no terminal to ask for the password of {archive}; run lokr unlock {archive} in a terminal, or pass --password-stdin"
@@ -118,7 +118,7 @@ fn no_match_suggests_the_entry_with_that_file_name() {
     assert!(
         err.contains(&format!(
             "old/long/path/statement.pdf matches no entry in {}; did you mean statement.pdf?",
-            archive.display()
+            env.shown(&archive)
         )),
         "{err}"
     );

@@ -173,8 +173,8 @@ fn merge_identical_entry_once() {
     assert!(
         stdout.contains(&format!(
             "merged {} into {}: added 1, renamed 0, deduped 1",
-            src.display(),
-            dst.display()
+            env.shown(&src),
+            env.shown(&dst)
         )),
         "{stdout}"
     );
@@ -210,7 +210,7 @@ fn merge_conflict_renames_incoming() {
     assert!(
         stdout.contains(&format!(
             "dir/a.pdf holds other content in {}; the incoming entry is saved as {renamed}",
-            dst.display()
+            env.shown(&dst)
         )),
         "{stdout}"
     );
@@ -384,7 +384,7 @@ fn merge_same_archive_is_an_error_before_any_password() {
         assert_eq!(out.status.code(), Some(1), "{src}");
         let stderr = text(&out.stderr);
         assert!(
-            stderr.contains(&format!("cannot merge {} into itself", dst.display())),
+            stderr.contains(&format!("cannot merge {} into itself", env.shown(&dst))),
             "{src}: {stderr}"
         );
     }

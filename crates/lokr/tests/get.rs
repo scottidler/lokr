@@ -105,8 +105,8 @@ fn get_one_entry_decodes_only_its_block() {
         text(&out.stdout),
         format!(
             "{}: wrote 1 into {}\n  b2.txt\n",
-            archive.display(),
-            env.work().display()
+            env.shown(&archive),
+            env.shown(env.work())
         )
     );
     assert_eq!(fs::read(env.work().join("b2.txt")).expect("read"), b"bravo two");
@@ -142,7 +142,7 @@ fn get_refuses_an_existing_target_and_writes_nothing() {
     let out = env.lokr(&["--password-stdin", "get", "box.7z", "a.txt", "b.txt"], &line());
     let err = house_error("existing target", &out);
     assert!(
-        err.contains(&format!("{} already exists", env.work().join("b.txt").display())),
+        err.contains(&format!("{} already exists", env.shown(env.work().join("b.txt")))),
         "{err}"
     );
     assert_eq!(snapshot(&env.work()), before, "get wrote or changed a file");
@@ -161,8 +161,8 @@ fn get_refuses_an_existing_target_and_writes_nothing() {
     assert!(
         err.contains(&format!(
             "{} is in the way of {}",
-            env.work().join("trip").display(),
-            env.work().join("trip/x.jpg").display()
+            env.shown(env.work().join("trip")),
+            env.shown(env.work().join("trip/x.jpg"))
         )),
         "{err}"
     );
@@ -207,9 +207,9 @@ fn get_into_a_watched_dir_is_refused() {
     assert!(
         err.contains(&format!(
             "{} would land in {}, which lokr watches into {}",
-            inbox.join("x.jpg").display(),
-            inbox.display(),
-            inbox.join("box.7z").display()
+            env.shown(inbox.join("x.jpg")),
+            env.shown(&inbox),
+            env.shown(inbox.join("box.7z"))
         )),
         "{err}"
     );
@@ -220,8 +220,8 @@ fn get_into_a_watched_dir_is_refused() {
     assert!(
         err.contains(&format!(
             "{} would land in {}",
-            inbox.join("z.jpg").display(),
-            inbox.display()
+            env.shown(inbox.join("z.jpg")),
+            env.shown(&inbox)
         )),
         "{err}"
     );
@@ -233,8 +233,8 @@ fn get_into_a_watched_dir_is_refused() {
     assert!(
         err.contains(&format!(
             "{} would land in {}",
-            inbox.join("y.jpg").display(),
-            inbox.display()
+            env.shown(inbox.join("y.jpg")),
+            env.shown(&inbox)
         )),
         "{err}"
     );
@@ -289,8 +289,8 @@ fn get_writes_mode_0600() {
         text(&out.stdout),
         format!(
             "{}: wrote 4 into {}\n  hollow\n  trip/a.jpg\n  trip/empty\n  trip/sub/b.jpg\n",
-            archive.display(),
-            out_dir.display()
+            env.shown(&archive),
+            env.shown(&out_dir)
         ),
         "-o is resolved to a canonical path"
     );
@@ -367,7 +367,11 @@ fn get_writes_a_nested_file_under_its_last_segment() {
     assert!(out.status.success(), "get: {}", text(&out.stderr));
     assert_eq!(
         text(&out.stdout),
-        format!("{}: wrote 1 into {}\n  x.jpg\n", archive.display(), out_dir.display())
+        format!(
+            "{}: wrote 1 into {}\n  x.jpg\n",
+            env.shown(&archive),
+            env.shown(&out_dir)
+        )
     );
     assert!(!out_dir.join("trip").exists(), "out/trip was made");
     assert_eq!(snapshot(&out_dir), vec![("x.jpg".to_string(), photo)]);
@@ -398,8 +402,8 @@ fn get_writes_a_dir_operand_under_its_last_segment() {
         text(&out.stdout),
         format!(
             "{}: wrote 2 into {}\n  sub/a.jpg\n  sub/deep/b.jpg\n",
-            archive.display(),
-            out_dir.display()
+            env.shown(&archive),
+            env.shown(&out_dir)
         )
     );
     assert_eq!(
@@ -481,7 +485,7 @@ fn get_two_operands_on_one_target_is_refused_and_writes_nothing() {
     assert!(
         err.contains(&format!(
             "a/IMG_0001.jpg and b/IMG_0001.jpg would both be written to {}; nothing was written",
-            out_dir.join("IMG_0001.jpg").display()
+            env.shown(out_dir.join("IMG_0001.jpg"))
         )),
         "{err}"
     );

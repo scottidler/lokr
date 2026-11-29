@@ -5,10 +5,15 @@
 
 use std::path::{Path, PathBuf};
 
+use lokr_core::display::shown;
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
-#[error("archive {archive} is under lokr's runtime dir {runtime_dir}, which the daemon clears; pick a path outside it")]
+#[error(
+    "archive {} is under lokr's runtime dir {}, which the daemon clears; pick a path outside it",
+    shown(.archive),
+    shown(.runtime_dir)
+)]
 pub struct ArchiveUnderRuntimeDir {
     pub archive: PathBuf,
     pub runtime_dir: PathBuf,

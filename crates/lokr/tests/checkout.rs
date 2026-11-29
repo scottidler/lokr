@@ -132,7 +132,7 @@ fn checkout_prints_local_time_and_a_clean_path() {
     let line = stderr.lines().find(|l| l.contains(" expires ")).expect("expiry line");
     assert!(!line.contains(".."), "{line}");
     let (head, expiry) = line.split_once(" expires ").expect("split");
-    assert!(head.ends_with(&format!("of {}", archive.display())), "{line}");
+    assert!(head.ends_with(&format!("of {}", env.shown(&archive))), "{line}");
     let shape: Vec<char> = expiry.chars().collect();
     // 2026-11-28 17:07 PST
     assert_eq!(shape.len(), 20, "{expiry}");
@@ -175,12 +175,12 @@ fn checkout_extracts_to_runtime_dir_and_prints_the_durability_boundary() {
     assert!(
         stderr.contains(&format!(
             "edits are saved only by `lokr checkin {}` or at expiry; until then they live on tmpfs and are lost on reboot, crash or power loss",
-            archive.display()
+            env.shown(&archive)
         )),
         "{stderr}"
     );
     assert!(
-        stderr.contains(&format!("checkout {id} of {} expires ", archive.display())),
+        stderr.contains(&format!("checkout {id} of {} expires ", env.shown(&archive))),
         "{stderr}"
     );
 
@@ -579,8 +579,8 @@ fn checkin_by_archive_with_no_checkout_is_a_named_error() {
         text(&out.stderr),
         format!(
             "Error: {} has no checkout; run lokr checkout {} to make one\n",
-            archive.display(),
-            archive.display()
+            env.shown(&archive),
+            env.shown(&archive)
         )
     );
     let out = env.lokr(&["checkin", "nothere.7z"], "");

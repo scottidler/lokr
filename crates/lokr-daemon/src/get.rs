@@ -6,13 +6,17 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use lokr_core::display::shown;
 use thiserror::Error;
 
 use crate::watch::WatchSpec;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error(
-    "{target} would land in {folder}, which lokr watches into {archive}; the watch would archive it and delete it, so nothing was written; pass -o another directory"
+    "{} would land in {}, which lokr watches into {}; the watch would archive it and delete it, so nothing was written; pass -o another directory",
+    shown(.target),
+    shown(.folder),
+    shown(.archive)
 )]
 pub struct IntoWatchedFolder {
     pub target: PathBuf,

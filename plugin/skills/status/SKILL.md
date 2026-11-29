@@ -15,19 +15,21 @@ YAML on a terminal, JSON when piped (the agent's default); `--format yaml|json` 
 
 ```
 unlocked:
-- /home/me/vault/statements.7z
+- ~/vault/statements.7z
 checkouts:
 - id: 7f9ce17c
-  archive: /home/me/vault/statements.7z
+  archive: ~/vault/statements.7z
   expires: 2026-11-28 17:07 PST
   unsaved-edits: true
 watchers:
-- path: /home/me/Downloads
-  archive: /home/me/Downloads/statements.7z
+- path: ~/Downloads
+  archive: ~/Downloads/statements.7z
   state: waiting for key
   pending: 1
-  fix: lokr unlock /home/me/Downloads/statements.7z
+  fix: lokr unlock ~/Downloads/statements.7z
 ```
+
+- YAML and every text line write a path under the home dir as `~/...`; JSON keeps the full canonical path.
 
 - `unlocked` lists archives whose key the daemon holds (names only, never keys).
 - `unsaved-edits: true` means a checkout holds changes that exist only on tmpfs. They are lost on reboot, crash or power loss until `lokr checkin <archive>` runs. Tell the user.

@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, SystemTime};
 
 use eyre::{Context, Result, bail, eyre};
+use lokr_core::display::shown;
 use lokr_core::engine::{
     self, ArchiveKey, ExtractHooks, LockDir, PathHook, Publish, WriteBackAction, WriteBackFile, WriteHooks,
 };
@@ -386,11 +387,11 @@ impl Checkouts {
                         log::error!("create: checkout {id} failed and {} remains: {rm}", dir.display());
                         format!(
                             "its partial plaintext dir {} could not be removed ({rm}); remove it by hand",
-                            dir.display()
+                            shown(&dir)
                         )
                     }
                 };
-                return Err(e.wrap_err(format!("checkout of {} failed; {outcome}", archive.display())));
+                return Err(e.wrap_err(format!("checkout of {} failed; {outcome}", shown(archive))));
             }
         };
         log::info!(

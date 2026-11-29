@@ -53,7 +53,7 @@ fn password_never_logged() {
 
     let out = env.lokr(&["--password-stdin", "unlock", "box.7z"], &format!("{PASSWORD}\n"));
     assert!(out.status.success(), "unlock existing: {}", text(&out.stderr));
-    assert_eq!(text(&out.stdout), format!("unlocked {}\n", existing.display()));
+    assert_eq!(text(&out.stdout), format!("unlocked {}\n", env.shown(&existing)));
 
     let fresh = env.work().join("new.7z");
     let out = env.lokr(
@@ -65,7 +65,7 @@ fn password_never_logged() {
         text(&out.stdout),
         format!(
             "unlocked {} (new: the first add creates it with this password)\n",
-            fresh.display()
+            env.shown(&fresh)
         )
     );
 
@@ -88,7 +88,7 @@ fn password_never_logged() {
     assert!(out.status.success(), "rm: {}", text(&out.stderr));
     assert_eq!(
         text(&out.stdout),
-        format!("{}: removed 1\n  statement.pdf\n", rm_archive.display())
+        format!("{}: removed 1\n  statement.pdf\n", env.shown(&rm_archive))
     );
     // A refused rm, and a refused unlock that carried the password: each `Response::Error` is
     // logged at warn, the password never.
@@ -233,8 +233,15 @@ fn password_never_logged() {
             env.work().join("got").display()
         ),
         format!("unlock: {rm_shown} unlocked"),
-        format!("rm {rm_shown} failed: statement.pdf matches no entry in {rm_shown}"),
-        format!("unlock {rm_shown} failed: wrong password"),
+        // The subject is the canonical request; the message is the daemon's, so it names `~/...`.
+        format!(
+            "rm {rm_shown} failed: statement.pdf matches no entry in {}",
+            env.shown(&rm_archive)
+        ),
+        format!(
+            "unlock {rm_shown} failed: wrong password for {}",
+            env.shown(&rm_archive)
+        ),
     ] {
         assert!(
             contains(daemon_log, line.as_bytes()),
@@ -244,9 +251,11 @@ fn password_never_logged() {
     }
     // The refused ls and the refused get each prompted, and the daemon refused each password's
     // unlock with a warn line naming the archive, never the password.
+    let other = env.work().join("other.7z");
     let other_refused = format!(
-        "unlock {} failed: wrong password",
-        env.work().join("other.7z").display()
+        "unlock {} failed: wrong password for {}",
+        other.display(),
+        env.shown(&other)
     );
     assert_eq!(
         text(daemon_log).lines().filter(|l| l.contains(&other_refused)).count(),

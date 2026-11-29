@@ -42,6 +42,7 @@ use std::time::Duration;
 use eyre::{Context, Result, bail, eyre};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use lokr_core::config::{WatchConfig, expand_home};
+use lokr_core::display::shown;
 use lokr_core::identity::archive_identity;
 use lokr_core::names::is_lokr_internal;
 use lokr_ipc::{WatchState, WatcherInfo};
@@ -83,27 +84,27 @@ impl WatchSpec {
         log::debug!("WatchSpec::resolve: {}", config.path.display());
         let path = expand_home(&config.path)?;
         if !path.is_absolute() {
-            bail!("watch path {} is not absolute", config.path.display());
+            bail!("watch path {} is not absolute", shown(&config.path));
         }
         let dir = match path.canonicalize() {
             Ok(dir) => dir,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                bail!("watch path {} does not exist", path.display())
+                bail!("watch path {} does not exist", shown(&path))
             }
-            Err(e) => return Err(e).with_context(|| format!("cannot resolve watch path {}", path.display())),
+            Err(e) => return Err(e).with_context(|| format!("cannot resolve watch path {}", shown(&path))),
         };
         if !dir.is_dir() {
-            bail!("watch path {} is not a directory", path.display());
+            bail!("watch path {} is not a directory", shown(&path));
         }
         if dir.starts_with(runtime_dir) {
             bail!(
                 "watch path {} is under lokr's runtime dir {}",
-                path.display(),
-                runtime_dir.display()
+                shown(&path),
+                shown(runtime_dir)
             );
         }
         if config.patterns.is_empty() {
-            bail!("watch path {} has no patterns", path.display());
+            bail!("watch path {} has no patterns", shown(&path));
         }
         let mut patterns = GlobSetBuilder::new();
         for pattern in &config.patterns {
@@ -111,7 +112,7 @@ impl WatchSpec {
         }
         let patterns = patterns.build().context("cannot build the watch patterns")?;
         if config.debounce.is_zero() {
-            bail!("watch path {} has a zero debounce", path.display());
+            bail!("watch path {} has a zero debounce", shown(&path));
         }
         let archive = archive_identity(&dir.join(&config.archive))
             .with_context(|| format!("bad watch archive {:?}", config.archive))?;
@@ -120,8 +121,8 @@ impl WatchSpec {
             bail!(
                 "watch archive {:?} resolves to {}, which is not in the watch path {}",
                 config.archive,
-                archive.display(),
-                dir.display()
+                shown(&archive),
+                shown(&dir)
             );
         }
         Ok(Self {

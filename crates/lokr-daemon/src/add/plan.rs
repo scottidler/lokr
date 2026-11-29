@@ -14,6 +14,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use lokr_core::display::shown;
 use lokr_core::entry::{EntryNameError, normalize_entry_name};
 use lokr_core::identity::archive_identity;
 use lokr_core::names::is_lokr_internal;
@@ -25,45 +26,79 @@ use thiserror::Error;
 pub enum Rejection {
     #[error("{0} is not an absolute path")]
     NotAbsolute(String),
-    #[error("{0} has no name to store it under; add a file or directory inside it instead")]
+    #[error(
+        "{} has no name to store it under; add a file or directory inside it instead",
+        shown(.0)
+    )]
     NoName(PathBuf),
-    #[error("{0} is a symlink; lokr adds only regular files and directories")]
+    #[error(
+        "{} is a symlink; lokr adds only regular files and directories",
+        shown(.0)
+    )]
     Symlink(PathBuf),
-    #[error("{0} is not a regular file or a directory")]
+    #[error(
+        "{} is not a regular file or a directory",
+        shown(.0)
+    )]
     NotRegular(PathBuf),
-    #[error("{0} is the archive itself")]
+    #[error(
+        "{} is the archive itself",
+        shown(.0)
+    )]
     ArchiveItself(PathBuf),
     #[error(
-        "{0} is a lokr temp file, a legacy .lokr-lock sidecar or a delete staging file; lokr owns it, so it is not added"
+        "{} is a lokr temp file, a legacy .lokr-lock sidecar or a delete staging file; lokr owns it, so it is not added",
+        shown(.0)
     )]
     LokrInternal(PathBuf),
-    #[error("{path} is under lokr's runtime dir {runtime_dir}")]
+    #[error(
+        "{} is under lokr's runtime dir {}",
+        shown(.path),
+        shown(.runtime_dir)
+    )]
     UnderRuntimeDir { path: PathBuf, runtime_dir: PathBuf },
-    #[error("{0} is not valid UTF-8")]
+    #[error(
+        "{} is not valid UTF-8",
+        shown(.0)
+    )]
     NotUtf8(PathBuf),
     #[error(
-        "{0} changed while it was being resolved; make sure nothing is moving or replacing it, then run the add again"
+        "{} changed while it was being resolved; make sure nothing is moving or replacing it, then run the add again",
+        shown(.0)
     )]
     Moved(PathBuf),
-    #[error("{path} is given twice, as {first:?} and as {second:?}")]
+    #[error(
+        "{} is given twice, as {first:?} and as {second:?}",
+        shown(.path)
+    )]
     TwoNames {
         path: PathBuf,
         first: String,
         second: String,
     },
-    #[error("{first} and {second} would both be stored as {name:?}")]
+    #[error(
+        "{} and {} would both be stored as {name:?}",
+        shown(.first),
+        shown(.second)
+    )]
     NameClash {
         name: String,
         first: PathBuf,
         second: PathBuf,
     },
-    #[error("cannot name an entry for {path}")]
+    #[error(
+        "cannot name an entry for {}",
+        shown(.path)
+    )]
     BadName {
         path: PathBuf,
         #[source]
         source: EntryNameError,
     },
-    #[error("cannot add {path}")]
+    #[error(
+        "cannot add {}",
+        shown(.path)
+    )]
     Io {
         path: PathBuf,
         #[source]

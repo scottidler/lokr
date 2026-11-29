@@ -136,7 +136,11 @@ fn stress_add_and_checkout_large_files() {
     );
     assert_eq!(
         counts_line(&out),
-        format!("{}: added {}, replaced 0, unchanged 0", archive.display(), model.len())
+        format!(
+            "{}: added {}, replaced 0, unchanged 0",
+            s.env.shown(&archive),
+            model.len()
+        )
     );
     assert!(!s.env.work().join("stress").exists(), "add deletes every source");
     s.step("1 add: compare");
@@ -233,7 +237,7 @@ fn stress_replace_large_file() {
     });
     assert_eq!(
         out,
-        format!("{}: added 0, replaced 1, unchanged 2\n", archive.display())
+        format!("{}: added 0, replaced 1, unchanged 2\n", s.env.shown(&archive))
     );
     assert!(!s.env.work().join(BIG).exists(), "add deletes the source");
     model.generated(BIG, replacement);
@@ -292,9 +296,9 @@ fn stress_merge_large_files() {
         out,
         format!(
             "merged {} into {}: added 1, renamed 1, deduped 2\n  big/conflict.bin holds other content in {}; the incoming entry is saved as {renamed}\n",
-            src_archive.display(),
-            dst_archive.display(),
-            dst_archive.display()
+            s.env.shown(&src_archive),
+            s.env.shown(&dst_archive),
+            s.env.shown(&dst_archive)
         )
     );
     dst.generated(renamed, incoming).generated("big/new.bin", new);
@@ -437,7 +441,7 @@ fn stress_rm_large_and_shared_blocks() {
         |env| lokr_ok(env, &["rm", "box.7z", "stress/photos", "stress/notes"], ""),
     );
     assert!(
-        out.starts_with(&format!("{}: removed {}\n", archive.display(), removed.len())),
+        out.starts_with(&format!("{}: removed {}\n", s.env.shown(&archive), removed.len())),
         "{out}"
     );
     let log = daemon_log(&s.env);
@@ -458,7 +462,10 @@ fn stress_rm_large_and_shared_blocks() {
     let out = s.measure("2 rm the clip; its block is dropped", Bound::Streaming, &keys, |env| {
         lokr_ok(env, &["rm", "box.7z", "stress/clip.bin"], "")
     });
-    assert_eq!(out, format!("{}: removed 1\n  stress/clip.bin\n", archive.display()));
+    assert_eq!(
+        out,
+        format!("{}: removed 1\n  stress/clip.bin\n", s.env.shown(&archive))
+    );
     let dropped = format!("remove: {}: removed 1 (0 decoded, ", archive.display());
     let log = daemon_log(&s.env);
     let line = log
@@ -508,7 +515,11 @@ fn stress_many_files() {
     );
     assert_eq!(
         counts_line(&out),
-        format!("{}: added {}, replaced 0, unchanged 0", archive.display(), model.len())
+        format!(
+            "{}: added {}, replaced 0, unchanged 0",
+            s.env.shown(&archive),
+            model.len()
+        )
     );
     assert!(!s.env.work().join("stress").exists(), "add deletes every source");
     s.step("1 add: compare");
@@ -535,8 +546,8 @@ fn stress_many_files() {
         out,
         format!(
             "merged {} into {}: added {}, renamed 0, deduped 0\n",
-            archive.display(),
-            second_archive.display(),
+            s.env.shown(&archive),
+            s.env.shown(&second_archive),
             model.len()
         )
     );
@@ -572,7 +583,7 @@ fn stress_many_files() {
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(
         lines.first().copied(),
-        Some(format!("{}: removed {}", archive.display(), removed.len()).as_str())
+        Some(format!("{}: removed {}", s.env.shown(&archive), removed.len()).as_str())
     );
     let more: usize = lines
         .last()

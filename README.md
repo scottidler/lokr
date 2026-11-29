@@ -132,12 +132,14 @@ An archive has at most one live checkout. A second `lokr checkout` of the same a
 
 ```
 watchers:
-- path: /home/me/Downloads
-  archive: /home/me/Downloads/statements.7z
+- path: ~/Downloads
+  archive: ~/Downloads/statements.7z
   state: waiting for key
   pending: 1
-  fix: lokr unlock /home/me/Downloads/statements.7z
+  fix: lokr unlock ~/Downloads/statements.7z
 ```
+
+**Paths.** A path under your home directory reads `~/...` on every line lokr prints and in every error, the daemon's included. JSON (`ls`, `status`) and `checkout`'s stdout dir keep the full canonical path, for scripts.
 
 **daemon.** `lokr daemon install|uninstall|status` manages the systemd user unit (see Install). An unreachable user bus (ssh without a session, a sandbox) is a named error.
 

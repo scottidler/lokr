@@ -7,6 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use eyre::{Context, Result, bail};
+use lokr_core::display::shown;
 use lokr_ipc::{IO_TIMEOUT, MAX_LINE_BYTES, OpResult, Request, Response, decode_line, encode_line_into};
 use zeroize::Zeroizing;
 
@@ -93,14 +94,16 @@ impl Transport for SocketTransport {
     }
 }
 
-/// Hand the daemon the password for `archive`. A wrong password is an error, never a re-prompt.
+/// Hand the daemon the password for `archive`, the canonical identity: the request carries it as
+/// is, and the prompt names it as [`shown`] writes it. A wrong password is an error, never a
+/// re-prompt.
 pub fn unlock(
     transport: &mut dyn Transport,
     passwords: &mut dyn PasswordSource,
     archive: &str,
     create: bool,
 ) -> Result<()> {
-    let password = passwords.password(archive, create)?;
+    let password = passwords.password(&shown(archive), create)?;
     let request = Request::Unlock {
         archive: archive.to_string(),
         password,
@@ -129,7 +132,10 @@ pub fn request_with_password(
             Response::Error { message } => bail!(message),
             Response::NeedPassword { archive, create } => {
                 if unlocked.contains(&archive) {
-                    bail!("lokr-daemon asked again for the password of {archive} after it was unlocked");
+                    bail!(
+                        "lokr-daemon asked again for the password of {} after it was unlocked",
+                        shown(&archive)
+                    );
                 }
                 unlock(transport, passwords, &archive, create)?;
                 unlocked.push(archive);
@@ -224,6 +230,22 @@ mod tests {
         let err = request_with_password(&mut transport, &mut passwords, &merge()).unwrap_err();
         assert_eq!(err.to_string(), "wrong password for /s.7z");
         assert_eq!(transport.sent.len(), 2);
+    }
+
+    /// E1: the prompt names the archive as `shown` writes it; the unlock carries the canonical path.
+    #[test]
+    fn the_prompt_shows_the_archive_and_the_unlock_sends_it_canonical() {
+        let home = std::env::home_dir().expect("a home dir");
+        let archive = home.join("box.7z").display().to_string();
+        let mut transport = Scripted::new(vec![need(&archive), unlocked(), merged()]);
+        let mut passwords = StdinPasswords::new(&b"pw\n"[..]);
+        request_with_password(&mut transport, &mut passwords, &merge()).unwrap();
+        assert_eq!(transport.sent[1], format!("unlock {archive} pw"));
+
+        let mut transport = Scripted::new(vec![need(&archive)]);
+        let mut passwords = StdinPasswords::new(&b""[..]);
+        let err = request_with_password(&mut transport, &mut passwords, &merge()).unwrap_err();
+        assert_eq!(err.to_string(), "--password-stdin: no password for ~/box.7z");
     }
 
     #[test]

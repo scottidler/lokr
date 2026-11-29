@@ -13,7 +13,7 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,17 @@ impl Env {
         self.dir.path().canonicalize().expect("canonicalize")
     }
 
+    /// `path` as lokr prints it on a human line under this env's `HOME`: `~/...` under the test
+    /// root, as is anywhere else.
+    pub fn shown(&self, path: impl AsRef<Path>) -> String {
+        let path = path.as_ref();
+        match path.strip_prefix(self.root()) {
+            Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+            Ok(rest) => format!("~/{}", rest.display()),
+            Err(_) => path.display().to_string(),
+        }
+    }
+
     pub fn work(&self) -> PathBuf {
         self.root().join("work")
     }
@@ -68,9 +79,12 @@ impl Env {
         self.root().join("daemon.stderr")
     }
 
+    /// `HOME` is the test root, so every path under it reads `~/...` on a human line whatever
+    /// the tempdir is: see [`Env::shown`].
     pub fn command(&self, bin: &str) -> Command {
         let mut command = Command::new(bin);
         command
+            .env("HOME", self.root())
             .env("XDG_RUNTIME_DIR", self.root().join("run"))
             .env("XDG_CONFIG_HOME", self.root().join("config"))
             .env("XDG_DATA_HOME", self.root().join("data"))

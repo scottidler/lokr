@@ -280,7 +280,7 @@ fn journey_5_mistakes_get_errors_that_name_the_way_out() {
     assert!(
         err.contains(&format!(
             "statment.pdf matches no entry in {}; did you mean statement.pdf?",
-            archive.display()
+            env.shown(&archive)
         )),
         "{err}"
     );
@@ -290,9 +290,127 @@ fn journey_5_mistakes_get_errors_that_name_the_way_out() {
     fs::write(&mine, b"my own copy").expect("write mine");
     let err = failed("get onto a file", &env.lokr(&["get", "box.7z", "statement.pdf"], ""));
     assert!(
-        err.contains(&format!("{} already exists; lokr get never overwrites", mine.display())),
+        err.contains(&format!(
+            "{} already exists; lokr get never overwrites",
+            env.shown(&mine)
+        )),
         "{err}"
     );
     assert_eq!(fs::read(&mine).expect("read mine"), b"my own copy");
+    drop(daemon);
+}
+
+/// `status` as `format`: stdout text.
+fn status_as(env: &Env, format: &str) -> String {
+    ok("status", env.lokr(&["status", "--format", format], ""))
+}
+
+/// E1: a person reads paths under the home dir as `~/...`, on every line lokr or the daemon
+/// writes; a script reads canonical paths from JSON and from checkout's stdout.
+#[test]
+fn journey_6_paths_under_home_read_with_a_tilde_and_scripts_get_canonical_paths() {
+    let env = Env::new();
+    let inbox = env.work().join("inbox");
+    fs::create_dir_all(&inbox).expect("mkdir inbox");
+    let config = env.root().join("config/lokr");
+    fs::create_dir_all(&config).expect("mkdir config");
+    fs::write(
+        config.join("lokr.yml"),
+        format!(
+            "watch:\n  - path: {}\n    patterns: [\"*.pdf\"]\n    archive: vault.7z\n    debounce: 1h\n",
+            inbox.display()
+        ),
+    )
+    .expect("write config");
+    write(&env.work().join("report.txt"), b"quarterly\n");
+    let daemon = env.start_daemon();
+    let archive = env.root().join("box.7z");
+    let archive_arg = archive.display().to_string();
+    let canonical = archive_arg.as_str();
+
+    let out = ok(
+        "add",
+        env.lokr(&["--password-stdin", "add", canonical, "report.txt"], &new_archive()),
+    );
+    assert_eq!(out, "~/box.7z: added 1, replaced 0, unchanged 0\n  report.txt\n");
+
+    // The wire carries the canonical identity, the line shows `~`: a `~` sent to the daemon
+    // would be refused as not absolute.
+    let fresh = env.root().join("fresh.7z").display().to_string();
+    let out = ok(
+        "unlock new",
+        env.lokr(&["--password-stdin", "unlock", &fresh], &new_archive()),
+    );
+    assert_eq!(
+        out,
+        "unlocked ~/fresh.7z (new: the first add creates it with this password)\n"
+    );
+
+    let out = env.lokr(&["checkout", canonical], "");
+    assert!(out.status.success(), "checkout: {}", text(&out.stderr));
+    let dir = text(&out.stdout);
+    assert!(
+        dir.starts_with(&env.root().join("run/lokr/checkouts").display().to_string()),
+        "checkout's stdout is the canonical dir: {dir}"
+    );
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains(" of ~/box.7z expires "), "{stderr}");
+    assert!(stderr.contains("`lokr checkin ~/box.7z`"), "{stderr}");
+
+    let yaml = status_as(&env, "yaml");
+    assert!(yaml.contains("- ~/box.7z\n"), "{yaml}");
+    assert!(yaml.contains("- ~/fresh.7z\n"), "{yaml}");
+    assert!(yaml.contains("archive: ~/box.7z\n"), "{yaml}");
+    assert!(yaml.contains("path: ~/work/inbox\n"), "{yaml}");
+    assert!(yaml.contains("archive: ~/work/inbox/vault.7z\n"), "{yaml}");
+    assert!(yaml.contains("fix: lokr unlock ~/work/inbox/vault.7z\n"), "{yaml}");
+    assert!(!yaml.contains(&env.root().display().to_string()), "{yaml}");
+
+    let json: serde_json::Value = serde_json::from_str(&status_as(&env, "json")).expect("status json");
+    let unlocked: Vec<&str> = json["unlocked"]
+        .as_array()
+        .expect("unlocked")
+        .iter()
+        .map(|p| p.as_str().expect("path"))
+        .collect();
+    assert!(
+        unlocked.contains(&canonical) && unlocked.contains(&fresh.as_str()),
+        "{json}"
+    );
+    assert!(unlocked.iter().all(|p| !p.contains('~')), "{json}");
+    assert_eq!(json["checkouts"][0]["archive"], canonical);
+    let watcher = &json["watchers"][0];
+    assert_eq!(watcher["path"], inbox.display().to_string());
+    assert_eq!(watcher["archive"], inbox.join("vault.7z").display().to_string());
+    assert_eq!(
+        watcher["fix"],
+        format!("lokr unlock {}", inbox.join("vault.7z").display())
+    );
+
+    ok("checkin", env.lokr(&["checkin", canonical], ""));
+
+    // A message the daemon builds names the archive the same way.
+    let missing = env.root().join("nope.7z").display().to_string();
+    let err = failed("ls of a missing archive", &env.lokr(&["ls", &missing], ""));
+    assert_eq!(err, "Error: no archive at ~/nope.7z\n");
+
+    // A sibling that only starts with the home dir's text is not under it.
+    let sibling_home = env.root().join("wor").display().to_string();
+    write(&env.work().join("memo.txt"), b"memo\n");
+    let out = ok(
+        "add beside a sibling home",
+        env.lokr_env(
+            &["--password-stdin", "add", "side.7z", "memo.txt"],
+            &new_archive(),
+            &[("HOME", sibling_home.as_str())],
+        ),
+    );
+    assert_eq!(
+        out,
+        format!(
+            "{}: added 1, replaced 0, unchanged 0\n  memo.txt\n",
+            env.work().join("side.7z").display()
+        )
+    );
     drop(daemon);
 }

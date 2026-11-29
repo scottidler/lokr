@@ -53,3 +53,27 @@
 
 ### Open questions
 - None.
+
+## Phase 5: `~` paths everywhere (E1)
+### Design decisions
+- `lokr_core::display::shown` (`crates/lokr-core/src/display.rs`) collapses the home dir to `~` per path component, so `/home/u2` stays as is under `HOME=/home/u`. The home dir is `dirs::home_dir()`, the same one `config::expand_home` expands `~` to, tried as given and then canonical (archive paths are canonical, `$HOME` may not be). A root or relative home collapses nothing. The pure half, `shown_under(path, home)`, carries the unit tests.
+- The wire never carries a shown path. `cmd_unlock` sends `utf8(&archive)` (canonical) and prints `shown`; `client::unlock` sends the canonical archive and passes the shown one to the password source, so the tty prompt and the stdin errors name `~/...`. `Response::NeedPassword.archive` stays canonical because the CLI sends it back as `Unlock.archive`.
+- `status`: `StatusView::of(report, format)` maps every path through `status_path`, which is `shown` for YAML and the canonical text for JSON. The watcher `fix` (`lokr unlock <archive>`) uses the same mapped archive, so YAML reads `lokr unlock ~/...` and JSON stays canonical throughout.
+- CLI lines through `shown`: the `add`, `rm` and `get` result lines (and `get`'s output dir), `add`'s kept-source lines, the `checkout` stderr line and durability line, both `merge` lines, both `unlock` lines, `checkin`'s `no archive at`, and `get`'s output-dir errors. `checkout`'s stdout dir stays canonical.
+- Daemon-built messages through `shown`: every `bail!` in `server.rs` that names an archive or an output dir (`no archive at`, `has no checkout`, `has N checkouts`, `cannot merge into itself`, plaintext header, live checkout), `NoMatch` and `SameTarget` (`select.rs`), `IntoWatchedFolder` (`get.rs`), `ArchiveUnderRuntimeDir` (`destination.rs`), `custody::unlock`'s plaintext refusal, `checkout`'s failed-create message, the watch-entry refusals in `WatchSpec::resolve` (they become an inactive watcher's `reason`), and the `add` plan `Rejection`s.
+- `EngineError` (`crates/lokr-core/src/engine/error.rs`): every variant's archive, target and IO path goes through `shown`, so `wrong password for ~/box.7z` and `~/x already exists; lokr get never overwrites` read like the rest.
+- Tests: `Env::command` sets `HOME` to the test root and `Env::shown` builds the expected text. `journey_6_paths_under_home_read_with_a_tilde_and_scripts_get_canonical_paths` walks `add ~/box.7z`, unlock of a new archive, checkout (canonical stdout, `~` stderr), YAML vs JSON `status` (unlocked, checkouts, watcher path, archive and fix), a daemon-built `no archive at ~/nope.7z`, and a sibling `HOME` (`<root>/wor`) that leaves `<root>/work/...` canonical. With `shown` reverted to `display()` it fails at the first assertion. Unit tests: `display.rs` (tilde, sibling, root/relative home, `$HOME`), `status_paths_are_shown_in_yaml_and_canonical_in_json` (`lokr.rs`), `the_prompt_shows_the_archive_and_the_unlock_sends_it_canonical` (`client.rs`), `no_match_names_an_archive_under_home_with_a_tilde` (`select/tests.rs`). `missing_watch_path_is_inactive_and_the_others_run` now asserts the JSON watcher `path` and `archive` canonical beside a `~` reason.
+- Published surfaces: the README `status` example and a new **Paths** paragraph, and `plugin/skills/status/SKILL.md`'s example plus one line on the rule.
+
+### Deviations
+- The plan lists specific line sites in `lokr.rs`, `select.rs` and `server.rs`; the design text says "every archive path in CLI lines and in daemon-built messages". The engine's errors, the other daemon refusals (destination, watched folder, add plan, watch entry, custody, checkout) and the prompts reach the user too, so they go through `shown` as well. Same rule, applied to every site that reaches the user, not only the listed lines.
+- Daemon log lines (`log::info!` etc. built with `display()`) stay canonical: they are not user output, and several e2e tests match them. A log line that embeds an error (`{e:#}`) carries that error's `~` text.
+- `daemon install|uninstall|status` lines (unit file, socket) are not archive paths and stay canonical; the generic I/O contexts in the daemon (`cannot stat`, `cannot list`, `cannot remove` on runtime-dir paths) also stay as they were.
+- The stress suite's stdout assertions (`crates/lokr/tests/stress.rs`) are updated to `s.env.shown(...)`; the suite only compiled here (it runs for hours, on demand only).
+
+### Tradeoffs
+- `shown` reads the home dir on each call vs caching it once: a call per printed path is cheap, and a cached value would need a global or a parameter threaded through every error type.
+- A format-aware `StatusView` vs a separate YAML view type: one struct with a mapping function keeps the two formats from drifting in shape; only the path text differs.
+
+### Open questions
+- None.

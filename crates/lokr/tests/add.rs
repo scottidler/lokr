@@ -104,7 +104,7 @@ fn add_removes_sources_after_verify() {
         text(&out.stdout),
         format!(
             "{}: added 10, replaced 0, unchanged 0\n  docs\n  docs/a.txt\n  docs/hollow\n  docs/hollow/deeper\n  docs/sub\n  docs/sub/b.txt\n  docs/sub/empty.dat\n  c.txt\n  x.log\n  y.log\n",
-            archive.display()
+            env.shown(&archive)
         )
     );
 
@@ -249,9 +249,9 @@ fn add_keeps_source_changed_during_write() {
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     let err = text(&out.stderr);
     assert!(err.contains("1 sources archived but not deleted"), "{err}");
-    assert!(err.contains(&a.display().to_string()), "{err}");
+    assert!(err.contains(&env.shown(&a)), "{err}");
     assert!(err.contains("changed after it was archived"), "{err}");
-    assert!(!err.contains(&b.display().to_string()), "{err}");
+    assert!(!err.contains(&env.shown(&b)), "{err}");
 
     let archive = work.join("box.7z");
     assert!(holds(&archive, "a.txt", b"alpha"));
@@ -290,10 +290,10 @@ if [ "$1" = after-stage ] && [ "$2" = {b} ]; then replace {b} 'bravo v2'; fi"#,
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     let err = text(&out.stderr);
     assert!(
-        err.contains(&format!("  {}: changed after it was archived", a.display())),
+        err.contains(&format!("  {}: changed after it was archived", env.shown(&a))),
         "{err}"
     );
-    assert!(!err.contains(&b.display().to_string()), "{err}");
+    assert!(!err.contains(&env.shown(&b)), "{err}");
 
     let archive = work.join("box.7z");
     assert!(holds(&archive, "a.txt", b"alpha"));
@@ -322,7 +322,7 @@ fn add_leaves_changed_source_under_delete_name_when_name_taken() {
     let staged = names::delete_staging_path_for_pid(&a, daemon_pid(&env));
     let err = text(&out.stderr);
     assert!(
-        err.contains(&format!("{} (now at {})", a.display(), staged.display())),
+        err.contains(&format!("{} (now at {})", env.shown(&a), env.shown(&staged))),
         "{err}"
     );
     assert!(err.contains("left under its delete name"), "{err}");
@@ -529,7 +529,7 @@ fn replace_flag_replaces() {
     let archive = work.join("box.7z");
     assert_eq!(
         text(&out.stdout),
-        format!("{}: added 0, replaced 1, unchanged 0\n", archive.display())
+        format!("{}: added 0, replaced 1, unchanged 0\n", env.shown(&archive))
     );
 
     assert_eq!(archived(&archive).len(), 1);
@@ -672,7 +672,7 @@ fn absolute_file_is_stored_by_its_file_name() {
         text(&out.stdout),
         format!(
             "{}: added 4, replaced 0, unchanged 0\n  x.jpg\n  a.pdf\n  b.log\n  c.txt\n",
-            archive.display()
+            env.shown(&archive)
         )
     );
     assert_eq!(
@@ -763,8 +763,8 @@ fn same_name_from_two_dirs_in_one_add_is_refused() {
     assert!(
         err.contains(&format!(
             "{} and {} would both be stored as \"notes.txt\"",
-            a.display(),
-            b.display()
+            env.shown(&a),
+            env.shown(&b)
         )),
         "{err}"
     );
@@ -791,7 +791,10 @@ fn second_add_of_a_different_same_named_file_keeps_both() {
     assert!(out.status.success(), "first add: {}", text(&out.stderr));
     assert_eq!(
         text(&out.stdout),
-        format!("{}: added 1, replaced 0, unchanged 0\n  notes.txt\n", archive.display())
+        format!(
+            "{}: added 1, replaced 0, unchanged 0\n  notes.txt\n",
+            env.shown(&archive)
+        )
     );
 
     let out = env.lokr(&["--password-stdin", "add", "box.7z", "b/notes.txt"], &new_archive());
@@ -805,7 +808,7 @@ fn second_add_of_a_different_same_named_file_keeps_both() {
         text(&out.stdout),
         format!(
             "{}: added 1, replaced 0, unchanged 0\n  {kept_as}  (kept both: notes.txt already held different bytes)\n",
-            archive.display()
+            env.shown(&archive)
         )
     );
     assert_eq!(archived(&archive).len(), 2);
@@ -869,7 +872,7 @@ fn add_255_byte_name_deletes_the_source() {
     let archive = work.join("long.7z");
     assert_eq!(
         text(&out.stdout),
-        format!("{}: added 1, replaced 0, unchanged 0\n  {name}\n", archive.display())
+        format!("{}: added 1, replaced 0, unchanged 0\n  {name}\n", env.shown(&archive))
     );
     assert!(holds(&archive, &name, &bytes));
     assert!(!work.join(&name).exists(), "the source is deleted");
@@ -900,7 +903,7 @@ fn add_2000_files_under_a_1024_fd_soft_limit() {
     let stdout = text(&out.stdout);
     assert_eq!(
         counts_line(&stdout),
-        format!("{}: added 2001, replaced 0, unchanged 0", archive.display())
+        format!("{}: added 2001, replaced 0, unchanged 0", env.shown(&archive))
     );
     assert_eq!(added_names(&stdout).len(), 2001, "every name fits under the reply cap");
     corpus::assert_archive_eq(&archive, PASSWORD, &model);

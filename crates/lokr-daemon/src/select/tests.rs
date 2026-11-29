@@ -413,3 +413,21 @@ fn an_unmatched_get_operand_is_a_no_match() {
         "{err}"
     );
 }
+
+/// E1: the daemon builds the no-match message, and names an archive under the home dir as `~/...`.
+#[test]
+fn no_match_names_an_archive_under_home_with_a_tilde() {
+    let home = std::env::home_dir().expect("a home dir");
+    let miss = NoMatch {
+        operand: "nope.pdf".to_string(),
+        archive: home.join("docs/box.7z"),
+        suggestion: None,
+        glob_hint: false,
+    };
+    assert_eq!(miss.to_string(), "nope.pdf matches no entry in ~/docs/box.7z");
+    let elsewhere = NoMatch {
+        archive: PathBuf::from("/srv/box.7z"),
+        ..miss
+    };
+    assert_eq!(elsewhere.to_string(), "nope.pdf matches no entry in /srv/box.7z");
+}

@@ -134,7 +134,7 @@ fn lifecycle_round_trip_is_byte_identical() {
         counts_line(&out),
         format!(
             "{}: added {}, replaced 0, unchanged 0",
-            first_archive.display(),
+            env.shown(&first_archive),
             first.len()
         )
     );
@@ -198,7 +198,7 @@ fn lifecycle_round_trip_is_byte_identical() {
     let out = lokr_ok(&env, &["add", "--replace", "first.7z", "corpus"], &line(FIRST_PW));
     assert_eq!(
         out,
-        format!("{}: added 0, replaced 2, unchanged 3\n", first_archive.display())
+        format!("{}: added 0, replaced 2, unchanged 3\n", env.shown(&first_archive))
     );
     corpus::assert_archive_eq(&first_archive, FIRST_PW, &first);
     assert!(
@@ -245,7 +245,7 @@ fn lifecycle_round_trip_is_byte_identical() {
         counts_line(&out),
         format!(
             "{}: added {}, replaced 0, unchanged 0",
-            second_archive.display(),
+            env.shown(&second_archive),
             second.len()
         )
     );
@@ -267,8 +267,8 @@ fn lifecycle_round_trip_is_byte_identical() {
     assert!(
         out.starts_with(&format!(
             "merged {} into {}: added {added}, renamed {renamed}, deduped {deduped}\n",
-            first_archive.display(),
-            second_archive.display()
+            env.shown(&first_archive),
+            env.shown(&second_archive)
         )),
         "{out}"
     );
@@ -314,7 +314,7 @@ fn lifecycle_round_trip_is_byte_identical() {
         for step in steps {
             let (stdout, expected_removed) = step.apply(&env, archive, password, model);
             assert!(
-                stdout.starts_with(&format!("{}: removed {expected_removed}\n", archive.display())),
+                stdout.starts_with(&format!("{}: removed {expected_removed}\n", env.shown(archive))),
                 "{step:?}: {stdout}"
             );
             corpus::assert_archive_eq(archive, password, model);

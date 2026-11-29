@@ -6,6 +6,7 @@
 pub mod collision;
 pub mod config;
 pub mod digest;
+pub mod display;
 pub mod engine;
 pub mod entry;
 pub mod identity;

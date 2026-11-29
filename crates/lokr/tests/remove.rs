@@ -107,7 +107,7 @@ impl Fixture {
 
     /// Drop `names` from the model; the stdout of the rm that removed them must list exactly them.
     fn removed(&mut self, stdout: &str, names: &[String]) {
-        assert_eq!(stdout, expected_stdout(&self.archive, names));
+        assert_eq!(stdout, expected_stdout(&self.env.shown(&self.archive), names));
         for name in names {
             self.model
                 .remove(name)
@@ -133,10 +133,11 @@ impl Fixture {
 }
 
 /// `lokr rm`'s stdout for `names`, sorted, all listed.
-fn expected_stdout(archive: &Path, names: &[String]) -> String {
+/// `archive` as the rm line shows it (`Env::shown`).
+fn expected_stdout(archive: &str, names: &[String]) -> String {
     let mut sorted = names.to_vec();
     sorted.sort();
-    let mut out = format!("{}: removed {}\n", archive.display(), sorted.len());
+    let mut out = format!("{archive}: removed {}\n", sorted.len());
     for name in sorted {
         out.push_str(&format!("  {name}\n"));
     }
@@ -211,7 +212,7 @@ fn rm_literal_bracket_name_is_never_a_glob() {
     assert!(
         err.contains(&format!(
             "corpus/names/report[1].pdf matches no entry in {}",
-            fx.archive.display()
+            fx.env.shown(&fx.archive)
         )),
         "a retry is a loud no-match, never a glob onto report1.pdf: {err}"
     );
@@ -296,7 +297,10 @@ fn rm_directory_removes_its_subtree() {
         .lokr(&["--password-stdin", "rm", "implicit.7z", "corpus/small"], &line());
     assert!(out.status.success(), "rm implicit: {}", text(&out.stderr));
     let under = strings(&["corpus/small/note-00.txt", "corpus/small/level2/level3/note-12.txt"]);
-    assert_eq!(text(&out.stdout), expected_stdout(&implicit_archive, &under));
+    assert_eq!(
+        text(&out.stdout),
+        expected_stdout(&fx.env.shown(&implicit_archive), &under)
+    );
     for name in &under {
         implicit.remove(name);
     }
@@ -316,7 +320,7 @@ fn rm_glob_matching_a_dir_takes_its_subtree() {
 #[test]
 fn rm_no_match_exits_1_and_writes_nothing() {
     let fx = Fixture::new(small_corpus());
-    let archive = fx.archive.display().to_string();
+    let archive = fx.env.shown(&fx.archive);
     let err = fx.rm_refused(&["corpus/sizes/one.bin", "corpus/nope.bin"]);
     assert!(
         err.contains(&format!("corpus/nope.bin matches no entry in {archive}")),
@@ -367,7 +371,7 @@ fn rm_missing_archive_fails_before_any_password() {
     assert_eq!(out.status.code(), Some(1));
     let err = text(&out.stderr);
     assert!(
-        err.contains(&format!("no archive at {}", env.work().join("nope.7z").display())),
+        err.contains(&format!("no archive at {}", env.shown(env.work().join("nope.7z")))),
         "{err}"
     );
 
@@ -384,7 +388,7 @@ fn rm_missing_archive_fails_before_any_password() {
     assert!(
         err.contains(&format!(
             "{} has a plaintext header; lokr does not write to it",
-            plain.display()
+            env.shown(&plain)
         )),
         "{err}"
     );
@@ -412,7 +416,7 @@ fn rm_refused_while_checked_out() {
     assert!(
         err.contains(&format!(
             "{} has a live checkout ({id}); check it in first",
-            fx.archive.display()
+            fx.env.shown(&fx.archive)
         )),
         "{err}"
     );
@@ -499,7 +503,7 @@ fn rm_waits_for_a_checkout_in_progress() {
     assert!(
         err.contains(&format!(
             "{} has a live checkout ({id}); check it in first",
-            fx.archive.display()
+            fx.env.shown(&fx.archive)
         )),
         "{err}"
     );

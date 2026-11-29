@@ -328,7 +328,7 @@ fn missing_watch_path_is_inactive_and_the_others_run() {
             "archive": missing.join("box.7z").display().to_string(),
             "state": "inactive",
             "pending": 0,
-            "reason": format!("watch path {} does not exist", missing.display()),
+            "reason": format!("watch path {} does not exist", w.env.shown(&missing)),
             "fix": "fix that watch entry in the lokr config, then restart lokr-daemon",
         })
     );
@@ -336,7 +336,7 @@ fn missing_watch_path_is_inactive_and_the_others_run() {
     assert_eq!(watchers[1]["state"], "waiting for key");
     assert!(
         w.log()
-            .contains(&format!("watch path {} does not exist", missing.display())),
+            .contains(&format!("watch path {} does not exist", w.env.shown(&missing))),
         "{}",
         w.log()
     );
