@@ -245,7 +245,7 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Response {
         Request::Checkout { archive, duration } => {
             on_worker(daemon, move |daemon| checkout(daemon, &archive, duration.as_deref())).await
         }
-        Request::Checkin { id } => on_worker(daemon, move |daemon| checkin(daemon, &id)).await,
+        Request::Checkin { id_or_archive } => on_worker(daemon, move |daemon| checkin(daemon, &id_or_archive)).await,
         Request::Merge { src, dst } => on_worker(daemon, move |daemon| merge(daemon, &src, &dst)).await,
         Request::Remove { archive, names, glob } => {
             on_worker(daemon, move |daemon| remove(daemon, &archive, &names, glob)).await
@@ -269,7 +269,7 @@ pub fn request_subject(request: &Request) -> String {
         Request::Unlock { archive, .. } => format!("unlock {archive}"),
         Request::Add { archive, .. } => format!("add {archive}"),
         Request::Checkout { archive, .. } => format!("checkout {archive}"),
-        Request::Checkin { id } => format!("checkin {id}"),
+        Request::Checkin { id_or_archive } => format!("checkin {id_or_archive}"),
         Request::Merge { src, dst } => format!("merge {src} into {dst}"),
         Request::Remove { archive, .. } => format!("rm {archive}"),
         Request::List { archive } => format!("ls {archive}"),
@@ -315,7 +315,7 @@ fn checkout(daemon: &Daemon, archive: &str, duration: Option<&str>) -> Result<Re
             });
         }
     };
-    let manifest = daemon.checkouts.create(&identity, &key, duration)?;
+    let manifest = daemon.checkouts.checkout(&identity, &key, duration)?;
     Ok(Response::Ok {
         result: OpResult::CheckedOut {
             dir: daemon.checkouts.dir_of(&manifest.id).display().to_string(),
@@ -325,9 +325,39 @@ fn checkout(daemon: &Daemon, archive: &str, duration: Option<&str>) -> Result<Re
     })
 }
 
+/// The checkout id `checkin` acts on. An absolute path naming an existing file is an archive: its
+/// one checkout, and none or several is an error naming the fix. Anything else is an id.
+fn checkin_target(daemon: &Daemon, id_or_archive: &str) -> Result<String> {
+    let path = Path::new(id_or_archive);
+    if !(path.is_absolute() && path.is_file()) {
+        return Ok(id_or_archive.to_string());
+    }
+    let identity = custody::identity_of(id_or_archive)?;
+    let ids = daemon.checkouts.live_of(&identity)?;
+    match ids.as_slice() {
+        [id] => {
+            log::debug!("checkin_target: {} is checkout {id}", identity.display());
+            Ok(id.clone())
+        }
+        [] => bail!(
+            "{} has no checkout; run lokr checkout {} to make one",
+            identity.display(),
+            identity.display()
+        ),
+        many => bail!(
+            "{} has {} checkouts ({}); check one in by id",
+            identity.display(),
+            many.len(),
+            many.join(", ")
+        ),
+    }
+}
+
 /// Settle the checkout now, as expiry would. A key is asked for only when there is something to
 /// write back. A checkout an expiry finished meanwhile is reported as checked in.
-fn checkin(daemon: &Daemon, id: &str) -> Result<Response> {
+fn checkin(daemon: &Daemon, id_or_archive: &str) -> Result<Response> {
+    let id = checkin_target(daemon, id_or_archive)?;
+    let id = id.as_str();
     if !is_valid_id(id) {
         bail!("malformed checkout id {id:?}");
     }

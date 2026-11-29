@@ -65,6 +65,7 @@ impl Fixture {
             Arc::clone(keys),
             Arc::new(AddSeams::none()),
             WatchSeams::none(),
+            Arc::new(Mutex::new(WatchState::Watching { pending: 0 })),
         )
     }
 
@@ -197,7 +198,10 @@ fn start_marks_an_archive_outside_the_watch_dir_inactive() {
     let watchers = Watchers::start(&[escaping], &context);
     let status = watchers.status();
     assert_eq!(status.len(), 1);
-    assert!(!status[0].active, "{status:?}");
+    assert!(
+        matches!(&status[0].state, WatchState::Inactive { reason } if reason.contains("which is not in the watch path")),
+        "{status:?}"
+    );
     watchers.shutdown();
 }
 
@@ -221,7 +225,14 @@ fn every_configured_archive_is_excluded() {
         ..fx.config(&["*"])
     };
     let watchers = Watchers::start(&[first, second], &context);
-    assert!(watchers.status().iter().all(|w| w.active), "{:?}", watchers.status());
+    assert!(
+        watchers
+            .status()
+            .iter()
+            .all(|w| matches!(w.state, WatchState::WaitingForKey { .. })),
+        "{:?}",
+        watchers.status()
+    );
     let specs = watchers.specs();
     assert_eq!(specs.len(), 2);
     for spec in &specs {
@@ -392,6 +403,61 @@ fn no_key_holds_the_batch_until_a_flush() {
     assert_eq!(fx.archived().len(), 1);
 }
 
+/// G4: the state a watcher publishes names a missing key and counts the files waiting, and turns
+/// to watching once a key is cached; the count drops when the batch is archived.
+#[test]
+fn published_state_names_a_missing_key_and_counts_pending() {
+    let fx = Fixture::new();
+    let keys = Arc::new(Mutex::new(KeyStore::default()));
+    let state = Arc::new(Mutex::new(WatchState::Watching { pending: 0 }));
+    let mut worker = Worker::new(
+        fx.spec(&["*.pdf"]),
+        Arc::clone(&keys),
+        Arc::new(AddSeams::none()),
+        WatchSeams::none(),
+        Arc::clone(&state),
+    );
+    let shown = || state.lock().unwrap().clone();
+    worker.publish();
+    assert_eq!(shown(), WatchState::WaitingForKey { pending: 0 });
+    let a = fx.write("a.pdf", b"alpha");
+    worker.on_event(closed(&a));
+    worker.tick(later());
+    worker.publish();
+    assert_eq!(shown(), WatchState::WaitingForKey { pending: 1 });
+    keys.lock().unwrap().insert(fx.dir().join("box.7z"), PW).unwrap();
+    worker.publish();
+    assert_eq!(shown(), WatchState::Watching { pending: 1 }, "held until a flush");
+    worker.flush();
+    worker.tick(later() + DEBOUNCE);
+    worker.publish();
+    assert!(!a.exists());
+    assert_eq!(shown(), WatchState::Watching { pending: 0 });
+}
+
+/// G4: a key resolution that fails for another reason than a missing key is a key error with its
+/// message, held until an unlock flushes the batch.
+#[test]
+fn a_failed_key_resolution_is_a_key_error_until_a_flush() {
+    let fx = Fixture::new();
+    let keys = Arc::new(Mutex::new(KeyStore::default()));
+    let mut worker = fx.worker(&["*.pdf"], &keys);
+    fs::write(fx.dir().join("box.7z"), b"not a 7z archive").unwrap();
+    let a = fx.write("a.pdf", b"alpha");
+    worker.on_event(closed(&a));
+    worker.tick(later());
+    match worker.current_state() {
+        WatchState::KeyError { pending, message } => {
+            assert_eq!(pending, 1);
+            assert!(!message.is_empty());
+        }
+        other => panic!("expected a key error, got {other:?}"),
+    }
+    assert!(a.exists(), "a key error leaves the file in place");
+    worker.flush();
+    assert_eq!(worker.current_state(), WatchState::WaitingForKey { pending: 1 });
+}
+
 #[test]
 fn a_rejected_batch_is_logged_and_dropped() {
     let fx = Fixture::new();
@@ -426,9 +492,13 @@ fn start_keeps_the_others_when_one_path_is_missing() {
     let watchers = Watchers::start(&[missing, fx.config(&["*.pdf"])], &context);
     let status = watchers.status();
     assert_eq!(status.len(), 2);
-    assert!(!status[0].active && status[0].path.ends_with("nope"), "{status:?}");
     assert!(
-        status[1].active && status[1].archive.ends_with("inbox/box.7z"),
+        status[0].path.ends_with("nope")
+            && matches!(&status[0].state, WatchState::Inactive { reason } if reason.contains("does not exist")),
+        "{status:?}"
+    );
+    assert!(
+        status[1].archive.ends_with("inbox/box.7z") && matches!(status[1].state, WatchState::WaitingForKey { .. }),
         "{status:?}"
     );
     watchers.flush(&fx.dir().join("box.7z")).unwrap();

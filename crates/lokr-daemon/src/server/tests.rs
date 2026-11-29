@@ -343,7 +343,13 @@ async fn checkout_asks_for_a_password_then_extracts_and_checkin_removes_it() {
     };
     assert_eq!(std::fs::read(PathBuf::from(&co_dir).join("a.txt")).unwrap(), b"alpha");
 
-    let response = exchange(&d, Request::Checkin { id: id.clone() }).await;
+    let response = exchange(
+        &d,
+        Request::Checkin {
+            id_or_archive: id.clone(),
+        },
+    )
+    .await;
     assert_eq!(
         response,
         Response::Ok {
@@ -390,9 +396,25 @@ async fn checkout_of_a_missing_archive_or_bad_duration_fails_before_a_password()
 #[tokio::test]
 async fn checkin_of_an_unknown_id_is_an_error() {
     let d = daemon();
-    let message = error_message(exchange(&d, Request::Checkin { id: "0123abcd".into() }).await);
+    let message = error_message(
+        exchange(
+            &d,
+            Request::Checkin {
+                id_or_archive: "0123abcd".into(),
+            },
+        )
+        .await,
+    );
     assert_eq!(message, "no checkout 0123abcd");
-    let message = error_message(exchange(&d, Request::Checkin { id: "../x".into() }).await);
+    let message = error_message(
+        exchange(
+            &d,
+            Request::Checkin {
+                id_or_archive: "../x".into(),
+            },
+        )
+        .await,
+    );
     assert!(message.contains("malformed checkout id"), "{message}");
 }
 
@@ -594,7 +616,9 @@ fn request_subject_names_kind_and_archive_never_a_password() {
         "merge /s.7z into /d.7z"
     );
     assert_eq!(
-        request_subject(&Request::Checkin { id: "0123abcd".into() }),
+        request_subject(&Request::Checkin {
+            id_or_archive: "0123abcd".into()
+        }),
         "checkin 0123abcd"
     );
     assert_eq!(request_subject(&Request::Status), "status");

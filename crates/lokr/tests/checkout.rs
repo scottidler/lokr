@@ -426,8 +426,11 @@ fn failed_extract_removes_partial_dir() {
     drop(daemon);
 }
 
+/// `--for` overrides the configured default, and a second checkout of the archive reuses the
+/// first and extends its expiry to the later of the two (it was: a shorter second checkout got
+/// its own dir with the shorter deadline).
 #[test]
-fn for_overrides_the_configured_default() {
+fn for_overrides_the_default_and_a_reuse_extends_to_the_later_deadline() {
     let env = Env::new();
     make_box(&env);
     let config = env.root().join("config/lokr");
@@ -445,21 +448,105 @@ fn for_overrides_the_configured_default() {
         let at = humantime::parse_rfc3339(at).expect("rfc3339");
         at.duration_since(SystemTime::now()).expect("in the future")
     };
-    let default = expires(&checkout(&env, &["box.7z"]));
-    let short = expires(&checkout(&env, &["box.7z", "--for", "5m"]));
+    let dir = checkout(&env, &["box.7z", "--for", "5m"]);
+    let short = expires(&dir);
     // The deadline is rounded up to whole seconds: never earlier than asked, at most 1s later.
-    assert!(
-        default > Duration::from_secs(7100) && default <= Duration::from_secs(7201),
-        "{default:?}"
-    );
     assert!(
         short > Duration::from_secs(200) && short <= Duration::from_secs(301),
         "{short:?}"
+    );
+    assert_eq!(checkout(&env, &["box.7z"]), dir, "the second checkout reuses the first");
+    let default = expires(&dir);
+    assert!(
+        default > Duration::from_secs(7100) && default <= Duration::from_secs(7201),
+        "extended to the 2h default: {default:?}"
+    );
+    assert_eq!(checkout(&env, &["box.7z", "--for", "5m"]), dir);
+    let kept = expires(&dir);
+    assert!(
+        kept > Duration::from_secs(7000),
+        "a shorter --for never shortens it: {kept:?}"
     );
 
     let out = env.lokr(&["--password-stdin", "checkout", "box.7z", "--for", "0s"], "");
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out.stderr).contains("longer than zero"), "{}", text(&out.stderr));
+    drop(daemon);
+}
+
+/// G5: a second `lokr checkout` of an archive prints the same dir and id, the edit made in it
+/// intact, and makes no second plaintext copy.
+#[test]
+fn second_checkout_returns_the_same_dir() {
+    let env = Env::new();
+    make_box(&env);
+    let daemon = start(&env);
+    let dir = checkout(&env, &["box.7z"]);
+    fs::write(dir.join("a.txt"), b"alpha edited").expect("edit");
+
+    let out = env.lokr(&["--password-stdin", "checkout", "box.7z"], &stdin());
+    assert!(out.status.success(), "checkout: {}", text(&out.stderr));
+    assert_eq!(PathBuf::from(text(&out.stdout).trim()), dir);
+    assert!(
+        text(&out.stderr).contains(&format!("checkout {} of ", id_of(&dir))),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(fs::read(dir.join("a.txt")).expect("a.txt"), b"alpha edited");
+    let checkouts: Vec<_> = fs::read_dir(env.root().join("run/lokr/checkouts"))
+        .expect("checkouts")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert_eq!(checkouts.len(), 2, "one dir and its manifest: {checkouts:?}");
+    drop(daemon);
+}
+
+/// G5: `lokr checkin <archive>` checks in the archive's one checkout, from any spelling of its
+/// path.
+#[test]
+fn checkin_by_archive_path() {
+    let env = Env::new();
+    let archive = make_box(&env);
+    fs::create_dir(env.work().join("sub")).expect("mkdir sub");
+    let daemon = start(&env);
+    let dir = checkout(&env, &["box.7z"]);
+    fs::write(dir.join("a.txt"), b"alpha edited").expect("edit");
+
+    let out = env.lokr(&["--password-stdin", "checkin", "sub/../box.7z"], &stdin());
+    assert!(out.status.success(), "checkin: {}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        format!("checked in {}: 1 files written back\n", id_of(&dir))
+    );
+    assert!(!dir.exists() && !manifest_of(&dir).exists());
+    assert_eq!(archived(&archive)["a.txt"], sha(b"alpha edited"));
+    drop(daemon);
+}
+
+/// G5: an archive with no checkout is a named error that says how to make one; an argument that
+/// names no file is still taken as an id.
+#[test]
+fn checkin_by_archive_with_no_checkout_is_a_named_error() {
+    let env = Env::new();
+    let archive = make_box(&env);
+    let daemon = start(&env);
+    let out = env.lokr(&["checkin", "box.7z"], "");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        text(&out.stderr),
+        format!(
+            "Error: {} has no checkout; run lokr checkout {} to make one\n",
+            archive.display(),
+            archive.display()
+        )
+    );
+    let out = env.lokr(&["checkin", "nothere.7z"], "");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("malformed checkout id \"nothere.7z\""),
+        "{}",
+        text(&out.stderr)
+    );
     drop(daemon);
 }
 

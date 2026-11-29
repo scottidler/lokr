@@ -1,6 +1,8 @@
 //! Checkouts: an archive decrypted to `$XDG_RUNTIME_DIR/lokr/checkouts/<id>/` (tmpfs) with its
 //! manifest `<id>.json` beside it, until it expires or is checked in.
 //!
+//! - Reuse: one checkout per archive. A checkout of an archive that already has a live one
+//!   returns that one, its expiry extended to the later of the two; see [`Checkouts::checkout`].
 //! - Create: extract into a fresh 0700 dir, then write the manifest. A failed extract (a full
 //!   tmpfs, say) removes the partial dir; the id is handed out only once the manifest exists, so a
 //!   half checkout never exists. The archive lock is held from before the extract until the
@@ -25,7 +27,7 @@ use std::fs::{self, DirBuilder};
 use std::io::{self, Read};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, SystemTime};
 
 use eyre::{Context, Result, bail, eyre};
@@ -215,20 +217,107 @@ impl Checkouts {
         prepare_lock_dir(&self.runtime_dir, self.own_uid)
     }
 
-    /// Decrypt `archive` (an archive identity) into a new checkout that expires after
-    /// `duration`. The duration is checked first, so one out of range fails before any plaintext
-    /// exists. The archive lock is held from before the extract until the checkout is registered,
-    /// and the deadline counts from when the lock is held, so time spent waiting behind another
-    /// write is not taken from the checkout.
-    pub fn create(&self, archive: &Path, key: &ArchiveKey, duration: Duration) -> Result<Manifest> {
-        log::debug!("create: {} for {duration:?}", archive.display());
+    /// Hand out a checkout of `archive` (an archive identity) that lives at least `duration` from
+    /// now. A live checkout of the archive (not expired, not waiting for a key, not being settled:
+    /// `is_reusable`) is reused and its expiry extended to the later of its current one and now +
+    /// `duration`; otherwise the archive is decrypted into a new checkout. The duration is checked
+    /// first, so one out of range fails before any plaintext exists.
+    ///
+    /// One lock order, settlement's: the checkout's op lock, then the archive lock. A candidate is
+    /// found with no lock held, then its op lock is taken (so no settle of it runs), then the
+    /// archive lock, and only then is it re-checked and extended. If it stopped being live
+    /// meanwhile, a new checkout is created while the archive lock is still held. With no
+    /// candidate, the archive lock is taken and the search runs again under it: a checkout
+    /// another request registered meanwhile is reused only if its op lock is free at once
+    /// (`try_lock`, so the order is never inverted into a wait); otherwise a new one is created.
+    ///
+    /// The archive lock is held from before an extract until the checkout is registered, and a
+    /// deadline counts from when the lock is held, so time spent waiting behind another write is
+    /// not taken from the checkout.
+    pub fn checkout(&self, archive: &Path, key: &ArchiveKey, duration: Duration) -> Result<Manifest> {
+        log::debug!("checkout: {} for {duration:?}", archive.display());
         deadline(self.clock.now(), duration)?;
         self.ensure_root()?;
         let locks = self.locks()?;
-        engine::with_archive_lock(&locks, archive, || Ok(self.create_locked(archive, key, duration)))?
+        if let Some((id, op)) = self.reusable(archive)? {
+            let held = op.lock().map_err(|_| eyre!("checkout {id} op lock poisoned"))?;
+            let handed = engine::with_archive_lock(&locks, archive, || {
+                Ok(match self.extend_if_reusable(&id, duration) {
+                    Ok(Some(manifest)) => Ok(manifest),
+                    Ok(None) => self.create_locked(archive, key, duration),
+                    Err(e) => Err(e),
+                })
+            })?;
+            drop(held);
+            return handed;
+        }
+        engine::with_archive_lock(&locks, archive, || {
+            Ok(self.reuse_unheld_or_create(archive, key, duration))
+        })?
     }
 
-    /// [`Checkouts::create`] while holding the archive lock.
+    /// Under the archive lock with no op lock held: reuse a live checkout whose op lock is free at
+    /// once, else create a new one.
+    fn reuse_unheld_or_create(&self, archive: &Path, key: &ArchiveKey, duration: Duration) -> Result<Manifest> {
+        if let Some((id, op)) = self.reusable(archive)? {
+            match op.try_lock() {
+                Ok(held) => {
+                    let extended = self.extend_if_reusable(&id, duration)?;
+                    drop(held);
+                    if let Some(manifest) = extended {
+                        return Ok(manifest);
+                    }
+                }
+                Err(TryLockError::WouldBlock) => {
+                    log::info!("checkout: checkout {id} of {} is being settled", archive.display());
+                }
+                Err(TryLockError::Poisoned(_)) => bail!("checkout {id} op lock poisoned"),
+            }
+        }
+        self.create_locked(archive, key, duration)
+    }
+
+    /// The live checkout of `archive` that expires last, with its op lock, if any.
+    fn reusable(&self, archive: &Path) -> Result<Option<(String, Arc<Mutex<()>>)>> {
+        let now = self.clock.now();
+        Ok(self
+            .state()?
+            .live
+            .values()
+            .filter(|t| t.manifest.archive == archive && is_reusable(t, now))
+            .max_by_key(|t| t.manifest.expires_at)
+            .map(|t| (t.manifest.id.clone(), Arc::clone(&t.op))))
+    }
+
+    /// If checkout `id` is still live, extend its expiry to the later of its current one and now +
+    /// `duration`, save the manifest, and return it. Runs with the state lock held throughout, so
+    /// the scheduler cannot take it as due between the check and the extension.
+    fn extend_if_reusable(&self, id: &str, duration: Duration) -> Result<Option<Manifest>> {
+        let now = self.clock.now();
+        let asked = deadline(now, duration)?;
+        let mut state = self.state()?;
+        let Some(tracked) = state.live.get_mut(id) else {
+            return Ok(None);
+        };
+        if !is_reusable(tracked, now) {
+            log::info!("checkout: checkout {id} is no longer live; creating a new one");
+            return Ok(None);
+        }
+        if asked > tracked.manifest.expires_at {
+            let mut manifest = tracked.manifest.clone();
+            manifest.expires_at = asked;
+            manifest.save(&self.root)?;
+            tracked.manifest = manifest;
+        }
+        log::info!(
+            "checkout: reusing checkout {id} of {}, expires {}",
+            tracked.manifest.archive.display(),
+            format_time(tracked.manifest.expires_at)
+        );
+        Ok(Some(tracked.manifest.clone()))
+    }
+
+    /// Decrypt `archive` into a new checkout, while holding the archive lock.
     fn create_locked(&self, archive: &Path, key: &ArchiveKey, duration: Duration) -> Result<Manifest> {
         let expires_at = deadline(self.clock.now(), duration)?;
         let (id, dir) = self.make_dir()?;
@@ -590,6 +679,12 @@ impl Checkouts {
     pub(crate) fn woken(&self) -> &Notify {
         &self.wake
     }
+}
+
+/// A checkout `checkout` may hand out again: not expired, not waiting for a key, and no expiry in
+/// flight or failed and due for a retry. A settle in progress is excluded by its op lock.
+fn is_reusable(tracked: &Tracked, now: SystemTime) -> bool {
+    tracked.manifest.expires_at > now && !tracked.waiting && !tracked.in_flight && tracked.retry_at.is_none()
 }
 
 /// 8 hex digits from the kernel's CSPRNG.

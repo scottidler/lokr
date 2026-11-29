@@ -38,7 +38,12 @@ fn every_request_round_trips() {
         archive: "/a.7z".into(),
         duration: None,
     });
-    roundtrip_request(Request::Checkin { id: "a1b2c3".into() });
+    roundtrip_request(Request::Checkin {
+        id_or_archive: "a1b2c3".into(),
+    });
+    roundtrip_request(Request::Checkin {
+        id_or_archive: "/a.7z".into(),
+    });
     roundtrip_request(Request::Merge {
         src: "/s.7z".into(),
         dst: "/d.7z".into(),
@@ -127,11 +132,33 @@ fn every_response_round_trips() {
                 expires_at: "2026-11-27T18:00:00Z".into(),
                 unsaved_edits: true,
             }],
-            watchers: vec![WatcherInfo {
-                path: "/w".into(),
-                archive: "s.7z".into(),
-                active: false,
-            }],
+            watchers: vec![
+                WatcherInfo {
+                    path: "/w".into(),
+                    archive: "s.7z".into(),
+                    state: WatchState::Inactive {
+                        reason: "watch path /w does not exist".into(),
+                    },
+                },
+                WatcherInfo {
+                    path: "/v".into(),
+                    archive: "/v/v.7z".into(),
+                    state: WatchState::WaitingForKey { pending: 1 },
+                },
+                WatcherInfo {
+                    path: "/u".into(),
+                    archive: "/u/u.7z".into(),
+                    state: WatchState::KeyError {
+                        pending: 2,
+                        message: "cannot stat /u/u.7z".into(),
+                    },
+                },
+                WatcherInfo {
+                    path: "/t".into(),
+                    archive: "/t/t.7z".into(),
+                    state: WatchState::Watching { pending: 0 },
+                },
+            ],
         }),
     });
     roundtrip_response(Response::NeedPassword {
@@ -145,8 +172,25 @@ fn every_response_round_trips() {
 fn wire_shape_is_tagged_and_versioned() {
     let line = encode_line(Request::Status).unwrap();
     assert_eq!(line, "{\"version\":1,\"type\":\"status\"}\n");
-    let line = encode_line(Request::Checkin { id: "q".into() }).unwrap();
-    assert_eq!(line, "{\"version\":1,\"type\":\"checkin\",\"id\":\"q\"}\n");
+    let line = encode_line(Request::Checkin {
+        id_or_archive: "q".into(),
+    })
+    .unwrap();
+    assert_eq!(line, "{\"version\":1,\"type\":\"checkin\",\"id_or_archive\":\"q\"}\n");
+}
+
+/// G4: a watcher's state is flattened into its object, tagged `state`, kebab-case.
+#[test]
+fn watcher_state_is_flattened_and_tagged() {
+    let info = WatcherInfo {
+        path: "/w".into(),
+        archive: "/w/w.7z".into(),
+        state: WatchState::WaitingForKey { pending: 1 },
+    };
+    assert_eq!(
+        serde_json::to_string(&info).unwrap(),
+        "{\"path\":\"/w\",\"archive\":\"/w/w.7z\",\"state\":\"waiting-for-key\",\"pending\":1}"
+    );
 }
 
 #[test]
@@ -245,7 +289,7 @@ fn encode_line_into_matches_encode_line() {
 #[test]
 fn encode_line_into_refuses_oversized_line() {
     let request = Request::Checkin {
-        id: "x".repeat(MAX_LINE_BYTES),
+        id_or_archive: "x".repeat(MAX_LINE_BYTES),
     };
     let mut out = Vec::new();
     assert!(matches!(

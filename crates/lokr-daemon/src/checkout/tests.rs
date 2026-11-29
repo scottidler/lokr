@@ -91,7 +91,7 @@ fn create_extracts_and_writes_the_manifest() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
-        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap();
     let dir = checkouts.dir_of(&manifest.id);
     assert_eq!(fs::read(dir.join("d/b.txt")).unwrap(), b"bravo");
@@ -114,7 +114,7 @@ fn failed_extract_removes_the_partial_dir() {
         ..CheckoutSeams::none()
     });
     let err = checkouts
-        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap_err();
     assert!(format!("{err:#}").contains("No space left on device"), "{err:#}");
     assert_eq!(fs::read_dir(checkouts.root()).unwrap().count(), 0);
@@ -140,15 +140,13 @@ fn live_of_lists_only_that_archives_checkouts() {
     let checkouts = fx.checkouts();
     assert!(checkouts.live_of(&fx.archive()).unwrap().is_empty());
     let first = checkouts
-        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap();
-    let second = checkouts
-        .create(&fx.archive(), &key(), Duration::from_secs(60))
-        .unwrap();
-    let elsewhere = checkouts.create(&other, &key(), Duration::from_secs(60)).unwrap();
-    let mut expected = vec![first.id.clone(), second.id];
-    expected.sort();
-    assert_eq!(checkouts.live_of(&fx.archive()).unwrap(), expected);
+    let elsewhere = checkouts.checkout(&other, &key(), Duration::from_secs(60)).unwrap();
+    assert_eq!(
+        checkouts.live_of(&fx.archive()).unwrap(),
+        std::slice::from_ref(&first.id)
+    );
     assert_eq!(checkouts.live_of(&other).unwrap(), [elsewhere.id]);
     assert_eq!(
         checkouts.settle(&first.id, Some(&key()), SettleMode::Finish).unwrap(),
@@ -157,11 +155,169 @@ fn live_of_lists_only_that_archives_checkouts() {
             saved_as: Vec::new()
         }
     );
-    assert_eq!(
-        checkouts.live_of(&fx.archive()).unwrap().len(),
-        1,
+    assert!(
+        checkouts.live_of(&fx.archive()).unwrap().is_empty(),
         "a checked-in checkout is not live"
     );
+}
+
+/// G5, inverting the old two-checkouts-two-ids rule: a second checkout of an archive returns the
+/// live one, its edits intact, with the expiry extended to the later of the two deadlines and the
+/// manifest saved with it. A shorter `--for` never shortens it.
+#[test]
+fn a_second_checkout_reuses_the_live_one_and_extends_to_the_later_deadline() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    let first = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    fs::write(checkouts.dir_of(&first.id).join("a.txt"), b"edited").unwrap();
+    fx.clock.advance(Duration::from_secs(10));
+
+    let longer = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(600))
+        .unwrap();
+    assert_eq!(longer.id, first.id);
+    assert_eq!(
+        longer.expires_at,
+        deadline(fx.clock.now(), Duration::from_secs(600)).unwrap()
+    );
+    assert_eq!(
+        Manifest::load(&manifest_path(checkouts.root(), &first.id)).unwrap(),
+        longer,
+        "the extension is saved"
+    );
+    assert_eq!(fs::read(checkouts.dir_of(&first.id).join("a.txt")).unwrap(), b"edited");
+
+    let shorter = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(shorter.id, first.id);
+    assert_eq!(shorter.expires_at, longer.expires_at, "never shortened");
+    assert_eq!(checkouts.live_ids().unwrap(), [first.id]);
+}
+
+/// G5: an expired checkout, or one whose expiry is waiting for a key, is not live: a checkout
+/// makes a new one beside it.
+#[test]
+fn an_expired_or_key_waiting_checkout_is_not_reused() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    let stale = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    fx.clock.advance(Duration::from_secs(61));
+    let fresh = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    assert_ne!(fresh.id, stale.id, "an expired checkout is not reused");
+
+    fx.clock.advance(Duration::from_secs(61));
+    let due = checkouts.take_due().unwrap().0;
+    assert_eq!(due.len(), 2);
+    for id in &due {
+        checkouts.attempt_done(id, Attempt::NeedsKey).unwrap();
+    }
+    fx.clock.advance(Duration::from_secs(1));
+    let newest = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    assert!(!due.contains(&newest.id), "a checkout waiting for a key is not reused");
+}
+
+/// G5: `is_reusable` refuses a checkout waiting for a key on its own, not only through its expiry
+/// (the scheduler only parks expired checkouts, so the expiry check alone would also refuse it).
+#[test]
+fn a_key_waiting_checkout_is_never_reusable() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    let manifest = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let mut state = checkouts.state().unwrap();
+    let tracked = state.live.get_mut(&manifest.id).unwrap();
+    assert!(is_reusable(tracked, fx.clock.now()));
+    tracked.waiting = true;
+    assert!(!is_reusable(tracked, fx.clock.now()));
+    tracked.waiting = false;
+    tracked.in_flight = true;
+    assert!(!is_reusable(tracked, fx.clock.now()));
+}
+
+/// G5: the candidate is re-checked once its op lock and the archive lock are held. One that
+/// expired and was taken by the scheduler while the checkout waited is not extended; a new
+/// checkout is made beside it.
+#[test]
+fn a_candidate_that_expires_while_the_checkout_waits_is_not_extended() {
+    use std::sync::mpsc;
+    let fx = Fixture::new();
+    let checkouts = Arc::new(fx.checkouts());
+    let first = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let op = Arc::clone(&checkouts.state().unwrap().live[&first.id].op);
+    let held = op.lock().unwrap();
+    let (done_tx, done_rx) = mpsc::channel::<Manifest>();
+    let asker = {
+        let (checkouts, archive) = (Arc::clone(&checkouts), fx.archive());
+        std::thread::spawn(move || {
+            done_tx
+                .send(checkouts.checkout(&archive, &key(), Duration::from_secs(600)).unwrap())
+                .unwrap();
+        })
+    };
+    assert!(done_rx.recv_timeout(Duration::from_millis(300)).is_err());
+    fx.clock.advance(Duration::from_secs(61));
+    assert_eq!(checkouts.take_due().unwrap().0, std::slice::from_ref(&first.id));
+    drop(held);
+    let second = done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    asker.join().unwrap();
+    assert_ne!(second.id, first.id, "an expiring checkout was handed out");
+    assert_eq!(
+        checkouts.state().unwrap().live[&first.id].manifest.expires_at,
+        first.expires_at,
+        "the expiring checkout was not extended"
+    );
+}
+
+/// G5 lock order: a checkout takes the candidate's op lock before the archive lock, so it waits
+/// behind a settle of that checkout, then re-checks it. One checked in meanwhile is not handed
+/// out; a new checkout is made instead.
+#[test]
+fn a_checkout_waits_behind_a_settle_and_does_not_reuse_what_it_removed() {
+    use std::sync::mpsc;
+    let fx = Fixture::new();
+    let checkouts = Arc::new(fx.checkouts());
+    let first = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let op = Arc::clone(&checkouts.state().unwrap().live[&first.id].op);
+    let held = op.lock().unwrap();
+    let (done_tx, done_rx) = mpsc::channel::<Manifest>();
+    let asker = {
+        let (checkouts, archive) = (Arc::clone(&checkouts), fx.archive());
+        std::thread::spawn(move || {
+            done_tx
+                .send(checkouts.checkout(&archive, &key(), Duration::from_secs(60)).unwrap())
+                .unwrap();
+        })
+    };
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the checkout did not wait for the op lock"
+    );
+    assert!(matches!(
+        checkouts
+            .settle_locked(&first.id, Some(&key()), SettleMode::Finish)
+            .unwrap(),
+        Settled::CheckedIn { .. }
+    ));
+    drop(held);
+    let second = done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    asker.join().unwrap();
+    assert_ne!(second.id, first.id);
+    assert!(checkouts.dir_of(&second.id).join("a.txt").exists());
+    assert_eq!(checkouts.live_ids().unwrap(), [second.id]);
 }
 
 /// `rm`'s live-checkout check runs under the archive lock, so a checkout must hold that lock from
@@ -186,7 +342,7 @@ fn create_holds_the_archive_lock_until_the_checkout_is_registered() {
     }));
     let creator = {
         let (checkouts, archive) = (Arc::clone(&checkouts), fx.archive());
-        std::thread::spawn(move || checkouts.create(&archive, &key(), Duration::from_secs(60)).unwrap())
+        std::thread::spawn(move || checkouts.checkout(&archive, &key(), Duration::from_secs(60)).unwrap())
     };
     paused_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let (locked_tx, locked_rx) = mpsc::channel::<Vec<String>>();
@@ -237,7 +393,7 @@ fn a_checkout_waiting_for_the_lock_gets_its_full_duration() {
     locked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let creator = {
         let (checkouts, archive) = (Arc::clone(&checkouts), fx.archive());
-        std::thread::spawn(move || checkouts.create(&archive, &key(), Duration::from_secs(60)).unwrap())
+        std::thread::spawn(move || checkouts.checkout(&archive, &key(), Duration::from_secs(60)).unwrap())
     };
     std::thread::sleep(Duration::from_millis(300));
     fx.clock.advance(Duration::from_secs(600));
@@ -259,7 +415,7 @@ fn a_failing_before_track_seam_leaves_no_checkout() {
         ..CheckoutSeams::none()
     });
     let err = checkouts
-        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap_err();
     assert!(format!("{err:#}").contains("paused too long"), "{err:#}");
     assert_eq!(
@@ -291,7 +447,7 @@ fn failed_extract_reports_a_partial_dir_it_could_not_remove() {
         ..CheckoutSeams::none()
     });
     let err = checkouts
-        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap_err();
     let message = format!("{err:#}");
     assert!(!message.contains("nothing was left behind"), "{message}");
@@ -322,7 +478,7 @@ fn an_out_of_range_duration_fails_before_extracting() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     for duration in [Duration::MAX, Duration::from_secs(10_000 * 366 * 86_400)] {
-        let err = checkouts.create(&fx.archive(), &key(), duration).unwrap_err();
+        let err = checkouts.checkout(&fx.archive(), &key(), duration).unwrap_err();
         assert!(format!("{err:#}").contains("is too long"), "{err:#}");
         assert!(
             !checkouts.root().exists() || fs::read_dir(checkouts.root()).unwrap().count() == 0,
@@ -338,7 +494,7 @@ fn a_sub_second_duration_is_not_due_at_once() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
-        .create(&fx.archive(), &key(), Duration::from_millis(1))
+        .checkout(&fx.archive(), &key(), Duration::from_millis(1))
         .unwrap();
     assert!(manifest.expires_at > fx.clock.now());
     assert!(checkouts.take_due().unwrap().0.is_empty());
@@ -380,11 +536,11 @@ fn settlement_unlinks_a_legacy_sidecar() {
     let before = fx.contents();
     let checkouts = fx.checkouts();
     let outer = checkouts
-        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap();
     let dir = checkouts.dir_of(&outer.id);
     let nested = checkouts
-        .create(&dir.join("inner.7z"), &key(), Duration::from_secs(60))
+        .checkout(&dir.join("inner.7z"), &key(), Duration::from_secs(60))
         .unwrap();
     assert!(
         !dir.join("inner.7z.lokr-lock").exists(),
@@ -410,7 +566,7 @@ fn finish_writes_back_and_removes() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
-        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap();
     let dir = checkouts.dir_of(&manifest.id);
     fs::write(dir.join("a.txt"), b"edited").unwrap();
@@ -451,7 +607,7 @@ fn finish_without_key_unlinks_unchanged_and_keeps_edits() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
-        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap();
     let dir = checkouts.dir_of(&manifest.id);
     fs::write(dir.join("a.txt"), b"edited").unwrap();
@@ -475,7 +631,7 @@ fn finish_without_key_and_without_edits_needs_no_key() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
-        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap();
     assert!(!checkouts.has_unsaved(&manifest.id).unwrap());
     let settled = checkouts.settle(&manifest.id, None, SettleMode::Finish).unwrap();
@@ -487,7 +643,7 @@ fn save_only_writes_back_keeps_the_checkout_and_records_what_was_saved() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
-        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap();
     let dir = checkouts.dir_of(&manifest.id);
     fs::write(dir.join("a.txt"), b"edited").unwrap();
@@ -508,7 +664,7 @@ fn take_due_follows_the_clock_and_skips_in_flight_and_waiting() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
-        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap();
     let (due, next) = checkouts.take_due().unwrap();
     assert!(due.is_empty());
@@ -530,7 +686,7 @@ fn an_unlock_during_an_expiry_in_flight_is_not_lost() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
-        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap();
     fx.clock.advance(Duration::from_secs(61));
     assert_eq!(checkouts.take_due().unwrap().0, vec![manifest.id.clone()]);
@@ -554,7 +710,7 @@ fn a_failed_expiry_retries_on_the_scheduler_without_an_unlock() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
-        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap();
     fx.clock.advance(Duration::from_secs(61));
     assert_eq!(checkouts.take_due().unwrap().0, vec![manifest.id.clone()]);
@@ -573,7 +729,7 @@ fn expire_with_an_unreadable_archive_retries_on_the_scheduler() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
-        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap();
     let dir = checkouts.dir_of(&manifest.id);
     fs::write(dir.join("a.txt"), b"edited").unwrap();
@@ -599,7 +755,7 @@ fn expire_with_a_cached_key_checks_in_and_without_one_waits() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
-        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap();
     let dir = checkouts.dir_of(&manifest.id);
     fs::write(dir.join("a.txt"), b"edited").unwrap();
@@ -624,7 +780,7 @@ fn save_on_shutdown_saves_with_cached_keys_only() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
-        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap();
     let dir = checkouts.dir_of(&manifest.id);
     fs::write(dir.join("a.txt"), b"edited").unwrap();
@@ -644,8 +800,10 @@ fn save_on_shutdown_saves_with_cached_keys_only() {
 fn recover_picks_up_manifests_and_clears_half_states() {
     let fx = Fixture::new();
     let first = fx.checkouts();
-    let live = first.create(&fx.archive(), &key(), Duration::from_secs(60)).unwrap();
-    let gone = first.create(&fx.archive(), &key(), Duration::from_secs(60)).unwrap();
+    let other = fx.root().join("other.7z");
+    fs::copy(fx.archive(), &other).unwrap();
+    let live = first.checkout(&fx.archive(), &key(), Duration::from_secs(60)).unwrap();
+    let gone = first.checkout(&other, &key(), Duration::from_secs(60)).unwrap();
     let root = first.root().to_path_buf();
     fs::remove_dir_all(first.dir_of(&gone.id)).unwrap();
     fs::create_dir(root.join("0badc0de")).unwrap();
@@ -677,7 +835,7 @@ fn status_reports_unsaved_edits() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
-        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap();
     let infos = checkouts.status().unwrap();
     assert_eq!(infos.len(), 1);
@@ -692,7 +850,7 @@ async fn scheduler_expires_a_due_checkout() {
     let fx = Fixture::new();
     let checkouts = Arc::new(fx.checkouts());
     let manifest = checkouts
-        .create(&fx.archive(), &key(), Duration::from_secs(60))
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
         .unwrap();
     let dir = checkouts.dir_of(&manifest.id);
     let keys = Arc::new(Mutex::new(KeyStore::default()));

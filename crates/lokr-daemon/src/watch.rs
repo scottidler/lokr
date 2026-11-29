@@ -19,7 +19,10 @@
 //!   the next `Unlock` of that archive flushes it.
 //! - A watch path that cannot be watched (missing, not a directory, a bad pattern, an archive
 //!   whose parent is not the watch path) is logged as an error and skipped; the other watchers
-//!   run, and `lokr status` shows it inactive.
+//!   run, and `lokr status` shows it inactive with the reason.
+//! - State: each running watcher's worker writes a [`WatchState`] into a shared slot after every
+//!   loop turn (watching, waiting for a key, or a key error, each with its pending count), and
+//!   `lokr status` reads that slot, never a startup snapshot.
 //!
 //! Only the watch directory's own entries are watched, not its subdirectories.
 
@@ -41,7 +44,7 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use lokr_core::config::{WatchConfig, expand_home};
 use lokr_core::identity::archive_identity;
 use lokr_core::names::is_lokr_internal;
-use lokr_ipc::WatcherInfo;
+use lokr_ipc::{WatchState, WatcherInfo};
 use notify::{EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 
 pub use ready::{Pending, Snapshot};
@@ -196,10 +199,18 @@ struct Running {
     thread: JoinHandle<()>,
 }
 
+/// One configured watcher as `lokr status` shows it. A running watcher's worker writes `state`;
+/// an inactive one's is fixed at start.
+struct Entry {
+    path: String,
+    archive: String,
+    state: Arc<Mutex<WatchState>>,
+}
+
 /// Every configured watcher, active or not.
 #[derive(Default)]
 pub struct Watchers {
-    infos: Vec<WatcherInfo>,
+    entries: Vec<Entry>,
     running: Mutex<Vec<Running>>,
 }
 
@@ -230,9 +241,10 @@ impl Watchers {
         let mut watchers = Self::none();
         let mut running = Vec::new();
         for (index, (config, spec)) in entries.iter().zip(resolved).enumerate() {
+            let state = Arc::new(Mutex::new(WatchState::Watching { pending: 0 }));
             let started = spec.and_then(|mut spec| {
                 spec.watch_archives = watch_archives.clone();
-                start_one(index, spec, context)
+                start_one(index, spec, context, Arc::clone(&state))
             });
             match started {
                 Ok((spec, started)) => {
@@ -242,19 +254,21 @@ impl Watchers {
                         config.patterns,
                         spec.archive.display()
                     );
-                    watchers.infos.push(WatcherInfo {
+                    watchers.entries.push(Entry {
                         path: spec.dir.display().to_string(),
                         archive: spec.archive.display().to_string(),
-                        active: true,
+                        state,
                     });
                     running.push(started);
                 }
                 Err(e) => {
                     log::error!("watch {}: {e:#}; this watcher is inactive", config.path.display());
-                    watchers.infos.push(WatcherInfo {
+                    watchers.entries.push(Entry {
                         path: config.path.display().to_string(),
                         archive: config.path.join(&config.archive).display().to_string(),
-                        active: false,
+                        state: Arc::new(Mutex::new(WatchState::Inactive {
+                            reason: format!("{e:#}"),
+                        })),
                     });
                 }
             }
@@ -263,8 +277,19 @@ impl Watchers {
         watchers
     }
 
+    /// Each watcher with the state its worker last wrote.
     pub fn status(&self) -> Vec<WatcherInfo> {
-        self.infos.clone()
+        self.entries
+            .iter()
+            .map(|entry| WatcherInfo {
+                path: entry.path.clone(),
+                archive: entry.archive.clone(),
+                state: match entry.state.lock() {
+                    Ok(state) => state.clone(),
+                    Err(poisoned) => poisoned.into_inner().clone(),
+                },
+            })
+            .collect()
     }
 
     /// The spec each running watcher was started with.
@@ -310,7 +335,12 @@ fn configured_archive(config: &WatchConfig) -> Option<PathBuf> {
     archive_identity(&path.join(&config.archive)).ok()
 }
 
-fn start_one(index: usize, spec: WatchSpec, context: &WatchContext) -> Result<(WatchSpec, Running)> {
+fn start_one(
+    index: usize,
+    spec: WatchSpec,
+    context: &WatchContext,
+    state: Arc<Mutex<WatchState>>,
+) -> Result<(WatchSpec, Running)> {
     let (tx, rx) = mpsc::channel();
     let events = tx.clone();
     let mute = context.seams.mute.clone();
@@ -335,6 +365,7 @@ fn start_one(index: usize, spec: WatchSpec, context: &WatchContext) -> Result<(W
         Arc::clone(&context.keys),
         Arc::clone(&context.add_seams),
         context.seams.clone(),
+        state,
     );
     worker.startup_scan()?;
     let thread = std::thread::Builder::new()

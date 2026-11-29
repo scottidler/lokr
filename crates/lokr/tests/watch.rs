@@ -305,31 +305,34 @@ fn startup_scan_archives_files_already_there() {
     drop(daemon);
 }
 
+/// `lokr status --format json`, parsed: the `watchers` list.
+fn watchers_status(w: &Watched) -> Vec<serde_json::Value> {
+    let out = w.env.lokr(&["status", "--format", "json"], "");
+    assert!(out.status.success(), "status: {}", text(&out.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("status json");
+    report["watchers"].as_array().expect("watchers").clone()
+}
+
 #[test]
 fn missing_watch_path_is_inactive_and_the_others_run() {
     let w = Watched::new(&["*.pdf"], DEBOUNCE);
     let missing = w.env.work().join("not-there");
     w.write_config(&[(&missing, &["*.pdf"], DEBOUNCE), (&w.inbox, &["*.pdf"], DEBOUNCE)]);
     let daemon = w.start();
-    let out = w.env.lokr(&["status"], "");
-    assert!(out.status.success(), "status: {}", text(&out.stderr));
-    let status = text(&out.stdout);
-    assert!(
-        status.contains(&format!(
-            "{{\"path\":\"{}\",\"archive\":\"{}\",\"active\":false}}",
-            missing.display(),
-            missing.join("box.7z").display()
-        )),
-        "{status}"
+    let watchers = watchers_status(&w);
+    assert_eq!(watchers.len(), 2, "{watchers:?}");
+    assert_eq!(
+        watchers[0],
+        serde_json::json!({
+            "path": missing.display().to_string(),
+            "archive": missing.join("box.7z").display().to_string(),
+            "state": "inactive",
+            "pending": 0,
+            "fix": format!("watch path {} does not exist", missing.display()),
+        })
     );
-    assert!(
-        status.contains(&format!(
-            "{{\"path\":\"{}\",\"archive\":\"{}\",\"active\":true}}",
-            w.inbox.display(),
-            w.archive().display()
-        )),
-        "{status}"
-    );
+    assert_eq!(watchers[1]["path"], w.inbox.display().to_string());
+    assert_eq!(watchers[1]["state"], "waiting for key");
     assert!(
         w.log()
             .contains(&format!("watch path {} does not exist", missing.display())),
@@ -339,5 +342,35 @@ fn missing_watch_path_is_inactive_and_the_others_run() {
     w.unlock();
     w.write("still.pdf", b"watched");
     w.wait_archived(&[("still.pdf", b"watched")]);
+    drop(daemon);
+}
+
+/// G4 acceptance: a watcher with no key and one file waiting reports `"state": "waiting for key"`
+/// and `"pending": 1`, with the unlock command as its fix; after the unlock it is watching with
+/// nothing pending.
+#[test]
+fn status_shows_waiting_for_key_with_pending_count() {
+    let w = Watched::new(&["*.pdf"], DEBOUNCE);
+    let daemon = w.start();
+    w.write("z.pdf", b"zulu");
+    let no_key = format!("no key for {}", w.archive().display());
+    wait_until("the batch held for a key", || w.count(&no_key) == 1);
+    let watchers = watchers_status(&w);
+    assert_eq!(watchers.len(), 1, "{watchers:?}");
+    assert_eq!(watchers[0]["state"], "waiting for key", "{watchers:?}");
+    assert_eq!(watchers[0]["pending"], 1, "{watchers:?}");
+    assert_eq!(
+        watchers[0]["fix"],
+        format!("lokr unlock {}", w.archive().display()),
+        "{watchers:?}"
+    );
+    assert!(w.file("z.pdf").exists());
+
+    w.unlock();
+    w.wait_archived(&[("z.pdf", b"zulu")]);
+    wait_until("the watcher to show watching with nothing pending", || {
+        let watchers = watchers_status(&w);
+        watchers[0]["state"] == "watching" && watchers[0]["pending"] == 0 && watchers[0].get("fix").is_none()
+    });
     drop(daemon);
 }

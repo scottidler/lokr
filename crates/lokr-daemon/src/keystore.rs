@@ -78,6 +78,11 @@ impl KeyStore {
         self.keys.get(archive).map(secret_to_key).transpose()
     }
 
+    /// Whether a key is cached for `archive`. Reads no key material.
+    pub fn has_key(&self, archive: &Path) -> bool {
+        self.keys.contains_key(archive)
+    }
+
     /// Cached archive identities, sorted. Names only, never key material.
     pub fn unlocked(&self) -> Vec<PathBuf> {
         self.keys.keys().cloned().collect()
@@ -122,6 +127,15 @@ mod tests {
         assert!(keys.key(Path::new("/a.7z")).unwrap().is_some());
         assert!(keys.key(Path::new("/b.7z")).unwrap().is_none());
         assert_eq!(keys.unlocked(), vec![PathBuf::from("/a.7z")]);
+    }
+
+    #[test]
+    fn has_key_is_true_only_for_a_cached_archive() {
+        let mut keys = KeyStore::default();
+        assert!(!keys.has_key(Path::new("/a.7z")));
+        keys.insert(PathBuf::from("/a.7z"), "pw-one").unwrap();
+        assert!(keys.has_key(Path::new("/a.7z")));
+        assert!(!keys.has_key(Path::new("/b.7z")));
     }
 
     #[test]

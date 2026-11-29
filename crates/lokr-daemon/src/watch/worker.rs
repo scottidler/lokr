@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use eyre::{Result, eyre};
 use lokr_core::engine::{ArchiveKey, ClashRule};
-use lokr_ipc::AddPath;
+use lokr_ipc::{AddPath, WatchState};
 use notify::event::{AccessKind, AccessMode, Flag, ModifyKind, RenameMode};
 use notify::{Event, EventKind};
 
@@ -33,6 +33,11 @@ pub(super) struct Worker {
     /// The batch last held for want of a key. It is not retried, nor warned about again, until a
     /// new file joins it or the archive is unlocked.
     pub(super) held: BTreeSet<PathBuf>,
+    /// Why the last key resolution failed, when it failed for a reason other than a missing key.
+    /// Cleared by the next resolution that gets a key or finds none, and by an unlock.
+    pub(super) key_error: Option<String>,
+    /// What `lokr status` shows for this watcher; written by [`Worker::publish`].
+    state: Arc<Mutex<WatchState>>,
     keys: Arc<Mutex<KeyStore>>,
     add_seams: Arc<AddSeams>,
     seams: WatchSeams,
@@ -46,12 +51,15 @@ impl Worker {
         keys: Arc<Mutex<KeyStore>>,
         add_seams: Arc<AddSeams>,
         seams: WatchSeams,
+        state: Arc<Mutex<WatchState>>,
     ) -> Self {
         Self {
             pending: Pending::new(spec.debounce),
             tick: spec.tick(),
             spec,
             held: BTreeSet::new(),
+            key_error: None,
+            state,
             keys,
             add_seams,
             seams,
@@ -67,7 +75,39 @@ impl Worker {
     pub(super) fn startup_scan(&mut self) -> Result<()> {
         let found = self.rescan(Instant::now())?;
         log::info!("watch {}: startup scan found {found} files", self.dir());
+        self.publish();
         Ok(())
+    }
+
+    /// Where this watcher stands now: a key error from the last resolution wins; otherwise
+    /// whether a key is cached for the archive. Reads the key cache, never key material, and
+    /// never probes.
+    pub(super) fn current_state(&self) -> WatchState {
+        let pending = u64::try_from(self.pending.len()).unwrap_or(u64::MAX);
+        if let Some(message) = &self.key_error {
+            return WatchState::KeyError {
+                pending,
+                message: message.clone(),
+            };
+        }
+        match custody::lock_keys(&self.keys) {
+            Ok(keys) if keys.has_key(&self.spec.archive) => WatchState::Watching { pending },
+            Ok(_) => WatchState::WaitingForKey { pending },
+            Err(e) => WatchState::KeyError {
+                pending,
+                message: format!("{e:#}"),
+            },
+        }
+    }
+
+    /// Write [`Worker::current_state`] where `lokr status` reads it.
+    pub(super) fn publish(&self) {
+        let state = self.current_state();
+        log::trace!("watch {}: state {state:?}", self.dir());
+        match self.state.lock() {
+            Ok(mut shared) => *shared = state,
+            Err(poisoned) => *poisoned.into_inner() = state,
+        }
     }
 
     pub(super) fn run(mut self, rx: &Receiver<Msg>) {
@@ -81,6 +121,7 @@ impl Worker {
             }
             self.poll_rescan_seam();
             self.tick(Instant::now());
+            self.publish();
         }
         log::debug!(
             "watch {}: worker stopped with {} pending",
@@ -97,6 +138,7 @@ impl Worker {
             self.spec.archive.display()
         );
         self.held.clear();
+        self.key_error = None;
         self.last_tick = None;
     }
 
@@ -190,8 +232,12 @@ impl Worker {
     pub(super) fn archive_batch(&mut self, batch: BTreeSet<PathBuf>) {
         let archive = self.spec.archive.clone();
         let key = match custody::resolve_key(&self.keys, &archive) {
-            Ok(KeyResolution::Ready(key)) => key,
+            Ok(KeyResolution::Ready(key)) => {
+                self.key_error = None;
+                key
+            }
             Ok(KeyResolution::NeedPassword { .. }) => {
+                self.key_error = None;
                 log::warn!(
                     "watch {}: no key for {}; leaving {} files in place until `lokr unlock {}`",
                     self.dir(),
@@ -209,6 +255,7 @@ impl Worker {
                     archive.display(),
                     batch.len()
                 );
+                self.key_error = Some(format!("{e:#}"));
                 self.held = batch;
                 return;
             }

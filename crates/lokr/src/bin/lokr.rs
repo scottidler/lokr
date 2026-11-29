@@ -11,7 +11,7 @@ use lokr::output::{self, Format};
 use lokr::password::{PasswordSource, StdinPasswords, TtyPasswords};
 use lokr_core::Config;
 use lokr_core::identity::archive_identity;
-use lokr_ipc::{OpResult, Request, Response, StatusReport};
+use lokr_ipc::{OpResult, Request, Response, StatusReport, WatchState, WatcherInfo};
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -56,7 +56,12 @@ enum Command {
         duration: Option<String>,
     },
     /// Write back and remove a checkout now, as expiry would
-    Checkin { id: String },
+    Checkin {
+        /// A checkout id, or the archive whose one checkout to check in (an existing file is an
+        /// archive)
+        #[arg(value_name = "ID|ARCHIVE")]
+        id_or_archive: String,
+    },
     /// Dedupe-merge SRC into DST
     Merge { src: PathBuf, dst: PathBuf },
     /// Remove entries from an archive; a directory takes its subtree
@@ -168,10 +173,10 @@ fn run() -> Result<()> {
             let mut passwords = password_source(cli.password_stdin)?;
             cmd_checkout(&mut transport, passwords.as_mut(), archive, duration.as_deref())
         }
-        Command::Checkin { id } => {
+        Command::Checkin { id_or_archive } => {
             let mut transport = transport()?;
             let mut passwords = password_source(cli.password_stdin)?;
-            cmd_checkin(&mut transport, passwords.as_mut(), id)
+            cmd_checkin(&mut transport, passwords.as_mut(), id_or_archive)
         }
         Command::Merge { src, dst } => {
             let mut transport = transport()?;
@@ -304,8 +309,15 @@ fn cmd_checkout(
     }
 }
 
-fn cmd_checkin(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource, id: &str) -> Result<()> {
-    let request = Request::Checkin { id: id.to_string() };
+/// An argument naming an existing file is an archive, sent as its identity so the daemon finds it
+/// whatever its own cwd; anything else goes out as typed, as an id.
+fn cmd_checkin(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource, id_or_archive: &str) -> Result<()> {
+    let id_or_archive = if Path::new(id_or_archive).is_file() {
+        utf8(&identity(Path::new(id_or_archive))?)?
+    } else {
+        id_or_archive.to_string()
+    };
+    let request = Request::Checkin { id_or_archive };
     match client::request_with_password(transport, passwords, &request)? {
         OpResult::CheckedIn { id, written, saved_as } => {
             println!("checked in {id}: {written} files written back");
@@ -496,7 +508,34 @@ struct CheckoutView {
 struct WatcherView {
     path: String,
     archive: String,
-    active: bool,
+    /// `watching`, `waiting for key`, `key error` or `inactive`.
+    state: &'static str,
+    pending: u64,
+    /// What to do about the state, when something can be done.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fix: Option<String>,
+}
+
+impl WatcherView {
+    fn of(info: &WatcherInfo) -> Self {
+        let (state, pending, fix) = match &info.state {
+            WatchState::Watching { pending } => ("watching", *pending, None),
+            WatchState::WaitingForKey { pending } => (
+                "waiting for key",
+                *pending,
+                Some(format!("lokr unlock {}", info.archive)),
+            ),
+            WatchState::KeyError { pending, message } => ("key error", *pending, Some(message.clone())),
+            WatchState::Inactive { reason } => ("inactive", 0, Some(reason.clone())),
+        };
+        Self {
+            path: info.path.clone(),
+            archive: info.archive.clone(),
+            state,
+            pending,
+            fix,
+        }
+    }
 }
 
 impl StatusView {
@@ -513,15 +552,50 @@ impl StatusView {
                     unsaved_edits: c.unsaved_edits,
                 })
                 .collect(),
-            watchers: report
-                .watchers
-                .iter()
-                .map(|w| WatcherView {
-                    path: w.path.clone(),
-                    archive: w.archive.clone(),
-                    active: w.active,
-                })
-                .collect(),
+            watchers: report.watchers.iter().map(WatcherView::of).collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(state: WatchState) -> WatcherInfo {
+        WatcherInfo {
+            path: "/w".into(),
+            archive: "/w/w.7z".into(),
+            state,
+        }
+    }
+
+    fn json(state: WatchState) -> String {
+        serde_json::to_string(&WatcherView::of(&info(state))).expect("json")
+    }
+
+    /// G4: each state renders its words, its pending count, and the fix when one applies.
+    #[test]
+    fn watcher_view_names_the_state_pending_and_fix() {
+        assert_eq!(
+            json(WatchState::Watching { pending: 2 }),
+            r#"{"path":"/w","archive":"/w/w.7z","state":"watching","pending":2}"#
+        );
+        assert_eq!(
+            json(WatchState::WaitingForKey { pending: 1 }),
+            r#"{"path":"/w","archive":"/w/w.7z","state":"waiting for key","pending":1,"fix":"lokr unlock /w/w.7z"}"#
+        );
+        assert_eq!(
+            json(WatchState::KeyError {
+                pending: 3,
+                message: "cannot stat /w/w.7z".into()
+            }),
+            r#"{"path":"/w","archive":"/w/w.7z","state":"key error","pending":3,"fix":"cannot stat /w/w.7z"}"#
+        );
+        assert_eq!(
+            json(WatchState::Inactive {
+                reason: "watch path /w does not exist".into()
+            }),
+            r#"{"path":"/w","archive":"/w/w.7z","state":"inactive","pending":0,"fix":"watch path /w does not exist"}"#
+        );
     }
 }

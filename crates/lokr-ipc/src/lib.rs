@@ -35,13 +35,17 @@ pub enum Request {
         /// otherwise both are kept, the incoming one under its keep-both name.
         replace: bool,
     },
+    /// A live checkout of the archive is returned, its expiry extended to the later of its own
+    /// and now + `duration`; otherwise a new one is made.
     Checkout {
         archive: String,
         /// humantime string; `None` means the daemon's configured default.
         duration: Option<String>,
     },
     Checkin {
-        id: String,
+        /// A checkout id, or an archive's absolute path: an absolute path naming an existing file
+        /// is the archive, whose one checkout is checked in; anything else is an id.
+        id_or_archive: String,
     },
     Merge {
         src: String,
@@ -103,7 +107,9 @@ impl fmt::Debug for Request {
                 .field("archive", archive)
                 .field("duration", duration)
                 .finish(),
-            Request::Checkin { id } => f.debug_struct("Checkin").field("id", id).finish(),
+            Request::Checkin { id_or_archive } => {
+                f.debug_struct("Checkin").field("id_or_archive", id_or_archive).finish()
+            }
             Request::Merge { src, dst } => f.debug_struct("Merge").field("src", src).field("dst", dst).finish(),
             Request::Remove { archive, names, glob } => f
                 .debug_struct("Remove")
@@ -260,7 +266,23 @@ pub struct CheckoutInfo {
 pub struct WatcherInfo {
     pub path: String,
     pub archive: String,
-    pub active: bool,
+    #[serde(flatten)]
+    pub state: WatchState,
+}
+
+/// Where a watcher stands, as its worker last wrote it. `pending` counts every candidate file in
+/// the watched folder not yet archived.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum WatchState {
+    /// A key is cached for the archive and nothing is blocked.
+    Watching { pending: u64 },
+    /// No key is cached for the archive: ready files wait for `lokr unlock`.
+    WaitingForKey { pending: u64 },
+    /// Getting the archive's key failed for a reason other than a missing key.
+    KeyError { pending: u64, message: String },
+    /// The watch never registered.
+    Inactive { reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
