@@ -165,6 +165,12 @@ enum DaemonAction {
     Install,
     /// Disable and stop the unit, then remove it
     Uninstall,
+    /// Start the installed unit
+    Start,
+    /// Stop the installed unit; the daemon's cached keys are dropped
+    Stop,
+    /// Restart the installed unit, to pick up a config change; cached keys are dropped
+    Restart,
     /// Show the unit state and whether the daemon's socket answers
     Status,
 }
@@ -664,6 +670,9 @@ fn cmd_daemon(action: &DaemonAction, config: Option<&Path>) -> Result<()> {
             }
             Ok(())
         }
+        DaemonAction::Start => cmd_daemon_control(service::Control::Start, &manager),
+        DaemonAction::Stop => cmd_daemon_control(service::Control::Stop, &manager),
+        DaemonAction::Restart => cmd_daemon_control(service::Control::Restart, &manager),
         DaemonAction::Status => {
             let state = service::unit_status(&manager)?;
             let socket = socket_path()?;
@@ -672,6 +681,19 @@ fn cmd_daemon(action: &DaemonAction, config: Option<&Path>) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn cmd_daemon_control(action: service::Control, manager: &dyn service::UserManager) -> Result<()> {
+    service::control(&unit_dir()?, action, manager)?;
+    if action.drops_keys() {
+        println!(
+            "{} lokr-daemon; cached keys dropped: run lokr unlock <archive>",
+            action.done()
+        );
+    } else {
+        println!("{} lokr-daemon", action.done());
+    }
+    Ok(())
 }
 
 /// `$XDG_CONFIG_HOME/systemd/user`, where a user unit lives.
@@ -762,7 +784,7 @@ impl WatcherView {
                 "inactive",
                 0,
                 Some(reason.clone()),
-                Some("fix that watch entry in the lokr config, then systemctl --user restart lokr-daemon".to_string()),
+                Some("fix that watch entry in the lokr config, then lokr daemon restart".to_string()),
             ),
         };
         Self {
@@ -841,7 +863,7 @@ mod tests {
             json(WatchState::Inactive {
                 reason: "watch path /w does not exist".into()
             }),
-            r#"{"path":"/w","archive":"/w/w.7z","state":"inactive","pending":0,"reason":"watch path /w does not exist","fix":"fix that watch entry in the lokr config, then systemctl --user restart lokr-daemon"}"#
+            r#"{"path":"/w","archive":"/w/w.7z","state":"inactive","pending":0,"reason":"watch path /w does not exist","fix":"fix that watch entry in the lokr config, then lokr daemon restart"}"#
         );
     }
 
@@ -911,7 +933,7 @@ mod tests {
         }));
         assert_eq!(inactive.reason.as_deref(), Some("watch path /w does not exist"));
         let fix = inactive.fix.expect("inactive has a fix");
-        assert!(fix.contains("config") && fix.contains("restart lokr-daemon"), "{fix}");
+        assert!(fix.contains("config") && fix.contains("lokr daemon restart"), "{fix}");
         assert!(!fix.contains("unlock"), "{fix}");
         let watching = json_view(&info(WatchState::Watching { pending: 0 }));
         assert!(watching.reason.is_none() && watching.fix.is_none());

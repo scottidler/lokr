@@ -284,3 +284,80 @@ fn cli_status_with_an_unreachable_bus_is_a_named_error() {
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(err.starts_with("Error: the systemd user bus is unreachable"), "{err}");
 }
+
+/// A `systemctl` that appends its arguments to `calls` and succeeds, on an otherwise empty PATH.
+fn recording_systemctl(root: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = root.join("fakebin");
+    fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("systemctl");
+    let calls = root.join("calls");
+    fs::write(&script, format!("#!/bin/sh\necho \"$*\" >> '{}'\n", calls.display())).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn lokr_daemon(root: &Path, bin: &Path, action: &str) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_lokr"))
+        .args(["daemon", action])
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_RUNTIME_DIR", root.join("run"))
+        .env("PATH", bin)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// `lokr daemon start|stop|restart` run the one systemctl verb on the installed unit and say
+/// whether the cached keys went with it.
+#[test]
+fn cli_start_stop_restart_drive_the_installed_unit() {
+    let root = tempfile::tempdir().unwrap();
+    let units = root.path().join("config/systemd/user");
+    fs::create_dir_all(&units).unwrap();
+    fs::write(units.join(service::UNIT_NAME), "[Unit]\n").unwrap();
+    let bin = recording_systemctl(root.path());
+    for (action, line) in [
+        ("start", "started lokr-daemon\n"),
+        (
+            "stop",
+            "stopped lokr-daemon; cached keys dropped: run lokr unlock <archive>\n",
+        ),
+        (
+            "restart",
+            "restarted lokr-daemon; cached keys dropped: run lokr unlock <archive>\n",
+        ),
+    ] {
+        let out = lokr_daemon(root.path(), &bin, action);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{action}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), line, "{action}");
+    }
+    assert_eq!(
+        fs::read_to_string(root.path().join("calls")).unwrap(),
+        "--user start lokr-daemon.service\n--user stop lokr-daemon.service\n--user restart lokr-daemon.service\n"
+    );
+}
+
+/// With no unit installed, each one is refused with the install hint and systemctl never runs.
+#[test]
+fn cli_start_stop_restart_without_a_unit_name_the_install() {
+    let root = tempfile::tempdir().unwrap();
+    let bin = recording_systemctl(root.path());
+    for action in ["start", "stop", "restart"] {
+        let out = lokr_daemon(root.path(), &bin, action);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{action}: {err}");
+        assert!(
+            err.starts_with("Error: lokr-daemon is not installed: no "),
+            "{action}: {err}"
+        );
+        assert!(err.trim_end().ends_with("; run lokr daemon install"), "{action}: {err}");
+    }
+    assert!(!root.path().join("calls").exists(), "systemctl must not run");
+}

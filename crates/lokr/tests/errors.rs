@@ -31,7 +31,7 @@ fn no_error_prints_a_location_line() {
     let err = assert_house_error("no daemon", &out);
     assert!(
         err.contains(&format!(
-            "no lokr daemon at {}; run lokr daemon install, or systemctl --user start lokr-daemon",
+            "no lokr daemon at {}; run lokr daemon install, or lokr daemon start",
             env.socket().display()
         )),
         "{err}"

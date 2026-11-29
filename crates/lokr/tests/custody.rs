@@ -22,7 +22,7 @@ const PASSWD_PASSWORD: &str = "Ptarmigan-Slate-6620-passwd";
 /// What `lokr` says when nothing answers on `env`'s socket.
 fn no_daemon(env: &Env) -> String {
     format!(
-        "no lokr daemon at {}; run lokr daemon install, or systemctl --user start lokr-daemon",
+        "no lokr daemon at {}; run lokr daemon install, or lokr daemon start",
         env.socket().display()
     )
 }

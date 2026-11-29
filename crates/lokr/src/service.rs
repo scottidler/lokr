@@ -1,7 +1,7 @@
-//! `lokr daemon install|uninstall|status`: the systemd user unit for `lokr-daemon`, rendered here
-//! and pinned to the `lokr-daemon` beside the running `lokr`.
+//! `lokr daemon install|uninstall|start|stop|restart|status`: the systemd user unit for
+//! `lokr-daemon`, rendered here and pinned to the `lokr-daemon` beside the running `lokr`.
 //!
-//! Shape: [`render_unit`] is pure; [`install`], [`uninstall`] and [`unit_status`] take the unit
+//! Shape: [`render_unit`] is pure; [`install`], [`uninstall`], [`control`] and [`unit_status`] take the unit
 //! directory and a [`UserManager`], so tests never reach the live user manager. The `lokr` bin is
 //! the thin shell that resolves the real inputs and prints.
 
@@ -228,6 +228,53 @@ pub fn uninstall(unit_dir: &Path, manager: &dyn UserManager) -> Result<bool> {
     Ok(true)
 }
 
+/// What `lokr daemon start|stop|restart` asks of the installed unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl Control {
+    /// The `systemctl` verb.
+    pub fn verb(self) -> &'static str {
+        match self {
+            Control::Start => "start",
+            Control::Stop => "stop",
+            Control::Restart => "restart",
+        }
+    }
+
+    /// The past tense for the result line.
+    pub fn done(self) -> &'static str {
+        match self {
+            Control::Start => "started",
+            Control::Stop => "stopped",
+            Control::Restart => "restarted",
+        }
+    }
+
+    /// Stopping the daemon ends its process, and the keys it cached in memory go with it.
+    pub fn drops_keys(self) -> bool {
+        matches!(self, Control::Stop | Control::Restart)
+    }
+}
+
+/// Start, stop or restart the installed unit. A missing unit file is refused with the install
+/// hint, before systemctl runs, so the user never sees systemd's "Unit not found".
+pub fn control(unit_dir: &Path, action: Control, manager: &dyn UserManager) -> Result<()> {
+    let unit = unit_dir.join(UNIT_NAME);
+    log::debug!("control: action={action:?} unit={}", unit.display());
+    if fs::symlink_metadata(&unit).is_err() {
+        bail!(
+            "lokr-daemon is not installed: no {}; run lokr daemon install",
+            unit.display()
+        );
+    }
+    manager.systemctl(&[action.verb(), UNIT_NAME])
+}
+
 /// The unit's state as systemd reports it.
 pub fn unit_status(manager: &dyn UserManager) -> Result<String> {
     manager.unit_state(UNIT_NAME)
@@ -279,6 +326,40 @@ mod tests {
         let manager = Recorder::default();
         assert!(!uninstall(dir.path(), &manager).unwrap());
         assert!(manager.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn control_runs_the_verb_on_the_installed_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(UNIT_NAME), "[Unit]\n").unwrap();
+        for (action, call) in [
+            (Control::Start, "start lokr-daemon.service"),
+            (Control::Stop, "stop lokr-daemon.service"),
+            (Control::Restart, "restart lokr-daemon.service"),
+        ] {
+            let manager = Recorder::default();
+            control(dir.path(), action, &manager).unwrap();
+            assert_eq!(*manager.calls.borrow(), [call]);
+        }
+    }
+
+    #[test]
+    fn control_without_a_unit_is_refused_before_systemctl() {
+        let dir = tempfile::tempdir().unwrap();
+        for action in [Control::Start, Control::Stop, Control::Restart] {
+            let manager = Recorder::default();
+            let err = control(dir.path(), action, &manager).unwrap_err().to_string();
+            assert!(err.starts_with("lokr-daemon is not installed: no "), "{err}");
+            assert!(err.ends_with("; run lokr daemon install"), "{err}");
+            assert!(manager.calls.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn only_start_keeps_the_keys() {
+        assert!(!Control::Start.drops_keys());
+        assert!(Control::Stop.drops_keys());
+        assert!(Control::Restart.drops_keys());
     }
 
     #[test]

@@ -194,7 +194,7 @@ expiry in local time, unsaved-edits) and watchers.
 
 YAML on a terminal, JSON when piped; --format overrides. Each watcher has a state: watching,
 waiting for key (run `lokr unlock <archive>`), key error, or inactive (fix the watch entry, then
-systemctl --user restart lokr-daemon). `pending` counts files waiting to be archived.";
+lokr daemon restart). `pending` counts files waiting to be archived.";
 
 pub const STATUS_EXAMPLES: &str = "\
 Examples:
@@ -204,11 +204,14 @@ Examples:
 pub const DAEMON_LONG: &str = "\
 Manage the lokr-daemon systemd user unit. `install` writes the unit for the lokr-daemon beside
 the lokr you ran, then enables and starts it; run the installed lokr, not a target/ build.
-`status` shows the unit state and whether the socket answers. An unreachable user bus (ssh
-without a session) is a named error.";
+`start`, `stop` and `restart` act on the installed unit; `stop` and `restart` end the daemon
+process, so every cached key is dropped and each archive needs `lokr unlock` again. Restart
+after a config change. `status` shows the unit state and whether the socket answers. An
+unreachable user bus (ssh without a session) is a named error.";
 
 pub const DAEMON_EXAMPLES: &str = "\
 Examples:
   lokr daemon install                     once, after installing the binaries
   lokr daemon status                      is it running, and does the socket answer
+  lokr daemon restart                     pick up a config change; then lokr unlock again
   lokr --config ~/lokr.yml daemon install the unit starts the daemon with that config";

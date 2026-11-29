@@ -24,7 +24,7 @@ Run these in order:
 
 The unit holds no secrets and no `Environment` line. It sets `TimeoutStopSec=5min` to give the daemon a longer window to write back edits at stop. That widens the window; it does not close it (see the durability boundary).
 
-If the daemon is not running, `lokr` exits 1 with `no lokr daemon at <socket>; run lokr daemon install, or systemctl --user start lokr-daemon`. There is no direct mode: crypto and keys live only in the daemon.
+If the daemon is not running, `lokr` exits 1 with `no lokr daemon at <socket>; run lokr daemon install, or lokr daemon start`. There is no direct mode: crypto and keys live only in the daemon.
 
 ## Commands
 
@@ -41,7 +41,7 @@ lokr unlock <ARCHIVE>
 lokr passwd <ARCHIVE>
 lokr lock <ARCHIVE> | --all
 lokr status [--format yaml|json]
-lokr daemon install|uninstall|status
+lokr daemon install|uninstall|start|stop|restart|status
 global: --config <FILE>
 before the command: --password-stdin (lokr --password-stdin add ...)
 ```
@@ -268,7 +268,7 @@ Lists unlocked archives (names only), checkouts (id, archive, expiry in local ti
 | `watching` | the daemon has the archive's key | none |
 | `waiting for key` | no key cached; files stay in place | `lokr unlock <archive>` |
 | `key error` | resolving the key failed | fix the key error in `reason`, then `lokr unlock <archive>` |
-| `inactive` | the watch never started (missing path, bad entry) | fix that watch entry in the lokr config, then `systemctl --user restart lokr-daemon` |
+| `inactive` | the watch never started (missing path, bad entry) | fix that watch entry in the lokr config, then `lokr daemon restart` |
 
 ```
 watchers:
@@ -281,7 +281,18 @@ watchers:
 
 ### lokr daemon
 
-`lokr daemon install|uninstall|status` manages the systemd user unit (see Install). An unreachable user bus (ssh without a session, a sandbox) is a named error.
+`lokr daemon install|uninstall|start|stop|restart|status` manages the systemd user unit (see Install), so you never need `systemctl --user` for lokr.
+
+| Subcommand | What it does |
+|---|---|
+| `install` | writes the unit for the `lokr-daemon` beside this `lokr`, then enables and starts it |
+| `uninstall` | disables and stops the unit, then removes it |
+| `start` | starts the installed unit |
+| `stop` | stops it; every cached key is dropped |
+| `restart` | restarts it, to pick up a config change; every cached key is dropped |
+| `status` | the unit state and whether the daemon's socket answers |
+
+`start`, `stop` and `restart` refuse with `lokr-daemon is not installed: no <unit>; run lokr daemon install` when there is no unit. After a `stop` or `restart`, run `lokr unlock <archive>` again. An unreachable user bus (ssh without a session, a sandbox) is a named error.
 
 ### Paths, passwords and prompts
 

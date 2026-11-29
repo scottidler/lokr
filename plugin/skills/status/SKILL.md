@@ -43,7 +43,7 @@ watchers:
   - `watching`: the daemon has the key; new files are archived.
   - `waiting for key`: no key; files stay in place. Hand the `fix` (`lokr unlock <archive>`) to the user.
   - `key error`: resolving the key failed; `reason` is the error and `fix` says to resolve it, then `lokr unlock <archive>`.
-  - `inactive`: the watch never started (missing path, bad config entry); `reason` is why, and `fix` says to correct that watch entry in the lokr config, then `systemctl --user restart lokr-daemon`.
+  - `inactive`: the watch never started (missing path, bad config entry); `reason` is why, and `fix` says to correct that watch entry in the lokr config, then `lokr daemon restart`.
 
 ## When the daemon has no key
 
@@ -64,7 +64,7 @@ The daemon also tries every key it already holds against a new archive before it
 ## When the daemon is down
 
 ```
-Error: no lokr daemon at <socket>; run lokr daemon install, or systemctl --user start lokr-daemon
+Error: no lokr daemon at <socket>; run lokr daemon install, or lokr daemon start
 ```
 
-`lokr daemon status` shows the unit state and whether the socket answers. Ask the user before running `lokr daemon install` (it writes and enables a systemd user unit); `systemctl --user start lokr-daemon` starts an installed one. There is no direct mode.
+`lokr daemon status` shows the unit state and whether the socket answers. Ask the user before running `lokr daemon install` (it writes and enables a systemd user unit); `lokr daemon start` starts an installed one, and `lokr daemon stop` and `lokr daemon restart` drop every cached key. There is no direct mode.
