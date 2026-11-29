@@ -199,7 +199,8 @@ impl Checkouts {
     /// `--for`, else the configured default. Zero is refused.
     pub fn duration(&self, requested: Option<&str>) -> Result<Duration> {
         let duration = match requested {
-            Some(text) => humantime::parse_duration(text).with_context(|| format!("bad duration {text:?}"))?,
+            Some(text) => humantime::parse_duration(text)
+                .with_context(|| format!("bad duration {text:?}; use a number and a unit, like 30m"))?,
             None => self.default_duration,
         };
         if duration.is_zero() {

@@ -570,6 +570,31 @@ fn an_inactive_watcher_shows_its_archive_by_identity() {
     watchers.shutdown();
 }
 
+/// C3: an inactive watcher's path shows `~` expanded, like its archive.
+#[test]
+fn an_inactive_watcher_shows_its_path_with_home_expanded() {
+    let fx = Fixture::new();
+    let tilde = WatchConfig {
+        path: PathBuf::from("~/lokr-no-such-dir"),
+        ..fx.config(&["*.pdf"])
+    };
+    let context = WatchContext {
+        keys: Arc::new(Mutex::new(KeyStore::default())),
+        runtime_dir: fx.runtime_dir(),
+        add_seams: Arc::new(AddSeams::none()),
+        seams: WatchSeams::none(),
+    };
+    let watchers = Watchers::start(&[tilde], &context);
+    let status = watchers.status();
+    assert!(matches!(status[0].state, WatchState::Inactive { .. }), "{status:?}");
+    assert!(
+        !status[0].path.starts_with('~') && status[0].path.ends_with("/lokr-no-such-dir"),
+        "{status:?}"
+    );
+    assert!(!status[0].archive.starts_with('~'), "{status:?}");
+    watchers.shutdown();
+}
+
 /// D1: the watch never replaces. A re-downloaded `statement.pdf` with new bytes is kept as
 /// `statement.lokr-<8 hex>.pdf`; the first one stays, and both sources go.
 #[test]

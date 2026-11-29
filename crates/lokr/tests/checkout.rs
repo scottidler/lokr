@@ -174,7 +174,8 @@ fn checkout_extracts_to_runtime_dir_and_prints_the_durability_boundary() {
     let stderr = text(&out.stderr);
     assert!(
         stderr.contains(&format!(
-            "edits are saved only by `lokr checkin {id}` or at expiry; until then they live on tmpfs and are lost on reboot, crash or power loss"
+            "edits are saved only by `lokr checkin {}` or at expiry; until then they live on tmpfs and are lost on reboot, crash or power loss",
+            archive.display()
         )),
         "{stderr}"
     );
@@ -360,7 +361,7 @@ fn concurrent_change_keeps_both() {
     assert_eq!(
         text(&out.stdout),
         format!(
-            "checked in {id}: 1 files written back\n  a.txt changed in the archive since checkout; your version is saved as {saved_as}\n"
+            "checked in {id}: 1 file written back\n  a.txt changed in the archive since checkout; your version is saved as {saved_as}\n"
         )
     );
 
@@ -536,7 +537,7 @@ fn checkin_by_archive_ignores_a_checkout_whose_dir_was_moved_away() {
     assert!(out.status.success(), "checkin: {}", text(&out.stderr));
     assert_eq!(
         text(&out.stdout),
-        format!("checked in {}: 1 files written back\n", id_of(&fresh))
+        format!("checked in {}: 1 file written back\n", id_of(&fresh))
     );
     assert!(!fresh.exists() && !manifest_of(&fresh).exists());
     assert_eq!(archived(&archive)["a.txt"], sha(b"alpha edited"));
@@ -558,7 +559,7 @@ fn checkin_by_archive_path() {
     assert!(out.status.success(), "checkin: {}", text(&out.stderr));
     assert_eq!(
         text(&out.stdout),
-        format!("checked in {}: 1 files written back\n", id_of(&dir))
+        format!("checked in {}: 1 file written back\n", id_of(&dir))
     );
     assert!(!dir.exists() && !manifest_of(&dir).exists());
     assert_eq!(archived(&archive)["a.txt"], sha(b"alpha edited"));
@@ -628,4 +629,30 @@ fn checkin_without_edits_needs_no_password() {
     assert!(!dir.exists());
     assert_eq!(fs::read(&archive).expect("archive"), before);
     drop(second);
+}
+
+/// C7: a `--for` humantime cannot parse is refused by the CLI, naming the accepted form, before
+/// anything reaches the daemon.
+#[test]
+fn a_bad_for_names_the_accepted_form() {
+    let env = Env::new();
+    let out = env.lokr(&["checkout", "box.7z", "--for", "banana"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("bad duration \"banana\"; use a number and a unit, like 30m"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Location:"), "{stderr}");
+}
+
+/// C6: `--password-stdin` belongs before the subcommand; after it, clap refuses with a usage
+/// error (exit 2) instead of accepting a flag the subcommand's help never listed.
+#[test]
+fn password_stdin_after_the_subcommand_is_a_usage_error() {
+    let env = Env::new();
+    let out = env.lokr(&["add", "--password-stdin", "box.7z", "x.txt"], "");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("unexpected argument '--password-stdin'"), "{stderr}");
 }

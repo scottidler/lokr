@@ -6,6 +6,7 @@
 pub mod added;
 pub mod args;
 pub mod client;
+pub mod duration;
 pub mod got;
 pub mod output;
 pub mod password;

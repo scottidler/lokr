@@ -21,7 +21,7 @@ If the daemon has no key for the archive, see `lokr:status`. Never supply a pass
 lokr ls --format yaml <ARCHIVE>
 ```
 
-- Each entry has `name`, `kind` (`file` or `dir`) and, for a file, `size`. YAML sizes are humanized (`2.93 KB`); `--format json` gives bytes, and is the default when piped.
+- Each entry has `name`, `kind` (`file` or `dir`) and, for a file, `size`. YAML sizes are humanized (`2.93 KiB`); `--format json` gives bytes, and is the default when piped.
 - A cut list ends with `more: M`. An empty archive is `entries: []`.
 
 ## Take entries out
@@ -60,7 +60,7 @@ lokr checkin <ARCHIVE>
 - Takes the archive path or the checkout id. An existing file is read as the archive.
 - Unchanged files are removed. Edited and new files are written back. Deleted files never shrink the archive.
 - If the archive entry also changed since checkout, both are kept and the edit is saved as `<stem>.lokr-<8 hex><.ext>`; the output says so.
-- Output: `checked in <id>: N files written back`.
+- Output: `checked in <id>: N file(s) written back`.
 
 Always check in when done, read-only or not, so the plaintext goes away now rather than at expiry. Until check-in, edits live only on tmpfs and are lost on reboot or crash; `lokr status` shows them as `unsaved-edits: true`.
 

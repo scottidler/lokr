@@ -38,7 +38,8 @@ lokr rm [--glob] <ARCHIVE> <NAME|PATTERN>...
 lokr unlock <ARCHIVE>
 lokr status [--format yaml|json]
 lokr daemon install|uninstall|status
-global: --password-stdin, --config <FILE>
+global: --config <FILE>
+before the command: --password-stdin (lokr --password-stdin add ...)
 ```
 
 Errors are one line on stderr, `Error: <what went wrong; what to do>`, exit 1. The full report, with its source location, goes to the log file. Archive paths are shown canonical (no `..`), and times in local time (`2026-11-28 17:07 PST`).
@@ -69,7 +70,7 @@ Errors are one line on stderr, `Error: <what went wrong; what to do>`, exit 1. T
 - lokr writes only to archives it accepts: an encrypted header and AES with a key-derivation cost of 2^19 or more on every block. Anything else is refused by name.
 - The archive is the only thing lokr leaves beside it. The per-archive write lock lives in `$XDG_RUNTIME_DIR/lokr/locks/`, named by a hash of the archive's path. Older builds left an empty `<archive>.lokr-lock` beside each archive; delete those by hand.
 
-**ls.** Lists every entry: name, kind (`file` or `dir`) and size. It reads only the archive header, so nothing is decrypted to disk. Output is YAML on a terminal and JSON when piped; `--format yaml|json` (any case) overrides. YAML sizes are humanized in 1024 steps (`2.93 KB`), JSON sizes are bytes, and a directory has no size. An empty archive prints `entries: []`. Past 64 KiB of entries the list is cut and `more: M` says how many were left out.
+**ls.** Lists every entry: name, kind (`file` or `dir`) and size. It reads only the archive header, so nothing is decrypted to disk. Output is YAML on a terminal and JSON when piped; `--format yaml|json` (any case) overrides. YAML sizes are humanized in 1024 steps (`2.93 KiB`), JSON sizes are bytes, and a directory has no size. An empty archive prints `entries: []`. Past 64 KiB of entries the list is cut and `more: M` says how many were left out.
 
 ```
 entries:
@@ -80,7 +81,7 @@ entries:
   kind: dir
 - name: trip/IMG_0002.jpg
   kind: file
-  size: 2.93 KB
+  size: 2.93 KiB
 ```
 
 **get.** Writes the named entries to `<DIR>/<entry name>`, where DIR is `-o`/`--output` or the cwd. Details:

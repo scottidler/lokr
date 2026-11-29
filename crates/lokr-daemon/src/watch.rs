@@ -264,7 +264,7 @@ impl Watchers {
                 Err(e) => {
                     log::error!("watch {}: {e:#}; this watcher is inactive", config.path.display());
                     watchers.entries.push(Entry {
-                        path: config.path.display().to_string(),
+                        path: shown_path(config).display().to_string(),
                         archive: shown_archive(config).display().to_string(),
                         state: Arc::new(Mutex::new(WatchState::Inactive {
                             reason: format!("{e:#}"),
@@ -332,11 +332,12 @@ impl Watchers {
 /// directory resolves, else the configured path with `~` expanded (a missing directory has no
 /// canonical form).
 fn shown_archive(config: &WatchConfig) -> PathBuf {
-    configured_archive(config).unwrap_or_else(|| {
-        expand_home(&config.path)
-            .unwrap_or_else(|_| config.path.clone())
-            .join(&config.archive)
-    })
+    configured_archive(config).unwrap_or_else(|| shown_path(config).join(&config.archive))
+}
+
+/// The configured watch path with `~` expanded; the path as written when it cannot expand.
+fn shown_path(config: &WatchConfig) -> PathBuf {
+    expand_home(&config.path).unwrap_or_else(|_| config.path.clone())
 }
 
 /// Best effort: the identity a config entry's archive would have, for an entry that did not

@@ -94,7 +94,7 @@ fn ls_lists_names_sizes_and_dirs_without_writing_a_file() {
     assert!(yaml.status.success(), "ls yaml: {}", text(&yaml.stderr));
     assert_eq!(
         text(&yaml.stdout),
-        "entries:\n- name: empty.txt\n  kind: file\n  size: 0 B\n- name: notes.txt\n  kind: file\n  size: 5 B\n- name: trip\n  kind: dir\n- name: trip/a.jpg\n  kind: file\n  size: 2.00 KB\n"
+        "entries:\n- name: empty.txt\n  kind: file\n  size: 0 B\n- name: notes.txt\n  kind: file\n  size: 5 B\n- name: trip\n  kind: dir\n- name: trip/a.jpg\n  kind: file\n  size: 2.00 KiB\n"
     );
     let forced = env.lokr(&["ls", "--format", "Json", "box.7z"], "");
     assert_eq!(json(&forced), json(&piped));

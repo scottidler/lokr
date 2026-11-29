@@ -84,6 +84,8 @@ fn duration_is_for_else_default_and_never_zero() {
     assert_eq!(checkouts.duration(Some("5m")).unwrap(), Duration::from_secs(300));
     assert!(checkouts.duration(Some("0s")).is_err());
     assert!(checkouts.duration(Some("soon")).is_err());
+    let err = format!("{:#}", checkouts.duration(Some("banana")).unwrap_err());
+    assert!(err.contains("like 30m"), "{err}");
 }
 
 #[test]

@@ -154,7 +154,7 @@ fn journey_2_edit_a_document_through_a_reused_checkout() {
     );
 
     let out = ok("checkin", env.lokr(&["checkin", "box.7z"], ""));
-    assert!(out.contains(": 1 files written back"), "{out}");
+    assert!(out.contains(": 1 file written back"), "{out}");
     assert!(!first.exists(), "checkin removes the checkout");
 
     let dest = env.work().join("out");

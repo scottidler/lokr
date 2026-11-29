@@ -28,7 +28,7 @@ struct Cli {
     config: Option<PathBuf>,
 
     /// Read passwords from stdin, one line per prompt, instead of the tty
-    #[arg(long, global = true)]
+    #[arg(long)]
     password_stdin: bool,
 
     #[command(subcommand)]
@@ -292,9 +292,10 @@ fn cmd_add(
 
 /// Printed by every `lokr checkout`: until a checkin or expiry writes them back, edits exist only
 /// on tmpfs.
-fn durability_line(id: &str) -> String {
+fn durability_line(archive: &Path) -> String {
     format!(
-        "edits are saved only by `lokr checkin {id}` or at expiry; until then they live on tmpfs and are lost on reboot, crash or power loss"
+        "edits are saved only by `lokr checkin {}` or at expiry; until then they live on tmpfs and are lost on reboot, crash or power loss",
+        archive.display()
     )
 }
 
@@ -309,7 +310,7 @@ fn cmd_checkout(
     let archive = identity(archive)?;
     let request = Request::Checkout {
         archive: utf8(&archive)?,
-        duration: duration.map(str::to_string),
+        duration: duration.map(lokr::duration::checked).transpose()?,
     };
     match client::request_with_password(transport, passwords, &request)? {
         OpResult::CheckedOut { id, dir, expires_at } => {
@@ -319,7 +320,7 @@ fn cmd_checkout(
                 archive.display(),
                 lokr::time::local(&expires_at)
             );
-            eprintln!("{}", durability_line(&id));
+            eprintln!("{}", durability_line(&archive));
             Ok(())
         }
         other => bail!("unexpected response to checkout: {other:?}"),
@@ -337,7 +338,8 @@ fn cmd_checkin(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource
     let request = Request::Checkin { id_or_archive };
     match client::request_with_password(transport, passwords, &request)? {
         OpResult::CheckedIn { id, written, saved_as } => {
-            println!("checked in {id}: {written} files written back");
+            let noun = if written == 1 { "file" } else { "files" };
+            println!("checked in {id}: {written} {noun} written back");
             for kept in saved_as {
                 println!(
                     "  {} changed in the archive since checkout; your version is saved as {}",

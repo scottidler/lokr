@@ -35,9 +35,9 @@ pub fn render<T: Serialize>(value: &T, format: Format) -> Result<String> {
     }
 }
 
-/// A byte count in 1024 steps: `512 B`, `1.50 KB`, `3.00 MB`.
+/// A byte count in 1024 steps: `512 B`, `1.50 KiB`, `3.00 MiB`.
 pub fn human_bytes(bytes: u64) -> String {
-    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
+    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = bytes as f64;
     let mut unit = 0;
     while value >= 1024.0 && unit < UNITS.len() - 1 {
@@ -147,9 +147,9 @@ mod tests {
     fn human_bytes_steps_by_1024() {
         assert_eq!(human_bytes(0), "0 B");
         assert_eq!(human_bytes(1023), "1023 B");
-        assert_eq!(human_bytes(1024), "1.00 KB");
-        assert_eq!(human_bytes(1536), "1.50 KB");
-        assert_eq!(human_bytes(3 * 1024 * 1024), "3.00 MB");
+        assert_eq!(human_bytes(1024), "1.00 KiB");
+        assert_eq!(human_bytes(1536), "1.50 KiB");
+        assert_eq!(human_bytes(3 * 1024 * 1024), "3.00 MiB");
     }
 
     #[test]
@@ -164,7 +164,7 @@ mod tests {
         let yaml = render_listing(&entries, 3, Format::Yaml).unwrap();
         assert_eq!(
             yaml,
-            "entries:\n- name: trip\n  kind: dir\n- name: trip/a.jpg\n  kind: file\n  size: 2.00 KB\nmore: 3\n"
+            "entries:\n- name: trip\n  kind: dir\n- name: trip/a.jpg\n  kind: file\n  size: 2.00 KiB\nmore: 3\n"
         );
         let json = render_listing(&entries, 0, Format::Json).unwrap();
         assert_eq!(
