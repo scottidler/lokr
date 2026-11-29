@@ -47,7 +47,7 @@ fn literal_with_glob_characters_never_globs() {
     let err = select(&["report?.pdf"], false, TREE).unwrap_err();
     assert_eq!(
         err.to_string(),
-        "report?.pdf matches no entry in /w/box.7z",
+        "report?.pdf matches no entry in /w/box.7z; did you mean report1.pdf?",
         "a literal `?` is an ordinary character"
     );
 }
@@ -239,14 +239,8 @@ fn overlapping_operands_union() {
 #[test]
 fn any_operand_with_no_match_fails_the_whole_selection() {
     let err = select(&["top.pdf", "missing.pdf", "nope"], false, TREE).unwrap_err();
-    assert_eq!(
-        err,
-        NoMatch {
-            operand: "missing.pdf".to_string(),
-            archive: PathBuf::from(ARCHIVE),
-        },
-        "the first operand with no match is named"
-    );
+    assert_eq!(err.operand, "missing.pdf", "the first operand with no match is named");
+    assert_eq!(err.archive, PathBuf::from(ARCHIVE));
     let err = select(&["*.txt"], true, TREE).unwrap_err();
     assert_eq!(err.to_string(), "*.txt matches no entry in /w/box.7z");
 }
@@ -321,4 +315,28 @@ fn preview_of_many_names_fits_the_cap() {
     assert!(more > 0);
     assert_eq!(names.len() as u64 + more, 20_000);
     assert!(serde_json::to_string(&names).unwrap().len() <= NAME_PREVIEW_BYTES + 2);
+}
+
+#[test]
+fn a_wrong_directory_suggests_the_entry_with_that_file_name() {
+    let err = select(&["old/long/dir/b.pdf"], false, TREE).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "old/long/dir/b.pdf matches no entry in /w/box.7z; did you mean docs/sub/b.pdf?"
+    );
+}
+
+#[test]
+fn a_typo_suggests_the_closest_name_and_a_stranger_suggests_nothing() {
+    let err = select(&["top.pfd"], false, TREE).unwrap_err();
+    assert_eq!(err.suggestion.as_deref(), Some("top.pdf"));
+    let err = select(&["zzzzzzzzzz"], false, TREE).unwrap_err();
+    assert_eq!(err.suggestion, None);
+    assert_eq!(err.to_string(), "zzzzzzzzzz matches no entry in /w/box.7z");
+}
+
+#[test]
+fn a_glob_with_no_match_suggests_nothing() {
+    let err = select(&["top.pd?x"], true, TREE).unwrap_err();
+    assert_eq!(err.suggestion, None);
 }

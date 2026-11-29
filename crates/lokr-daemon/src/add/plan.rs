@@ -1,5 +1,5 @@
 //! Turn the absolute paths of an `Add` request into archive entries, rejecting loudly before
-//! anything is written: a symlink, the archive itself, a lokr temp, lock or delete staging file,
+//! anything is written: a symlink, the archive itself, a lokr temp file, a legacy `.lokr-lock` sidecar or a delete staging file,
 //! anything under lokr's runtime dir, and anything that is not a regular file or a directory.
 //! Directories recurse; each file found is checked the same way.
 //!
@@ -25,7 +25,7 @@ use thiserror::Error;
 pub enum Rejection {
     #[error("{0} is not an absolute path")]
     NotAbsolute(String),
-    #[error("{0} has no name to store it under")]
+    #[error("{0} has no name to store it under; add a file or directory inside it instead")]
     NoName(PathBuf),
     #[error("{0} is a symlink; lokr adds only regular files and directories")]
     Symlink(PathBuf),
@@ -33,13 +33,17 @@ pub enum Rejection {
     NotRegular(PathBuf),
     #[error("{0} is the archive itself")]
     ArchiveItself(PathBuf),
-    #[error("{0} is a lokr temp, lock or delete staging file")]
+    #[error(
+        "{0} is a lokr temp file, a legacy .lokr-lock sidecar or a delete staging file; lokr owns it, so it is not added"
+    )]
     LokrInternal(PathBuf),
     #[error("{path} is under lokr's runtime dir {runtime_dir}")]
     UnderRuntimeDir { path: PathBuf, runtime_dir: PathBuf },
     #[error("{0} is not valid UTF-8")]
     NotUtf8(PathBuf),
-    #[error("{0} changed while it was being resolved")]
+    #[error(
+        "{0} changed while it was being resolved; make sure nothing is moving or replacing it, then run the add again"
+    )]
     Moved(PathBuf),
     #[error("{path} is given twice, as {first:?} and as {second:?}")]
     TwoNames {

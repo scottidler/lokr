@@ -182,7 +182,7 @@ fn add_locked(
             (Some(_), NewEntry::Dir { .. }, ClashRule::KeepBoth) => {
                 return Err(EngineError::InvalidSpec {
                     archive: archive.clone(),
-                    problem: SpecProblem::DirOverFile(requested),
+                    problem: SpecProblem::DirOverFileNeedsReplace(requested),
                 });
             }
             (Some(_), NewEntry::File { .. }, ClashRule::Replace) => {

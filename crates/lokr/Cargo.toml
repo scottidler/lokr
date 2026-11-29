@@ -22,12 +22,13 @@ lokr-ipc.workspace = true
 clap.workspace = true
 eyre.workspace = true
 glob = "0.3.3"
+humantime.workspace = true
 log.workspace = true
 rpassword.workspace = true
 zeroize.workspace = true
+libc = "0.2.191"
 
 [dev-dependencies]
-humantime.workspace = true
 # The seeded corpus and expected-tree model of the real-data tests (lifecycle, add).
 lokr-core = { workspace = true, features = ["testdata"] }
 # The end-to-end tests drive the daemon's failure-injection seams; a release build never has them.

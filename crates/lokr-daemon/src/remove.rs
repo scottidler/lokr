@@ -39,12 +39,45 @@ pub enum OperandError {
     BadGlob { operand: String, reason: String },
 }
 
-/// An operand that selects no path of the archive.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("{operand} matches no entry in {archive}")]
+/// An operand that selects no path of the archive, with the entry the user probably meant.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoMatch {
     pub operand: String,
     pub archive: PathBuf,
+    pub suggestion: Option<String>,
+}
+
+impl std::fmt::Display for NoMatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} matches no entry in {}", self.operand, self.archive.display())?;
+        if let Some(name) = &self.suggestion {
+            write!(f, "; did you mean {name}?")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for NoMatch {}
+
+/// The least similar a name may be (strsim's normalized Levenshtein, 0 to 1) and still be offered.
+const SUGGESTION_FLOOR: f64 = 0.6;
+
+/// The path of `paths` a mistyped literal `name` most likely meant: one with the same file name
+/// first (an entry added under an old long name still ends in its file name), then the closest by
+/// edit distance. `paths` iterates in order, so a tie goes to the first.
+fn suggest<'a>(name: &str, paths: impl Iterator<Item = &'a str> + Clone) -> Option<String> {
+    let file_name = name.rsplit('/').next().unwrap_or(name);
+    if let Some(same) = paths.clone().find(|path| path.rsplit('/').next() == Some(file_name)) {
+        return Some(same.to_string());
+    }
+    let mut best: Option<(f64, &str)> = None;
+    for path in paths {
+        let score = strsim::normalized_levenshtein(name, path);
+        if score >= SUGGESTION_FLOOR && best.is_none_or(|(top, _)| score > top) {
+            best = Some((score, path));
+        }
+    }
+    best.map(|(_, path)| path.to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -123,9 +156,14 @@ impl Operands {
                     .collect(),
             };
             if selected.is_empty() {
+                let suggestion = match &operand.matcher {
+                    Matcher::Literal(name) => suggest(name, paths.iter().copied()),
+                    Matcher::Glob(_) => None,
+                };
                 return Err(NoMatch {
                     operand: operand.typed.clone(),
                     archive: archive.to_path_buf(),
+                    suggestion,
                 });
             }
             for path in selected {

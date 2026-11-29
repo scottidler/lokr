@@ -112,6 +112,44 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// The daemon speaks UTC; the CLI shows local time with a zone abbreviation. `PST8` is the POSIX
+/// spelling of a zone that is always `PST`, so the expected abbreviation does not move with the
+/// season. The archive is typed with a `..` and shown without it.
+#[test]
+fn checkout_prints_local_time_and_a_clean_path() {
+    let env = Env::new();
+    let archive = make_box(&env);
+    fs::create_dir(env.work().join("sub")).expect("mkdir sub");
+    let daemon = start(&env);
+
+    let out = env.lokr_env(
+        &["--password-stdin", "checkout", "sub/../box.7z", "--for", "10m"],
+        &stdin(),
+        &[("TZ", "PST8")],
+    );
+    assert!(out.status.success(), "checkout: {}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    let line = stderr.lines().find(|l| l.contains(" expires ")).expect("expiry line");
+    assert!(!line.contains(".."), "{line}");
+    let (head, expiry) = line.split_once(" expires ").expect("split");
+    assert!(head.ends_with(&format!("of {}", archive.display())), "{line}");
+    let shape: Vec<char> = expiry.chars().collect();
+    // 2026-11-28 17:07 PST
+    assert_eq!(shape.len(), 20, "{expiry}");
+    for (at, want) in [(4, '-'), (7, '-'), (10, ' '), (13, ':'), (16, ' ')] {
+        assert_eq!(shape[at], want, "{expiry}");
+    }
+    assert!(expiry.ends_with(" PST"), "{expiry}");
+
+    let status = env.lokr_env(&["status"], "", &[("TZ", "PST8")]);
+    assert!(
+        text(&status.stdout).contains(&format!(" expires {expiry}")),
+        "{}",
+        text(&status.stdout)
+    );
+    drop(daemon);
+}
+
 fn daemon_log(env: &Env) -> Vec<u8> {
     fs::read(env.root().join("data/lokr/logs/lokr-daemon.log")).unwrap_or_default()
 }

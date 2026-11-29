@@ -4,7 +4,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eyre::{Context, Result, bail};
 use lokr_ipc::{IO_TIMEOUT, MAX_LINE_BYTES, OpResult, Request, Response, decode_line, encode_line_into};
@@ -12,7 +12,13 @@ use zeroize::Zeroizing;
 
 use crate::password::PasswordSource;
 
-pub const NO_DAEMON: &str = "lokr-daemon is not running: systemctl --user start lokr-daemon";
+/// The error for a socket nobody answers on, naming the fix.
+pub fn no_daemon(socket: &Path) -> String {
+    format!(
+        "no lokr daemon at {}; run systemctl --user start lokr-daemon",
+        socket.display()
+    )
+}
 
 /// One request, one response.
 pub trait Transport {
@@ -35,7 +41,7 @@ impl SocketTransport {
             Ok(stream) => Ok(stream),
             Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
                 log::debug!("connect: {}: {e}", self.socket.display());
-                bail!(NO_DAEMON)
+                bail!(no_daemon(&self.socket))
             }
             Err(e) => Err(e).with_context(|| format!("cannot connect to {}", self.socket.display())),
         }
@@ -233,7 +239,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut transport = SocketTransport::new(dir.path().join("daemon.sock"));
         let err = transport.send(&Request::Status).unwrap_err();
-        assert_eq!(err.to_string(), NO_DAEMON);
+        assert_eq!(err.to_string(), no_daemon(&dir.path().join("daemon.sock")));
+    }
+
+    #[test]
+    fn the_no_daemon_message_names_the_socket_and_the_fix() {
+        assert_eq!(
+            no_daemon(Path::new("/run/user/1000/lokr/daemon.sock")),
+            "no lokr daemon at /run/user/1000/lokr/daemon.sock; run systemctl --user start lokr-daemon"
+        );
     }
 
     #[test]
@@ -241,7 +255,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("daemon.sock");
         drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
-        let err = SocketTransport::new(socket).send(&Request::Status).unwrap_err();
-        assert_eq!(err.to_string(), NO_DAEMON);
+        let err = SocketTransport::new(socket.clone()).send(&Request::Status).unwrap_err();
+        assert_eq!(err.to_string(), no_daemon(&socket));
     }
 }

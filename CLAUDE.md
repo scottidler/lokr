@@ -48,4 +48,4 @@ rg -n '<old string>' crates/ README.md plugin/ lokr.example.yml
 
 - rust-analyzer showed stale dead-code and unresolved-import errors throughout the build. `otto ci` is the truth.
 - `7z` is a test oracle only; lokr never calls it.
-- `lokr` without a tty and without `--password-stdin` fails with `cannot read the password` when the daemon lacks a key. That is expected in agent sessions; the user runs `lokr unlock` in a terminal.
+- `lokr` without a tty and without `--password-stdin` fails with `no terminal to ask for the password of <archive>; run lokr unlock <archive> in a terminal, or pass --password-stdin` when the daemon lacks a key. That is expected in agent sessions; the user runs `lokr unlock` in a terminal.

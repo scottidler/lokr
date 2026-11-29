@@ -448,7 +448,7 @@ fn add_refuses_an_entry_under_an_archived_file() {
     assert_eq!(out.status.code(), Some(1), "stdout: {}", text(&out.stdout));
     let err = text(&out.stderr);
     assert!(
-        err.contains(r#"directory entry "a" would land on a file of the same name"#),
+        err.contains(r#"directory entry "a" would land on a file of the same name; add with --replace"#),
         "{err}"
     );
     assert_eq!(fs::read(work.join("a/b")).expect("source kept"), b"two\n");
@@ -588,11 +588,8 @@ fn add_rejects_archive_internal_and_runtime_paths() {
     let runtime_arg = runtime_file.display().to_string();
     for (args, says) in [
         (vec!["b.txt", "box.7z"], "is the archive itself"),
-        (vec!["box.7z.lokr-lock"], "is a lokr temp, lock or delete staging file"),
-        (
-            vec![".c.txt.lokr-del-12345"],
-            "is a lokr temp, lock or delete staging file",
-        ),
+        (vec!["box.7z.lokr-lock"], "a legacy .lokr-lock sidecar"),
+        (vec![".c.txt.lokr-del-12345"], "a delete staging file; lokr owns it"),
         (vec![runtime_arg.as_str()], "is under lokr's runtime dir"),
     ] {
         let mut argv = vec!["--password-stdin", "add", "box.7z"];

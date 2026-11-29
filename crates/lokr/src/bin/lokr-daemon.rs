@@ -1,6 +1,7 @@
 #![deny(clippy::unwrap_used)]
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use clap::Parser;
 use eyre::{Context, Result};
@@ -19,7 +20,19 @@ struct DaemonCli {
     config: Option<PathBuf>,
 }
 
-fn main() -> Result<()> {
+/// stderr gets the one-line `Error: {err:#}` chain; the log file gets the full `{err:?}` report.
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            log::error!("{err:?}");
+            eprintln!("Error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<()> {
     let cli = DaemonCli::parse();
     lokr_core::logging::init("lokr-daemon.log").context("Failed to setup logging")?;
     let config = Config::load(cli.config.as_ref()).context("Failed to load configuration")?;

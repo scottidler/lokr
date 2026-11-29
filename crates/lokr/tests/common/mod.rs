@@ -166,8 +166,14 @@ impl Env {
     }
 
     pub fn lokr(&self, args: &[&str], stdin: &str) -> Output {
+        self.lokr_env(args, stdin, &[])
+    }
+
+    /// [`Env::lokr`] with extra variables set, e.g. a pinned `TZ`.
+    pub fn lokr_env(&self, args: &[&str], stdin: &str, vars: &[(&str, &str)]) -> Output {
         let mut child = self
             .command(env!("CARGO_BIN_EXE_lokr"))
+            .envs(vars.iter().copied())
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

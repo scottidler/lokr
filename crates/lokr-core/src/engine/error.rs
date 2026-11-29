@@ -142,8 +142,11 @@ pub enum SpecProblem {
     NameExists(String),
     #[error("entry {0:?} is to be removed but is not in the archive")]
     RemoveMissing(String),
-    #[error("directory entry {0:?} would land on a file of the same name")]
+    #[error("directory entry {0:?} would land on a file of the same name; remove or rename one of them first")]
     DirOverFile(String),
+    /// `add` without `--replace`: the file stays unless the user says to replace it.
+    #[error("directory entry {0:?} would land on a file of the same name; add with --replace to replace the file")]
+    DirOverFileNeedsReplace(String),
     /// The resulting tree would hold a file `file` and an entry `entry` under it: no checkout
     /// can create both, so the archive could never be extracted again.
     #[error("entry {entry:?} needs {file:?} to be a directory, but the archive would hold {file:?} as a file")]

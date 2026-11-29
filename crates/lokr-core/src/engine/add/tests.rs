@@ -149,7 +149,7 @@ fn keep_both_refuses_a_dir_onto_a_file_and_keeps_a_file_beside_a_dir() {
         .add(vec![NewEntry::Dir { name: "x".into() }], ClashRule::KeepBoth)
         .unwrap_err();
     assert!(
-        matches!(&err, EngineError::InvalidSpec { problem: SpecProblem::DirOverFile(name), .. } if name == "x"),
+        matches!(&err, EngineError::InvalidSpec { problem: SpecProblem::DirOverFileNeedsReplace(name), .. } if name == "x"),
         "{err}"
     );
     let report = fx.add(vec![file("d", b"file d")], ClashRule::KeepBoth).unwrap();

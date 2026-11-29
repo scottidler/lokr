@@ -14,7 +14,14 @@ use common::{Env, STARTUP, contains, text, wait_exit};
 const PASSWORD: &str = "Zebra-Quartz-9931-custody";
 /// `rm.7z`'s own password, never cached before its `rm`, so that `rm` has to prompt.
 const RM_PASSWORD: &str = "Walrus-Ember-4417-remove";
-const NO_DAEMON: &str = "lokr-daemon is not running: systemctl --user start lokr-daemon";
+
+/// What `lokr` says when nothing answers on `env`'s socket.
+fn no_daemon(env: &Env) -> String {
+    format!(
+        "no lokr daemon at {}; run systemctl --user start lokr-daemon",
+        env.socket().display()
+    )
+}
 
 /// Audit round 3 finding 4: the systemd unit sets no `RUST_LOG`, so the daemon's default filter
 /// must keep its info and warn lines (custody, checkout, locked watch batches).
@@ -75,12 +82,15 @@ fn password_never_logged() {
     // logged at warn, the password never.
     let out = env.lokr(&rm_args, &format!("{RM_PASSWORD}\n"));
     assert_eq!(out.status.code(), Some(1), "second rm: {}", text(&out.stdout));
-    let nowhere = env.work().join("no-such-dir").join("box.7z");
-    let out = env.lokr(
-        &["--password-stdin", "unlock", &nowhere.display().to_string()],
-        &format!("{PASSWORD}\n"),
+    // The daemon refuses an unlock of a directory that does not exist; the CLI would stop at the
+    // identity first, so the refusal that reaches the daemon is a wrong password.
+    let out = env.lokr(&["--password-stdin", "unlock", "rm.7z"], &format!("{PASSWORD}\n"));
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "unlock wrong password: {}",
+        text(&out.stdout)
     );
-    assert_eq!(out.status.code(), Some(1), "unlock nowhere: {}", text(&out.stdout));
 
     let status = env.lokr(&["status"], "");
     assert!(status.status.success(), "status: {}", text(&status.stderr));
@@ -137,7 +147,7 @@ fn password_never_logged() {
         "request: Remove".to_string(),
         format!("unlock: {rm_shown} unlocked"),
         format!("rm {rm_shown} failed: statement.pdf matches no entry in {rm_shown}"),
-        format!("unlock {} failed: cannot resolve archive", nowhere.display()),
+        format!("unlock {rm_shown} failed: wrong password"),
     ] {
         assert!(
             contains(daemon_log, line.as_bytes()),
@@ -166,7 +176,7 @@ fn no_daemon_exits_1_with_hint() {
         let out = env.lokr(args, &format!("{PASSWORD}\n"));
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         let err = text(&out.stderr);
-        assert!(err.contains(NO_DAEMON), "{args:?}: {err}");
+        assert!(err.contains(&no_daemon(&env)), "{args:?}: {err}");
     }
 }
 
@@ -202,7 +212,7 @@ fn stale_socket_is_replaced_by_lock_holder() {
 
     let out = env.lokr(&["status"], "");
     assert_eq!(out.status.code(), Some(1));
-    assert!(text(&out.stderr).contains(NO_DAEMON), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains(&no_daemon(&env)), "{}", text(&out.stderr));
 
     let daemon = env.start_daemon();
     let out = env.lokr(&["status"], "");

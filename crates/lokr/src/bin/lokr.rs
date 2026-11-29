@@ -1,12 +1,14 @@
 #![deny(clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use eyre::{Context, Result, bail};
 use lokr::client::{self, SocketTransport, Transport};
 use lokr::password::{PasswordSource, StdinPasswords, TtyPasswords};
 use lokr_core::Config;
+use lokr_core::identity::archive_identity;
 use lokr_ipc::{OpResult, Request, Response, StatusReport};
 
 #[derive(Parser)]
@@ -85,7 +87,20 @@ impl Command {
     }
 }
 
-fn main() -> Result<()> {
+/// stderr gets the one-line `Error: {err:#}` chain; the log file gets the full `{err:?}` report.
+/// Returning the report from `main` would print eyre's `Location:` block instead.
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            log::error!("{err:?}");
+            eprintln!("Error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<()> {
     let cli = Cli::parse();
     lokr_core::logging::init("lokr.log").context("Failed to setup logging")?;
     let config = Config::load(cli.config.as_ref()).context("Failed to load configuration")?;
@@ -149,7 +164,7 @@ fn password_source(password_stdin: bool) -> Result<Box<dyn PasswordSource>> {
 }
 
 fn cmd_unlock(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource, archive: &Path) -> Result<()> {
-    let archive = std::path::absolute(archive).with_context(|| format!("cannot resolve {}", archive.display()))?;
+    let archive = identity(archive)?;
     let create = !archive
         .try_exists()
         .with_context(|| format!("cannot stat {}", archive.display()))?;
@@ -171,7 +186,7 @@ fn cmd_add(
 ) -> Result<()> {
     let cwd = std::env::current_dir().context("cannot read the current directory")?;
     let paths = lokr::args::expand(args, &cwd)?;
-    let archive = std::path::absolute(archive).with_context(|| format!("cannot resolve {}", archive.display()))?;
+    let archive = identity(archive)?;
     let request = Request::Add {
         archive: utf8(&archive)?,
         paths,
@@ -233,7 +248,7 @@ fn cmd_checkout(
     archive: &Path,
     duration: Option<&str>,
 ) -> Result<()> {
-    let archive = std::path::absolute(archive).with_context(|| format!("cannot resolve {}", archive.display()))?;
+    let archive = identity(archive)?;
     let request = Request::Checkout {
         archive: utf8(&archive)?,
         duration: duration.map(str::to_string),
@@ -241,7 +256,11 @@ fn cmd_checkout(
     match client::request_with_password(transport, passwords, &request)? {
         OpResult::CheckedOut { id, dir, expires_at } => {
             println!("{dir}");
-            eprintln!("checkout {id} of {} expires {expires_at}", archive.display());
+            eprintln!(
+                "checkout {id} of {} expires {}",
+                archive.display(),
+                lokr::time::local(&expires_at)
+            );
             eprintln!("{}", durability_line(&id));
             Ok(())
         }
@@ -269,8 +288,8 @@ fn cmd_checkin(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource
 /// SRC is never written to or deleted. Each SRC entry DST already holds is deduped; one whose name
 /// holds other content in DST is added under its keep-both name, and named here.
 fn cmd_merge(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource, src: &Path, dst: &Path) -> Result<()> {
-    let src = std::path::absolute(src).with_context(|| format!("cannot resolve {}", src.display()))?;
-    let dst = std::path::absolute(dst).with_context(|| format!("cannot resolve {}", dst.display()))?;
+    let src = identity(src)?;
+    let dst = identity(dst)?;
     let request = Request::Merge {
         src: utf8(&src)?,
         dst: utf8(&dst)?,
@@ -310,7 +329,7 @@ fn cmd_rm(
     names: &[String],
     glob: bool,
 ) -> Result<()> {
-    let archive = std::path::absolute(archive).with_context(|| format!("cannot resolve {}", archive.display()))?;
+    let archive = identity(archive)?;
     let request = Request::Remove {
         archive: utf8(&archive)?,
         names: names.to_vec(),
@@ -326,6 +345,12 @@ fn cmd_rm(
         }
         other => bail!("unexpected response to rm: {other:?}"),
     }
+}
+
+/// The archive as the daemon names it: absolute, parent canonical, no `..`. Every archive path the
+/// CLI sends or shows goes through this.
+fn identity(path: &Path) -> Result<PathBuf> {
+    archive_identity(path).with_context(|| format!("cannot resolve {}", path.display()))
 }
 
 /// The wire carries paths as strings; a lossy conversion would name a different file.
@@ -357,7 +382,12 @@ fn render_status(report: &StatusReport) -> String {
         "checkouts",
         report.checkouts.iter().map(|c| {
             let unsaved = if c.unsaved_edits { " (unsaved edits)" } else { "" };
-            format!("{} {} expires {}{unsaved}", c.id, c.archive, c.expires_at)
+            format!(
+                "{} {} expires {}{unsaved}",
+                c.id,
+                c.archive,
+                lokr::time::local(&c.expires_at)
+            )
         }),
     );
     section(

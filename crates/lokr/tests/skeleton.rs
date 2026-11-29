@@ -51,7 +51,10 @@ fn built_subcommands_are_no_longer_stubs() {
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         let err = String::from_utf8(out.stderr).expect("utf8");
         assert!(!err.contains("not implemented"), "{args:?}: {err}");
-        assert!(err.contains("lokr-daemon is not running"), "{args:?}: {err}");
+        assert!(
+            err.contains("no lokr daemon at ") && err.contains("; run systemctl --user start lokr-daemon"),
+            "{args:?}: {err}"
+        );
     }
 }
 

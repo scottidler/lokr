@@ -71,6 +71,17 @@ impl<R: Read> PasswordSource for StdinPasswords<R> {
     }
 }
 
+/// Why the tty prompt failed. No controlling terminal (a `setsid` child, cron, an agent session)
+/// opens `/dev/tty` with ENXIO; that is the user's cue to unlock in a terminal.
+fn read_error(archive: &str, error: io::Error) -> eyre::Report {
+    if error.raw_os_error() == Some(libc::ENXIO) {
+        return eyre::eyre!(
+            "no terminal to ask for the password of {archive}; run lokr unlock {archive} in a terminal, or pass --password-stdin"
+        );
+    }
+    eyre::Report::new(error).wrap_err("cannot read the password")
+}
+
 /// The tty prompt. A new archive is prompted twice and the two must match.
 #[derive(Debug, Default)]
 pub struct TtyPasswords;
@@ -78,7 +89,7 @@ pub struct TtyPasswords;
 impl PasswordSource for TtyPasswords {
     fn password(&mut self, archive: &str, create: bool) -> Result<Zeroizing<String>> {
         let password = Zeroizing::new(
-            rpassword::prompt_password(format!("Password for {archive}: ")).context("cannot read the password")?,
+            rpassword::prompt_password(format!("Password for {archive}: ")).map_err(|e| read_error(archive, e))?,
         );
         if password.is_empty() {
             bail!("an archive password must not be empty");
@@ -86,7 +97,7 @@ impl PasswordSource for TtyPasswords {
         if create {
             let confirm = Zeroizing::new(
                 rpassword::prompt_password(format!("Confirm password for new archive {archive}: "))
-                    .context("cannot read the password")?,
+                    .map_err(|e| read_error(archive, e))?,
             );
             if *confirm != *password {
                 bail!("passwords do not match");
@@ -100,6 +111,21 @@ impl PasswordSource for TtyPasswords {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn no_terminal_names_unlock_and_password_stdin() {
+        let err = read_error("/a.7z", io::Error::from_raw_os_error(libc::ENXIO));
+        assert_eq!(
+            err.to_string(),
+            "no terminal to ask for the password of /a.7z; run lokr unlock /a.7z in a terminal, or pass --password-stdin"
+        );
+    }
+
+    #[test]
+    fn another_read_failure_keeps_its_cause() {
+        let err = read_error("/a.7z", io::Error::from_raw_os_error(libc::EIO));
+        assert!(format!("{err:#}").starts_with("cannot read the password: "), "{err:#}");
+    }
 
     #[test]
     fn one_line_per_prompt_in_order() {

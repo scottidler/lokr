@@ -80,3 +80,36 @@ Design: `docs/plan/2026-11-28-lokr-ease-of-use.md`. One section per phase, appen
 - `README.md` and `plugin/skills/add/SKILL.md` still describe tar-style names and have no `--replace` or name lines. Phase 8 owns them, per the design.
 - The new rejection texts (`has no name to store it under`, `changed while it was being resolved`) and the reused `DirOverFile` text are Phase 3's to reword, if Phase 3 wants to.
 - Confirm the two rulings above: a directory onto a file is refused unless `--replace` is given, and `--replace`'s replaced entries are counted but not listed.
+
+## Phase 3: Errors and output
+
+### Design decisions
+- Both bins: `main() -> ExitCode` calls `run() -> Result<()>`. An error goes to the log as `{err:?}` (the full eyre report) and to stderr as `Error: {err:#}`, exit 1 (`bin/lokr.rs`, `bin/lokr-daemon.rs`). Returning the report from `main` is what printed the `Location:` block. A clap usage error still exits through clap.
+- The no-daemon text is `client::no_daemon(socket)`: `no lokr daemon at <socket>; run systemctl --user start lokr-daemon`. The `NO_DAEMON` const is gone, since the message now carries the socket. Phase 7 adds `lokr daemon install` here.
+- No tty: `password.rs` `read_error` maps ENXIO (what `/dev/tty` gives a process with no controlling terminal) to `no terminal to ask for the password of <archive>; run lokr unlock <archive> in a terminal, or pass --password-stdin`. Any other read failure keeps `cannot read the password` and its cause. Both prompts (password and confirm) use it.
+- Did-you-mean: `remove.rs` `NoMatch` gained `suggestion`, and its `Display` (no longer a `thiserror` derive) appends `; did you mean <name>?`. `suggest` offers a path with the same file name first (searching every entry name and implicit directory, in sorted order), then the closest by `strsim::normalized_levenshtein` at 0.6 or more. Only a literal operand is suggested for; a glob gets none. `strsim` is a direct dependency of lokr-daemon, already in `Cargo.lock` through clap.
+- Local time: `lokr::time::local(rfc3339)` (`crates/lokr/src/time.rs`) parses the daemon's UTC stamp and formats it with `localtime_r` and `strftime` as `2026-11-28 17:07 PST`. `libc` and `humantime` are direct dependencies of lokr (humantime moved from dev-dependencies). It is used for the checkout expiry line and for `status` checkouts. A stamp that does not parse is shown as received and logged at warn, because the checkout already exists when it is printed.
+- Paths: `bin/lokr.rs` `identity()` runs every archive argument through `archive_identity`, so the path the CLI sends and shows is canonical with no `..`. The daemon already did this for the paths in its replies.
+- Wording carried from Phases 1-2: `LokrInternal` now says `is a lokr temp file, a legacy .lokr-lock sidecar or a delete staging file; lokr owns it, so it is not added`. `NoName` adds `; add a file or directory inside it instead`. `Moved` adds `; make sure nothing is moving or replacing it, then run the add again`.
+- `DirOverFile` split in two. `add` without `--replace` raises the new `SpecProblem::DirOverFileNeedsReplace`: `... would land on a file of the same name; add with --replace to replace the file`. Merge keeps `DirOverFile`, now ending `; remove or rename one of them first`, since merge has no `--replace`.
+- `Env::lokr_env` in the e2e harness runs `lokr` with extra variables (the pinned `TZ`).
+- CLAUDE.md "Gotchas": the no-tty line now quotes the new message.
+- Each new named test was broken once on purpose and seen to fail, then restored:
+  - `no_error_prints_a_location_line`: stderr changed to `Error: {err:?}`. It failed on the `Location:` line.
+  - `no_tty_password_names_unlock_and_password_stdin` and unit `no_terminal_names_unlock_and_password_stdin`: the ENXIO match made unreachable. Both failed.
+  - `no_match_suggests_the_entry_with_that_file_name`: `suggest` made to return `None`. It failed.
+  - `checkout_prints_local_time_and_a_clean_path`: the expiry printed raw (failed on the shape check), then `identity()` made `std::path::absolute` (failed on the `..` check).
+
+### Deviations
+- `checkout_prints_local_time_and_a_clean_path` pins `TZ=PST8`, not `America/Los_Angeles`. The design's zone is `PDT` for half the year, so `PST` would only hold in winter; `PST8` is a POSIX zone with no DST rules. The `America/Los_Angeles` conversion, both `PST` and `PDT`, is pinned in the unit test `local_applies_the_tz_zone`.
+- `password_never_logged` (`tests/custody.rs`) used an unlock of a missing directory to get the daemon to log a refused unlock. The CLI now fails on that path before sending, so the case changed to a wrong-password unlock of `rm.7z`. Same intent: a refused unlock that carried a password leaves a warn line with no password in it.
+- Beyond `skeleton.rs`, `custody.rs` also asserted the old `NO_DAEMON` string, and both now assert the socket-bearing text.
+
+### Tradeoffs
+- `Display` written by hand on `NoMatch` vs a second error type for the suggested form: one type keeps `select`'s signature and the daemon's error path unchanged.
+- A new `DirOverFileNeedsReplace` variant vs the engine saying `--replace` for every caller: merge cannot honor `--replace`, so one shared text would name a flag that does nothing there.
+- Falling back to the raw stamp on a time that does not parse vs failing the command: the checkout has already been created, and a failed command would hide its id.
+
+### Open questions
+- `README.md` (the `lokr-daemon is not running: ...` line) and `plugin/skills/status/SKILL.md` (the `cannot read the password` and `lokr-daemon is not running` lines) quote the old messages. They are Phase 8's per the design, so they are untouched. Confirm.
+- `lokr status` now shows checkout expiry in local time too (the design's Time rule says CLI-rendered times are local; Phase 6 owns the rest of `status`). Confirm that belongs here.
