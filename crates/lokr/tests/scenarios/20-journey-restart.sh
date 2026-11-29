@@ -16,7 +16,7 @@ ok "add" lk_add box.7z taxes.pdf <<<"$(pw "$P" "$P")"
 step "the daemon stops"
 stop_daemon_cleanly
 failed "ls with no daemon" lk ls box.7z </dev/null
-has "the error names the fix" "no lokr daemon at $XDG_RUNTIME_DIR/lokr/daemon.sock; run lokr daemon install" "$ERR"
+has "the error names the fix" "no lokr daemon at $XDG_RUNTIME_DIR/lokr/daemon.sock; run lokr daemon install, or lokr daemon start" "$ERR"
 
 step "the daemon is back; ls asks once"
 start_daemon
