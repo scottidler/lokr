@@ -1,6 +1,6 @@
 {
   "name": "lokr",
-  "description": "Drive the lokr encrypted 7z locker: archive files into AES-256 7z archives (sources deleted after verification), list an archive's entries, write chosen entries out of it, check an archive out to tmpfs to read or edit it, merge archives, remove entries from an archive, and inspect the daemon's keys, checkouts and watchers",
+  "description": "Drive the lokr encrypted 7z locker: archive files into AES-256 7z archives (sources deleted after verification), list an archive's entries, write chosen entries out of it, check an archive out to tmpfs to read or edit it, merge archives, remove, rename and move entries inside an archive, change an archive's password, drop cached keys, and inspect the daemon's keys, checkouts and watchers",
   "author": {
     "name": "Scott Idler"
   },
@@ -12,6 +12,7 @@
     "checkout",
     "checkin",
     "merge",
+    "passwd",
     "vault",
     "secrets"
   ]

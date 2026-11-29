@@ -340,6 +340,11 @@ tasks:
         echo "scenarios: no script ran" >&2
         exit 1
       fi
+      # The README's and the skills' `bash example` blocks, run against a sandbox daemon.
+      if ! bash crates/lokr/tests/scenarios/docs.sh; then
+        echo "scenarios: docs failed" >&2
+        exit 1
+      fi
       echo "scenarios: $ran passed"
 
   # Full CI pipeline

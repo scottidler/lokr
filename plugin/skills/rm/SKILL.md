@@ -11,6 +11,12 @@ argument-hint: "[--glob] <archive.7z> <name|pattern>..."
 lokr rm [--glob] <ARCHIVE> <NAME|PATTERN>...
 ```
 
+```bash example
+lokr add box.7z notes.txt todo.txt trip
+lokr rm box.7z notes.txt
+lokr rm --glob box.7z 'trip/*.jpg'
+```
+
 **This removes entries from the archive for good.** There is no undo and no secure erase (the old encrypted bytes stay in free space). Before running it, show the user the exact entry names, or for `--glob` the pattern and what it would take, and get a yes, unless they already named them. `lokr ls --format yaml <ARCHIVE>` shows the names.
 
 ## Behavior

@@ -11,11 +11,16 @@ argument-hint: "[--replace] <archive.7z> <path|'glob'>..."
 lokr add [--replace] <ARCHIVE> <PATH|GLOB>...
 ```
 
+```bash example
+lokr add box.7z notes.txt trip
+lokr add box.7z '*.pdf'
+```
+
 **This deletes the source files.** After the write is verified, each source is unlinked directly (no trash, no `rkvr`). Before running it, show the user the exact files that will go in and get a yes, unless they already named them.
 
 ## Behavior
 
-- Creates the archive if missing, or adds to it. A new archive needs a password: see `lokr:status` for the hand-off. The agent never supplies one.
+- Creates the archive if missing, or adds to it. A new archive needs a password, typed twice (the password and a confirmation) in the user's own terminal: see `lokr:status` for the hand-off. The agent never supplies one. For a script, not the agent, `--password-stdin` reads those as two lines: `printf '%s\n' "$PW" "$PW" | lokr --password-stdin add box.7z notes.txt`; a mismatch is refused with `passwords do not match` and a missing second line with `no confirmation line`, before anything is written.
 - Quote globs so lokr expands them: `lokr add vault.7z '*.pdf'`. No match is an error and nothing is written.
 - Entry names come from the real path, not the typed one: a file is stored as its file name (`~/Downloads/IMG_0006.jpg` -> `IMG_0006.jpg`, `../notes.txt` -> `notes.txt`); a directory as its own name plus the paths under it (`~/Pictures/trip` -> `trip/IMG_0001.jpg`). `.` takes the directory's own name; `docs/` is the same as `docs`.
 - A directory argument recurses. Empty directories are removed afterwards; the cwd never is.

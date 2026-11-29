@@ -264,3 +264,27 @@
 
 ### Open questions
 - `otto ci` now builds a second debug tree under `target/scenarios` (the separate target dir the doc requires); the first run after a clean costs a full build. The fast tier measured 38 s of wall time here (`otto scenarios`, binaries already built).
+
+## Phase 11: Help, docs and skills explain every command
+### Design decisions
+- Help text lives in `crates/lokr/src/help.rs` (`<CMD>_LONG`, `<CMD>_EXAMPLES` consts), wired by `#[command(long_about = ..., after_long_help = ...)]` on each `Command` variant in `crates/lokr/src/bin/lokr.rs`: keeps the 900-line bin from growing by ~250 lines of prose. All 12 top-level subcommands have both; every example block starts with `Examples:`.
+- Doc runner is `crates/lokr/tests/scenarios/docs.sh`, run by the `scenarios` task after the numbered scripts (its name does not match `[0-9][0-9]-*.sh`, so the loop skips it). It runs only fences marked ```` ```bash example ````; plain `bash` fences stay syntax (the skills' `lokr add [--replace] <ARCHIVE>` lines). Each block is self-contained: fresh dir with fixtures, `bash -e`, a `lokr` shell function that adds `--password-stdin` and feeds the fixture password for every prompt (a block that passes `--password-stdin` itself is left alone). Each doc must hold at least one example block, and every one of the ten skills is required, so deleting a block or a skill fails loudly. `no_plaintext` runs at the end.
+- README `## Commands` restructured into one `### lokr <cmd>` section per subcommand (13), then `### Paths, passwords and prompts`, then a `## Recipes` section of runnable blocks (lock a folder, edit, rotate a password, reorganize, drop deleted files, lock up before leaving).
+- Documented text was taken from running the built binary (probe sandbox), not the doc's draft: `<archive>: moved N` + `old -> new` lines, `<archive>: pruned N`, `changed since the checkout; pruned nothing`, `already exists in <archive>; nothing was moved`, `moving several entries needs a directory`, `get never overwrites` refusal, `lokr lock` of an uncached archive still prints `locked`, `get -o DIR` requires DIR to exist (`cannot resolve output directory`).
+- The `checkout` skill lost its `ls` and `get` sections to the new `ls` and `get` skills, so one ask matches one skill description.
+### Deviations
+- The doc's "`### lokr <cmd>` sections each with purpose, usage, examples and refusals": refusals are bullets or a sentence per section rather than a separate sub-heading; `daemon` has no example block (it would write a systemd unit).
+- `lokr:checkin` and `lokr:unlock` have no skill of their own, as the success criterion's list (`add checkout get lock ls merge mv passwd rm status`) says: checkin rides `checkout`, unlock rides `status`. `lokr.example.yml` got a comment only (lock/unlock effect on a watch archive); no key changed.
+- The `passwd` skill tells the agent to hand off to the user rather than run it, because the command prompts for passwords and the plugin's hard rule is that the agent never handles one; its example block still runs in the doc runner with fixture passwords.
+### Tradeoffs
+- Fence marker ```` ```bash example ```` vs running every `bash` fence: syntax lines with placeholders exist in every skill, and an allowlist marker cannot run one by accident.
+- One shared fixture password for every prompt vs per-example passwords: examples read like real use, and the `passwd` example rotates to the same password, so it checks the staging and publish path but not that the new password differs. Scenario 15 covers the differing-password case.
+- Doc runner outside the numbered scenario loop vs a numbered script: it has its own loop and fixtures, and the slow-tier `# tier:` marker does not apply to it.
+### Open questions
+- None.
+
+## Orchestrator decisions
+
+- Phase 9 open question (checkin --prune of an already-finished checkout always exits 1): kept. The daemon keeps no record of what a finished checkout lost, so refusing is the fail-closed answer; a plain `lokr rm` covers the rare case.
+- Phase 10 open question (otto ci keeps a second debug build in target/scenarios): kept. The doc's Runner section requires the separate CARGO_TARGET_DIR so the parallel `test` task's test-seams rebuild cannot swap binaries under a running scenario.
+- Phase 2 notes were missing from 5ccc5d8: the `rails` hook denied the worker's `cat >>` append (voice.md gate) and the worker committed without retrying. Appended late in 74a0b4a. From Phase 6 on, every worker checked `git show --stat HEAD` for the notes file.

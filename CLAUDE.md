@@ -7,6 +7,7 @@ Encrypted 7z locker: a CLI (`lokr`) plus a user daemon (`lokr-daemon`) over AES-
 ```bash
 otto ci          # lint, check, test (the gate)
 otto interop     # #[ignore] tests that shell out to system 7z 26.00
+otto scenarios   # bash scenario suite in crates/lokr/tests/scenarios against its own debug build, then docs.sh (the README and skill examples); `otto scenarios --slow` adds the slow tier; `otto ci` runs the fast tier
 otto stress      # on demand only, runs for hours: #[ignore] stress suite in release, 30-min video (LOKR_STRESS_MIB=3584), daemon memory per step; never a routine or release step
 otto install     # release build, install both bins to ~/.cargo/bin, restart lokr-daemon if it was running
 ```
@@ -39,10 +40,11 @@ otto install     # release build, install both bins to ~/.cargo/bin, restart lok
 
 A behavior change can touch four places. Grep all of them before a release:
 
-1. CLI help (the clap structs in `crates/lokr/src/bin/lokr.rs` and `crates/lokr/src/bin/lokr-daemon.rs`)
-2. `README.md`
-3. `plugin/` (the Claude Code plugin: `plugin/skills/*/SKILL.md`)
+1. CLI help: the clap structs in `crates/lokr/src/bin/lokr.rs` and `crates/lokr/src/bin/lokr-daemon.rs`, and the `--help` long text and examples in `crates/lokr/src/help.rs` (every subcommand has both)
+2. `README.md`: a `### lokr <cmd>` section per subcommand under `## Commands`, plus the Recipes
+3. `plugin/` (the Claude Code plugin: `plugin/skills/*/SKILL.md`, one skill per command except `unlock`, `checkin` and `daemon`, which ride `status` and `checkout`)
 4. `lokr.example.yml` (a unit test parses it)
+5. The examples: a fenced `bash example` block in `README.md` or a `SKILL.md` is run by `crates/lokr/tests/scenarios/docs.sh` inside `otto scenarios`; a plain `bash` fence is syntax and is not run. A new command needs a block in its README section and its skill
 
 ```bash
 rg -n '<old string>' crates/ README.md plugin/ lokr.example.yml

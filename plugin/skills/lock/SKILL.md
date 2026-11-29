@@ -1,0 +1,38 @@
+---
+name: lock
+description: Use when the user wants lokr to forget a password now - "lock the vault", "lock everything before I leave", "drop the key for statements.7z", "lokr lock". Drops the daemon's cached key for one archive, or for every archive with --all. Unlocking again is the user's job, in their own terminal.
+user-invocable: true
+argument-hint: "<archive.7z> | --all"
+---
+
+# lokr:lock
+
+```bash
+lokr lock <ARCHIVE>
+lokr lock --all
+```
+
+```bash example
+lokr add box.7z notes.txt
+lokr lock box.7z
+lokr unlock box.7z
+lokr lock --all
+```
+
+## Behavior
+
+- `lokr lock <archive>` drops that archive's cached key and prints `locked <archive>`. The archive needs `lokr unlock <archive>` before its next operation, even when another unlocked archive shares its password. Those other archives keep their keys.
+- `lokr lock --all` drops every key. With none cached it prints `nothing to lock`.
+- A watcher or checkout of a locked archive goes to `waiting for key`, as after a daemon restart. `lokr status` shows it (`lokr:status`). It resumes after the next `lokr unlock <archive>`.
+- A checkout's plaintext stays on tmpfs until it is checked in or expires. Locking does not remove it: check it in first (`lokr:checkout`) when the user wants nothing readable left behind.
+- Naming neither an archive nor `--all`, or both, is a usage error (exit 2).
+
+## After locking
+
+Unlocking needs the password, which the agent never handles. Tell the user to run this in their own terminal when they want the archive back:
+
+```bash
+lokr unlock <archive>
+```
+
+Do not lock on your own initiative: it interrupts watchers and the user's other work. Run it when the user asks.

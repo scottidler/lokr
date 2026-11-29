@@ -9,6 +9,9 @@ checkout:
 # One watcher per entry. The daemon archives matching files found directly in `path` (not in its
 # subdirectories) once each has been unchanged for `debounce`. `~` expands to the home directory.
 # A path that does not exist when the daemon starts is skipped, and `lokr status` shows it inactive.
+# A watch archive needs its key: run `lokr unlock <archive>` once after each daemon start. A
+# `lokr lock <archive>` (or `lokr lock --all`) drops it again and the watcher goes back to
+# `waiting for key` until the next unlock.
 watch:
   - path: ~/Downloads/statements
     # globset patterns, matched against the file name

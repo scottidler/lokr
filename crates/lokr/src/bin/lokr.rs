@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use eyre::{Context, Result, bail};
 use lokr::client::{self, SocketTransport, Transport};
+use lokr::help;
 use lokr::output::{self, Format};
 use lokr::password::{PasswordSource, StdinPasswords, TtyPasswords};
 use lokr::service;
@@ -39,6 +40,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Move files into an archive and delete the sources after verification
+    #[command(long_about = help::ADD_LONG, after_long_help = help::ADD_EXAMPLES)]
     Add {
         archive: PathBuf,
         /// Paths or quoted globs; a file is stored as its file name, a directory as its own name
@@ -51,6 +53,7 @@ enum Command {
         replace: bool,
     },
     /// Decrypt an archive to tmpfs until it expires; prints the checkout dir
+    #[command(long_about = help::CHECKOUT_LONG, after_long_help = help::CHECKOUT_EXAMPLES)]
     Checkout {
         archive: PathBuf,
         /// How long the checkout lives (humantime, e.g. 30m); default from config
@@ -61,6 +64,7 @@ enum Command {
     ///
     /// Files deleted in the checkout stay in the archive and are listed, with the lokr rm line
     /// that removes them. With --prune they are removed in the same write instead.
+    #[command(long_about = help::CHECKIN_LONG, after_long_help = help::CHECKIN_EXAMPLES)]
     Checkin {
         /// A checkout id, or the archive whose one checkout to check in (an existing file is an
         /// archive)
@@ -73,8 +77,10 @@ enum Command {
         prune: bool,
     },
     /// Dedupe-merge SRC into DST
+    #[command(long_about = help::MERGE_LONG, after_long_help = help::MERGE_EXAMPLES)]
     Merge { src: PathBuf, dst: PathBuf },
     /// Remove entries from an archive; a directory takes its subtree
+    #[command(long_about = help::RM_LONG, after_long_help = help::RM_EXAMPLES)]
     Rm {
         archive: PathBuf,
         /// Entry names, taken literally; with --glob, glob patterns
@@ -86,6 +92,7 @@ enum Command {
         glob: bool,
     },
     /// Rename or move entries inside an archive, as mv does; no block is decoded
+    #[command(long_about = help::MV_LONG, after_long_help = help::MV_EXAMPLES)]
     Mv {
         archive: PathBuf,
         /// Entry names or directory paths, taken literally, as `lokr ls` prints them; a directory
@@ -98,13 +105,19 @@ enum Command {
         to: String,
     },
     /// Hand the daemon the password for an archive without doing an operation
+    #[command(long_about = help::UNLOCK_LONG, after_long_help = help::UNLOCK_EXAMPLES)]
     Unlock { archive: PathBuf },
     /// Change an archive's password: every block is re-encrypted under the new one, staged on
     /// tmpfs; asks for the current password (when no key is cached), then the new one twice
+    #[command(long_about = help::PASSWD_LONG, after_long_help = help::PASSWD_EXAMPLES)]
     Passwd { archive: PathBuf },
     /// Drop an archive's cached key now; it needs `lokr unlock` again, even when another archive
     /// shares its password
-    #[command(group = clap::ArgGroup::new("target").required(true).args(["archive", "all"]))]
+    #[command(
+        group = clap::ArgGroup::new("target").required(true).args(["archive", "all"]),
+        long_about = help::LOCK_LONG,
+        after_long_help = help::LOCK_EXAMPLES
+    )]
     Lock {
         archive: Option<PathBuf>,
         /// Drop every cached key
@@ -112,6 +125,7 @@ enum Command {
         all: bool,
     },
     /// List an archive's entries: name, kind and size
+    #[command(long_about = help::LS_LONG, after_long_help = help::LS_EXAMPLES)]
     Ls {
         archive: PathBuf,
         /// yaml on a tty, json when piped
@@ -119,6 +133,7 @@ enum Command {
         format: Option<Format>,
     },
     /// Write entries out of an archive into a directory; never overwrites a file
+    #[command(long_about = help::GET_LONG, after_long_help = help::GET_EXAMPLES)]
     Get {
         archive: PathBuf,
         /// Entry names, taken literally, as `lokr ls` prints them; a directory takes its subtree.
@@ -130,12 +145,14 @@ enum Command {
         output: Option<PathBuf>,
     },
     /// Show unlocked archives, checkouts and watchers
+    #[command(long_about = help::STATUS_LONG, after_long_help = help::STATUS_EXAMPLES)]
     Status {
         /// yaml on a tty, json when piped
         #[arg(long, value_enum, ignore_case = true)]
         format: Option<Format>,
     },
     /// Manage the lokr-daemon systemd user unit
+    #[command(long_about = help::DAEMON_LONG, after_long_help = help::DAEMON_EXAMPLES)]
     Daemon {
         #[command(subcommand)]
         action: DaemonAction,

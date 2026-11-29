@@ -4,6 +4,7 @@ An encrypted 7z locker. A CLI plus a user daemon over AES-256 7z archives.
 
 - `add` moves files into an archive and deletes the sources once the archive is proven to hold them.
 - `ls` lists what an archive holds; `get` writes chosen entries out of it.
+- `mv` renames and moves entries inside an archive; `passwd` changes its password; `lock` drops its cached key.
 - `checkout` decrypts an archive to tmpfs for a set time. The daemon deletes the plaintext at expiry.
 - `merge` dedupes one archive into another.
 - `rm` removes entries from an archive.
@@ -45,9 +46,20 @@ global: --config <FILE>
 before the command: --password-stdin (lokr --password-stdin add ...)
 ```
 
-Errors are one line on stderr, `Error: <what went wrong; what to do>`, exit 1. The full report, with its source location, goes to the log file. Archive paths are shown canonical (no `..`), and times in local time (`2026-11-28 17:07 PST`).
+`lokr <command> --help` shows the same material with worked examples. Errors are one line on stderr, `Error: <what went wrong; what to do>`, exit 1. The full report, with its source location, goes to the log file. Archive paths are shown canonical (no `..`), and times in local time (`2026-11-28 17:07 PST`).
 
-**add.** Creates the archive or adds to it, without extracting to disk, then deletes each source. Details:
+Fenced `bash example` blocks in this README and in `plugin/skills/*/SKILL.md` are run against a sandbox daemon by `otto scenarios`, so a stale example fails the build. A block is self-contained: it runs in a fresh directory holding `notes.txt`, `todo.txt`, `report.pdf`, `docs/a.txt` and `trip/` (`IMG_0001.jpg`, `IMG_0002.jpg`, `sub/x.jpg`), and every password prompt is answered with the same fixture password.
+
+### lokr add
+
+Moves files into an archive and deletes each source once the archive is proven to hold it. It creates the archive if it is missing, without extracting anything to disk.
+
+```bash example
+lokr add box.7z notes.txt trip
+lokr add box.7z '*.pdf'
+echo changed >notes.txt
+lokr add --replace box.7z notes.txt
+```
 
 - A quoted argument that is not an existing path and contains `*`, `?` or `[` is expanded by lokr against its cwd. Zero matches is an error and nothing is written.
 - Entry names come from where the file really is, never from how you typed it. A file is stored as its file name; a directory as its own name and the paths under it:
@@ -61,8 +73,8 @@ Errors are one line on stderr, `Error: <what went wrong; what to do>`, exit 1. T
   | `../notes.txt` | `notes.txt` |
   | `/` | refused: it has no name |
 
-- Two sources in one add with the same entry name (`a/notes.txt b/notes.txt`) are refused, naming both, and nothing is written. So is one file given twice, directly and through its directory.
-- Refused before anything is written: a symlink, a FIFO, socket or device, the archive itself, lokr temp files and legacy `.lokr-lock` sidecars, anything under `$XDG_RUNTIME_DIR/lokr/`. The archive itself may not live under `$XDG_RUNTIME_DIR/lokr/` either (the daemon clears its staging there); the same holds for a merge DST and a watch archive.
+- A new archive reads its password twice (the password and a confirmation). `--password-stdin` reads those as two lines: `printf '%s\n' "$PW" "$PW" | lokr --password-stdin add box.7z notes.txt`. A mismatch is refused with `passwords do not match`, a missing second line with `no confirmation line`, and nothing is written.
+- Refusals, all before anything is written: two sources in one add with the same entry name (`a/notes.txt b/notes.txt`, naming both; so is one file given twice, directly and through its directory), a symlink, a FIFO, socket or device, the archive itself, lokr temp files and legacy `.lokr-lock` sidecars, anything under `$XDG_RUNTIME_DIR/lokr/`. The archive itself may not live under `$XDG_RUNTIME_DIR/lokr/` either (the daemon clears its staging there); the same holds for a merge DST and a watch archive.
 - Same name and same content adds no entry (`unchanged`); the source is still deleted.
 - Same name and different content keeps both. The incoming file is stored as `<stem>.lokr-<first 8 hex of sha256><.ext>`, or the full 64-hex hash if that name is taken too. A name that would pass 255 bytes has its stem cut to fit.
 - `--replace` replaces the entry instead: the file on disk wins regardless of mtime. A directory added onto an archived file of the same name is refused unless `--replace` is given.
@@ -73,7 +85,15 @@ Errors are one line on stderr, `Error: <what went wrong; what to do>`, exit 1. T
 - lokr writes only to archives it accepts: an encrypted header and AES with a key-derivation cost of 2^19 or more on every block. Anything else is refused by name.
 - The archive is the only thing lokr leaves beside it. The per-archive write lock lives in `$XDG_RUNTIME_DIR/lokr/locks/`, named by a hash of the archive's path. Older builds left an empty `<archive>.lokr-lock` beside each archive; delete those by hand.
 
-**ls.** Lists every entry: name, kind (`file` or `dir`) and size. It reads only the archive header, so nothing is decrypted to disk. Output is YAML on a terminal and JSON when piped; `--format yaml|json` (any case) overrides. YAML sizes are humanized in 1024 steps (`2.93 KiB`), JSON sizes are bytes, and a directory has no size. An empty archive prints `entries: []`. Past 64 KiB of entries the list is cut and `more: M` says how many were left out.
+### lokr ls
+
+Lists every entry: name, kind (`file` or `dir`) and size. It reads only the archive header, so nothing is decrypted to disk. Output is YAML on a terminal and JSON when piped; `--format yaml|json` (any case) overrides. YAML sizes are humanized in 1024 steps (`2.93 KiB`), JSON sizes are bytes, and a directory has no size. An empty archive prints `entries: []`. Past 64 KiB of entries the list is cut and `more: M` says how many were left out.
+
+```bash example
+lokr add box.7z notes.txt trip
+lokr ls box.7z
+lokr ls --format yaml box.7z
+```
 
 ```
 entries:
@@ -87,23 +107,72 @@ entries:
   size: 2.93 KiB
 ```
 
-**get.** Writes the named entries into DIR, `-o`/`--output` or the cwd, the way `cp -r` lays them out: each name lands under its last segment. `get -o out box.7z trip/x.jpg` writes `out/x.jpg`, `trip/sub` writes `out/sub/...`, and `trip` writes `out/trip/...`. Details:
+### lokr get
+
+Writes the named entries into DIR (`-o`/`--output`, default the cwd; it must exist), the way `cp -r` lays them out: each name lands under its last segment.
+
+| Name | Lands at |
+|---|---|
+| `trip/sub/x.jpg` | `<DIR>/x.jpg` |
+| `trip/sub` | `<DIR>/sub/...` |
+| `trip` | `<DIR>/trip/...` |
+
+```bash example
+lokr add box.7z notes.txt trip
+mkdir out
+lokr get -o out box.7z trip/sub/x.jpg
+lokr get -o out box.7z trip
+lokr get box.7z notes.txt
+```
 
 - Names are taken literally, as `ls` prints them. A directory name takes its subtree; a selected directory entry is created empty.
-- Two names with the same last segment (`a/IMG_0001.jpg` and `b/IMG_0001.jpg`) would land on one target, so the whole `get` is refused and nothing is written. Get them one at a time with different `-o` directories.
+- Two names with the same last segment (`a/IMG_0001.jpg` and `b/IMG_0001.jpg`) would land on one target, so the whole `get` is refused (`... would both be written to ...`) and nothing is written. Get them one at a time with different `-o` directories.
 - Files are written 0600, directories 0700.
-- It never overwrites. Every target is checked before the first write; if anything is already at a target, or a non-directory is in the way of one, nothing is written. A file that appears after the check is still never overwritten, and whatever this `get` already wrote is removed.
+- It never overwrites. Every target is checked before the first write; if anything is already at a target, or a non-directory is in the way of one, nothing is written (`... already exists; lokr get never overwrites, so nothing was written; ...`). A file that appears after the check is still never overwritten, and whatever this `get` already wrote is removed.
 - A target whose parent directory is a watched folder is refused: the watch would archive the file and delete it.
 - Only the compressed blocks holding a selected entry are decoded.
 - Prints `<archive>: wrote N into <dir>` and the written paths, relative to DIR.
 
-**checkout.** Extracts to `$XDG_RUNTIME_DIR/lokr/checkouts/<id>/` (tmpfs). It prints only the directory on stdout, so `cd "$(lokr checkout x.7z)"` works. The id, the expiry (local time) and the durability line go to stderr. `--for` takes a humantime duration (`30m`, `2h 30m`); the default comes from the config. A failed extract removes the partial directory and exits 1.
+### lokr checkout
 
-An archive has at most one live checkout. A second `lokr checkout` of the same archive returns the same directory, edits included, and moves its expiry to the later of the current one and now plus `--for`; it never shortens it. A checkout that has expired, or is waiting for a key, is not reused.
+Extracts to `$XDG_RUNTIME_DIR/lokr/checkouts/<id>/` (tmpfs). It prints only the directory on stdout, so `cd "$(lokr checkout x.7z)"` works. The id, the expiry (local time) and the durability line go to stderr. `--for` takes a humantime duration (`30m`, `2h 30m`); the default comes from the config. A failed extract removes the partial directory and exits 1.
 
-**checkin.** Takes a checkout id, or the archive path: an argument that names an existing file is the archive, an 8-hex-digit argument is an id, and anything else is `no archive at <path>`. An archive with no checkout, or with more than one (an expired one still waiting for its key beside a new one), is an error that says what to run. It runs the expiry action now: unchanged files are unlinked, edited and new files are written back, then the directory is removed. Files you deleted from the checkout stay in the archive: checkin lists them (a deleted directory stands for its subtree) and prints the `lokr rm` line that removes them. With `--prune`, checkin removes them in the same write instead, but only if the archive is unchanged since the checkout and lokr itself removed no file from the checkout (keyless expiry does); otherwise it exits 1 with `pruned nothing` and writes nothing back. Expiry and shutdown never prune. If the archive entry also changed since checkout, both are kept and the checked-out version is renamed `<stem>.lokr-<first 8 hex of sha256><.ext>`.
+```bash example
+lokr add box.7z notes.txt
+dir=$(lokr checkout box.7z --for 30m)
+echo more >>"$dir/notes.txt"
+lokr checkin box.7z
+```
 
-**merge.** Decrypts SRC with its own password and merges it into DST under DST's key. The dedupe key is path plus SHA-256 of contents. Same name and same content is one entry. Same name and different content keeps both, the incoming entry renamed `<stem>.lokr-<first 8 hex><.ext>`; if that name is also taken by other content, the full 64-hex hash is used. A re-merge is a no-op. Details:
+An archive has at most one live checkout. A second `lokr checkout` of the same archive returns the same directory, edits included, and moves its expiry to the later of the current one and now plus `--for`; it never shortens it. A checkout that has expired, or is waiting for a key, is not reused. `rm`, `mv` and `passwd` refuse an archive that has a live checkout (`has a live checkout (<id>); check it in first`).
+
+### lokr checkin
+
+Takes a checkout id, or the archive path: an argument that names an existing file is the archive, an 8-hex-digit argument is an id, and anything else is `no archive at <path>`. An archive with no checkout, or with more than one (an expired one still waiting for its key beside a new one), is an error that says what to run. It runs the expiry action now: unchanged files are unlinked, edited and new files are written back, then the directory is removed. Prints `checked in <id>: N file(s) written back`.
+
+Files you deleted from the checkout stay in the archive: checkin lists them (a deleted directory stands for its subtree) and prints the `lokr rm` line that removes them. If the archive entry also changed since checkout, both are kept and the checked-out version is renamed `<stem>.lokr-<first 8 hex of sha256><.ext>`.
+
+With `--prune`, checkin removes the deleted files in the same write instead, and prints `<archive>: pruned N` and their names:
+
+```bash example
+lokr add box.7z docs trip
+cd "$(lokr checkout box.7z)"
+rm docs/a.txt
+cd "$OLDPWD"
+lokr checkin --prune box.7z
+```
+
+`--prune` refuses, writes nothing back and exits 1 (`... changed since the checkout; pruned nothing`) when the archive changed since the checkout, or when lokr itself removed a file from the checkout (keyless expiry does). Expiry and shutdown never prune. A finished checkout cannot be pruned afterwards (`has no checkout`): the daemon keeps no record of what it lost, so remove the file with `lokr rm <archive> <name>`.
+
+### lokr merge
+
+Decrypts SRC with its own password and merges it into DST under DST's key. The dedupe key is path plus SHA-256 of contents. Same name and same content is one entry. Same name and different content keeps both, the incoming entry renamed `<stem>.lokr-<first 8 hex><.ext>`; if that name is also taken by other content, the full 64-hex hash is used. A re-merge is a no-op (`added 0, renamed 0, deduped N`).
+
+```bash example
+lokr add inbox.7z todo.txt
+lokr add box.7z notes.txt
+lokr merge inbox.7z box.7z
+```
 
 - DST must exist and must be an archive lokr accepts. A missing DST is an error, not a new archive.
 - SRC may be any readable 7z. It is never written or deleted.
@@ -111,26 +180,88 @@ An archive has at most one live checkout. A second `lokr checkout` of the same a
 - With two different passwords you are prompted at most twice, once per archive.
 - Decrypted SRC entries are staged under `$XDG_RUNTIME_DIR/lokr/merge/` (tmpfs) and removed when the merge ends.
 
-**rm.** Removes entries from an archive through the same write path and verify-after-write gate as `add`. Details:
+### lokr rm
+
+Removes entries from an archive through the same write path and verify-after-write gate as `add`.
+
+```bash example
+lokr add box.7z notes.txt todo.txt trip
+lokr rm box.7z notes.txt
+lokr rm --glob box.7z 'trip/*.jpg'
+lokr rm box.7z trip
+```
 
 - Operands are classified by syntax alone. Without `--glob`, each operand is a literal entry name, and `*`, `?` and `[` are ordinary characters: `report[1].pdf` removes only itself. With `--glob`, each operand is a pattern. Names are normalized (leading `/` and `.` segments dropped); a `..` segment is refused.
 - Selecting a path removes its subtree: the entry itself and everything under `<path>/`, whether or not the archive holds a dir entry for it. `docs` never takes `docs2/x`.
 - `--glob` syntax: `*`, `?` and `[...]` stay within one path segment, `**` crosses segments. `dir/**` removes everything under `dir` except a hidden name (leading `.`) directly under it and that name's subtree, and not a `dir` entry itself: it keeps `dir/.private` but removes `dir/visible/.private`, because `dir/visible` is selected and takes its whole subtree. Use the literal `dir` for the whole subtree, hidden names included. A hidden segment (leading `.`) is matched only by a pattern segment with a literal leading `.`, `**` included, so `--glob '*.pdf'` keeps `.hidden.pdf` and `--glob '.*.pdf'` removes it.
-- An operand that matches no entry is an error naming it, and nothing is written, even if other operands matched. A retry of a finished `rm` therefore fails with `matches no entry`. A literal operand that looks like a pattern (`*`, `?` or `[`) also gets `; pass --glob to match it as a pattern`; `get` has no `--glob` and never says so. A literal operand gets a hint: `; did you mean <name>?`, an entry with the same file name first (this finds an entry stored under a long path by an older build), else the closest name. `get` gives the same hint.
+- An operand that matches no entry is an error naming it, and nothing is written, even if other operands matched. A retry of a finished `rm` therefore fails with `matches no entry`. A literal operand that looks like a pattern (`*`, `?` or `[`) also gets `; pass --glob to match it as a pattern`; `get` has no `--glob` and never says so. A literal operand gets a hint: `; did you mean <name>?`, an entry with the same file name first (this finds an entry stored under a long path by an older build), else the closest name. `get` and `mv` give the same hint.
 - Refused while the archive has a live checkout (`lokr checkin` it first): otherwise the removed entry would come back at checkin. Also refused: a missing archive and a plaintext-header archive (both before any password prompt).
 - Prints `<archive>: removed N` and the removed names, up to 64 KiB of them, then `... and M more`.
 - Removing the last entry leaves a valid empty archive; the archive file is never deleted.
 - No secure erase. The old archive's encrypted bytes stay in free space until overwritten, same as deleted sources.
 
-**mv.** Renames or moves entries inside an archive, as `mv` does, without decoding a block: only the header names change, and the verify-after-write gate checks every entry against its source position. When `TO` ends in `/` or names a directory of the archive, each `FROM` moves into it under its last segment (`lokr mv box.7z trip/a.jpg 2024/` gives `2024/a.jpg`); otherwise there is one `FROM`, renamed to `TO`. A directory takes its subtree, and missing parent directories are created. Refused before any write: a target that already exists, `FROM` equal to its target, a directory moved into itself, two sources landing on one target, overlapping sources (`a` and `a/b`), and a live checkout. Prints `<archive>: moved N` and one `<old> -> <new>` line per entry, up to 64 KiB of them.
+### lokr mv
 
-**unlock.** Hands the daemon a key without doing an operation. This is how a watch archive gets its key. It also works for an archive that does not exist yet: the key is cached and used when the archive is created. A missing archive prints `unlocked <archive> (new: the first add creates it with this password)`, and `--password-stdin` reads its password twice (two lines that must match).
+Renames or moves entries inside an archive, as `mv` does, without decoding a block: only the header names change, and the verify-after-write gate checks every entry against its source position. A directory takes its subtree, and missing parent directories are created.
 
-**passwd.** Changes an archive's password and prints `changed the password of <archive>`. It asks for the current password first, only when no key is cached, then for the new one twice; with `--password-stdin` that is the lines old (only when not cached), new, new, and a mismatch is refused with `passwords do not match`. Every block is decoded to a private staging dir under `$XDG_RUNTIME_DIR/lokr/` (tmpfs), hashed, re-encrypted under the new password one block per source block, and checked against those hashes before the new archive replaces the old one; a failure leaves the old archive and its old key. The staging needs the archive's unpacked size free, or it is refused with `not enough space in <dir> ...`. Refused while the archive has a live checkout. Only this archive's cached key changes: other archives that shared the old password keep it.
+```bash example
+lokr add box.7z notes.txt todo.txt trip
+lokr mv box.7z notes.txt memo.txt
+lokr mv box.7z memo.txt todo.txt docs/
+lokr mv box.7z trip photos
+lokr mv box.7z photos/sub/x.jpg photos/
+```
 
-**lock.** Drops an archive's cached key now, instead of at daemon exit, and prints `locked <archive>`. The archive needs `lokr unlock` again before its next operation, even when another unlocked archive shares its password; those other archives keep their keys. `lokr lock --all` drops every key (`nothing to lock` when none is cached). A watcher or checkout of a locked archive goes to `waiting for key`, as after a restart.
+- `TO` ending in `/`, or naming a directory of the archive, moves each `FROM` into it under its last segment: `lokr mv box.7z trip/a.jpg 2024/` gives `2024/a.jpg`. The trailing `/` also creates the directory when it is missing.
+- Otherwise there is exactly one `FROM`, renamed to `TO`. Several `FROM`s with a `TO` that is neither a directory nor ends in `/` is refused (`moving several entries needs a directory: ... end it with / to create one`).
+- Refused before any write, naming the entries: a target that already exists (`zz.txt already exists in <archive>; nothing was moved`), `FROM` equal to its target, a directory moved into itself, two sources landing on one target (`a/n.txt and n.txt would both move to x/n.txt`), overlapping sources (`a/n.txt is inside a, which is also moved; name only a`), a `FROM` that matches no entry (with the `did you mean` hint), and a live checkout.
+- Prints `<archive>: moved N` and one `<old> -> <new>` line per entry, up to 64 KiB of them.
 
-**status.** Lists unlocked archives (names only), checkouts (id, archive, expiry in local time, `unsaved-edits`), and watchers. Same format rule as `ls`: YAML on a terminal, JSON when piped, `--format yaml|json` overrides. Each watcher has a `state`, a `pending` count of files waiting to be archived, and a `reason` line when it is `key error` or `inactive`, and a `fix` line when one applies:
+### lokr unlock
+
+Hands the daemon a key without doing an operation. This is how a watch archive gets its key. It also works for an archive that does not exist yet: the key is cached and used when the archive is created. A missing archive prints `unlocked <archive> (new: the first add creates it with this password)`, and `--password-stdin` reads its password twice (two lines that must match).
+
+```bash example
+lokr unlock fresh.7z
+lokr add fresh.7z notes.txt
+lokr lock fresh.7z
+lokr unlock fresh.7z
+```
+
+### lokr passwd
+
+Changes an archive's password and prints `changed the password of <archive>`.
+
+```bash example
+lokr add box.7z notes.txt
+lokr passwd box.7z
+lokr lock box.7z
+lokr unlock box.7z
+```
+
+- Prompt order: the current password first, only when no key is cached; then the new one twice. With `--password-stdin` that is the lines old (only when not cached), new, new: `printf '%s\n' "$OLD" "$NEW" "$NEW" | lokr --password-stdin passwd box.7z`. A mismatch is refused with `passwords do not match`.
+- Every block is decoded to a private staging dir under `$XDG_RUNTIME_DIR/lokr/` (tmpfs), hashed, re-encrypted under the new password one block per source block, and checked against those hashes before the new archive replaces the old one; a failure leaves the old archive and its old key.
+- The staging needs the archive's unpacked size free, or it is refused with `not enough space in <dir> ...`. There is no disk fallback: plaintext never goes to disk.
+- Refused while the archive has a live checkout.
+- Only this archive's cached key changes: other archives that shared the old password keep it, and still open with it. Run `passwd` on each one to rotate them all.
+
+### lokr lock
+
+Drops an archive's cached key now, instead of at daemon exit, and prints `locked <archive>`. The archive needs `lokr unlock` again before its next operation, even when another unlocked archive shares its password; those other archives keep their keys. `lokr lock --all` drops every key (`nothing to lock` when none is cached).
+
+```bash example
+lokr add box.7z notes.txt
+lokr lock box.7z
+lokr unlock box.7z
+lokr lock --all
+lokr status
+```
+
+A watcher or checkout of a locked archive goes to `waiting for key`, as after a restart; `lokr unlock <archive>` resumes it. A checkout's plaintext stays on tmpfs until it is checked in or expires. Locking an archive that holds no key still prints `locked`; naming neither an archive nor `--all`, or both, is a usage error (exit 2).
+
+### lokr status
+
+Lists unlocked archives (names only), checkouts (id, archive, expiry in local time, `unsaved-edits`), and watchers. Same format rule as `ls`: YAML on a terminal, JSON when piped, `--format yaml|json` overrides. Each watcher has a `state`, a `pending` count of files waiting to be archived, and a `reason` line when it is `key error` or `inactive`, and a `fix` line when one applies:
 
 | state | means | fix |
 |---|---|---|
@@ -148,15 +279,76 @@ watchers:
   fix: lokr unlock ~/Downloads/statements.7z
 ```
 
-**Paths.** A path under your home directory reads `~/...` on every line lokr prints and in every error, the daemon's included. JSON (`ls`, `status`) and `checkout`'s stdout dir keep the full canonical path, for scripts.
+### lokr daemon
 
-**daemon.** `lokr daemon install|uninstall|status` manages the systemd user unit (see Install). An unreachable user bus (ssh without a session, a sandbox) is a named error.
+`lokr daemon install|uninstall|status` manages the systemd user unit (see Install). An unreachable user bus (ssh without a session, a sandbox) is a named error.
+
+### Paths, passwords and prompts
+
+A path under your home directory reads `~/...` on every line lokr prints and in every error, the daemon's included. JSON (`ls`, `status`) and `checkout`'s stdout dir keep the full canonical path, for scripts.
 
 **No terminal.** Without a tty and without `--password-stdin`, a command that needs a password the daemon lacks fails with `Error: no terminal to ask for the password of <archive>; run lokr unlock <archive> in a terminal, or pass --password-stdin`.
 
-**--password-stdin.** Reads one line per prompt, in prompt order, instead of the tty. A line longer than 4096 bytes is refused. A new archive reads two lines, the password and its confirmation, and refuses a mismatch (`passwords do not match`) or a missing second line (`no confirmation line`) before anything is written. An existing archive reads one line. It exists for scripts and the end-to-end tests. The tty prompt is the default.
+**--password-stdin.** Reads one line per prompt, in prompt order, instead of the tty. A line longer than 4096 bytes is refused. A new archive reads two lines, the password and its confirmation, and refuses a mismatch (`passwords do not match`) or a missing second line (`no confirmation line`) before anything is written. An existing archive reads one line; `passwd` reads old (when no key is cached), new, new. It exists for scripts and the end-to-end tests. The tty prompt is the default.
 
 Logs go to `~/.local/share/lokr/logs/lokr.log` and `lokr-daemon.log`, at info and above unless `RUST_LOG` says otherwise.
+
+## Recipes
+
+Lock a folder away, then take one file back out:
+
+```bash example
+lokr add photos.7z trip
+lokr ls photos.7z
+mkdir out
+lokr get -o out photos.7z trip/sub/x.jpg
+```
+
+Edit a file in the archive:
+
+```bash example
+lokr add box.7z notes.txt
+cd "$(lokr checkout box.7z --for 15m)"
+echo more >>notes.txt
+cd "$OLDPWD"
+lokr checkin box.7z
+```
+
+Rotate a password:
+
+```bash example
+lokr add box.7z notes.txt
+lokr passwd box.7z
+```
+
+Reorganize an archive without extracting it:
+
+```bash example
+lokr add box.7z notes.txt todo.txt trip
+lokr mv box.7z notes.txt todo.txt docs/
+lokr mv box.7z trip photos
+lokr ls box.7z
+```
+
+Drop a file you deleted from a checkout:
+
+```bash example
+lokr add box.7z docs
+cd "$(lokr checkout box.7z)"
+rm docs/a.txt
+cd "$OLDPWD"
+lokr checkin --prune box.7z
+```
+
+Lock up before leaving the machine:
+
+```bash example
+lokr add box.7z notes.txt
+lokr lock --all
+lokr status
+```
+
+After `lock --all`, every archive needs `lokr unlock <archive>` again, and watchers wait for their keys.
 
 ## Config
 
@@ -185,7 +377,7 @@ Watch behavior:
 - The daemon is non-dumpable (`PR_SET_DUMPABLE 0`) and sets `RLIMIT_CORE` to 0. If either call fails, it exits 1.
 - Only one daemon runs per user: it takes an exclusive lock on `daemon.lock` first.
 - On a cache miss for an archive, the daemon tries its cached keys against the archive header before it asks you. A match is cached for that archive. Otherwise you are prompted once. A wrong password is an error, not a retry loop.
-- The key lives as long as the daemon. There is no idle timeout and no `lock` command. Stop the daemon to drop every key.
+- The key lives until the daemon exits or you run `lokr lock <archive>` (`lokr lock --all` for every key). There is no idle timeout. Stopping the daemon drops every key too.
 - The password is never logged. `Debug` output of an unlock or passwd request prints `<redacted>`, and a test checks the log files for the password bytes.
 - Threat model: other local users and stray plaintext. Root, and a debugger attached as you, are out of scope.
 
@@ -206,7 +398,7 @@ If either fails, key material can reach unencrypted disk.
 
 ## Checkout durability boundary
 
-An edit in a checkout is safe only after a successful `lokr checkin <id|archive>` or an expiry write-back. Until then it lives on tmpfs, and it is lost on reboot, crash or power loss. `lokr checkout` prints this on every run, and `lokr status` flags checkouts with unsaved edits.
+An edit in a checkout is safe only after a successful `lokr checkin <archive>` or an expiry write-back. Until then it lives on tmpfs, and it is lost on reboot, crash or power loss. `lokr checkout` prints this on every run, and `lokr status` flags checkouts with unsaved edits.
 
 Expiry is not a guarantee either:
 
@@ -218,7 +410,7 @@ Run `lokr checkin <archive>` when you are done editing.
 
 ## Claude Code plugin
 
-`plugin/` is a Claude Code plugin with five skills that drive this CLI: `lokr:add`, `lokr:checkout`, `lokr:merge`, `lokr:rm` and `lokr:status`. Its one hard rule: the agent never handles a lokr password. When the daemon lacks a key, the agent asks you to run `lokr unlock <archive>` in your own terminal. See `plugin/README.md`.
+`plugin/` is a Claude Code plugin with ten skills that drive this CLI: `lokr:add`, `lokr:checkout`, `lokr:get`, `lokr:ls`, `lokr:lock`, `lokr:merge`, `lokr:mv`, `lokr:passwd`, `lokr:rm` and `lokr:status`. Its one hard rule: the agent never handles a lokr password. When the daemon lacks a key, the agent asks you to run `lokr unlock <archive>` in your own terminal. See `plugin/README.md`.
 
 ## Build and test
 
@@ -226,6 +418,7 @@ Run `lokr checkin <archive>` when you are done editing.
 - `otto stress` runs the stress suite on demand, in release, outside `ci`. It drives add, checkout, checkin, replace, merge, watch and rm with phone-sized files: a video of `LOKR_STRESS_MIB` MiB (default 3584, 30 minutes of 1080p30; at least 64 for a quick debugging run), a 10 MiB document, 2-5 MiB photos and small text notes. It also runs add, checkout, merge and rm on 5,000 small files. Every daemon runs under the systemd user open-file limit (soft 1024). Each step runs in a fresh daemon and prints its peak-memory growth and wall time. A step that streams must grow by less than the codec's own memory plus half the video. A checkin, replace or rm that rewrites a shared block holds that block's other files in daemon memory, so its growth is recorded and not bounded. The suite needs about 3 times `LOKR_STRESS_MIB` plus 1 GiB free in `/tmp`. It is an on-demand, one-time measurement, not a routine or pre-release step: at the default size it runs for hours.
 - Known limits from the stress suite: adding a 30-minute video (3.5 GiB of already-compressed data) takes about 20 minutes, because LZMA2 compresses it at about 2.9 MiB/s on one core (measured: 1240 s for the video, document, photos and notes in one add). Daemon memory stayed at the codec's own 90 MiB. Only `stress_add_and_checkout_large_files` has run at the default 3584 MiB. The other six tests ran with a 256 MiB video. The default stays 3584.
 - Re-encode memory: a checkin, replace or rm that changes part of a block holds every surviving entry of that block in daemon memory. The 256 MiB run measured about 1x the survivors. So removing a photo that shares a block with a 3.5 GiB video costs about 3.5 GiB of daemon memory. Removing a whole batch drops its block without decoding it.
+- `otto scenarios` runs the bash scenario suite in `crates/lokr/tests/scenarios` against its own debug build (`--slow` adds the slow tier), then the doc runner `docs.sh`, which runs every fenced `bash example` block in this README and in `plugin/skills/*/SKILL.md` against a sandbox daemon. `otto ci` runs the fast tier and the doc runner. Add an example by fencing it as `bash example`; a plain `bash` fence is syntax and is not run.
 - End-to-end tests spawn `lokr-daemon` against a temp `XDG_RUNTIME_DIR` and drive it with `lokr --password-stdin`. They run with `--test-threads=1`.
 - `crates/lokr/tests/journeys.rs` walks five user journeys on small files, through the `lokr` binary only: lock a photo folder then add, `ls`, `get` and `rm` one photo; edit a document through a reused checkout and check it in by archive; a download into a watched folder waiting for its key; a daemon restart; and common mistakes. It runs in `otto ci`.
 - The test-only seams (`LOKR_TEST_*`) compile only under the `test-seams` feature, which only the tests enable. A release build does not contain them.

@@ -11,6 +11,11 @@ argument-hint: "[--format yaml|json]"
 lokr status --format yaml
 ```
 
+```bash example
+lokr add box.7z notes.txt
+lokr status --format yaml
+```
+
 YAML on a terminal, JSON when piped (the agent's default); `--format yaml|json` overrides. Three sections:
 
 ```
@@ -54,7 +59,7 @@ Do not retry with `--password-stdin`, and never ask the user to paste a password
 lokr unlock <archive>
 ```
 
-The daemon also tries every key it already holds against a new archive before it asks, so one unlock often covers several archives that share a password. A daemon restart drops every key.
+The daemon also tries every key it already holds against a new archive before it asks, so one unlock often covers several archives that share a password. A daemon restart drops every key, and so does `lokr lock --all` (`lokr:lock`).
 
 ## When the daemon is down
 
