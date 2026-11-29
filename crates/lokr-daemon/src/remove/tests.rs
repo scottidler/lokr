@@ -340,3 +340,57 @@ fn a_glob_with_no_match_suggests_nothing() {
     let err = select(&["top.pd?x"], true, TREE).unwrap_err();
     assert_eq!(err.suggestion, None);
 }
+
+fn info(name: &str, kind: lokr_core::engine::EntryKind, size: u64) -> EntryInfo {
+    EntryInfo {
+        name: name.to_string(),
+        kind,
+        size,
+        crc32: None,
+        block: None,
+    }
+}
+
+#[test]
+fn list_preview_sorts_and_reports_kind_and_size() {
+    use lokr_core::engine::EntryKind;
+    let entries = [
+        info("b.txt", EntryKind::File, 5),
+        info("a", EntryKind::Dir, 0),
+        info("empty", EntryKind::EmptyFile, 0),
+    ];
+    let (listed, more) = list_preview(&entries, NAME_PREVIEW_BYTES).unwrap();
+    assert_eq!(more, 0);
+    let shown: Vec<_> = listed.iter().map(|e| (e.name.as_str(), e.kind, e.size)).collect();
+    assert_eq!(
+        shown,
+        [
+            ("a", lokr_ipc::ListedKind::Dir, 0),
+            ("b.txt", lokr_ipc::ListedKind::File, 5),
+            ("empty", lokr_ipc::ListedKind::File, 0),
+        ]
+    );
+}
+
+#[test]
+fn list_preview_stops_at_the_cap_and_counts_the_rest() {
+    use lokr_core::engine::EntryKind;
+    let entries: Vec<EntryInfo> = (0..10).map(|i| info(&format!("n{i}"), EntryKind::File, 1)).collect();
+    let one = serde_json::to_string(&lokr_ipc::ListedEntry {
+        name: "n0".into(),
+        kind: lokr_ipc::ListedKind::File,
+        size: 1,
+    })
+    .unwrap()
+    .len()
+        + 1;
+    let (listed, more) = list_preview(&entries, one * 3).unwrap();
+    assert_eq!((listed.len(), more), (3, 7));
+    assert_eq!(
+        list_preview(&entries, one * 3 - 1).unwrap().1,
+        8,
+        "an entry that does not fit whole is not listed"
+    );
+    assert_eq!(list_preview(&entries, 0).unwrap().1, 10);
+    assert_eq!(list_preview(&[], 0).unwrap(), (Vec::new(), 0));
+}

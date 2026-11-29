@@ -14,6 +14,7 @@ use common::{Env, STARTUP, contains, text, wait_exit};
 const PASSWORD: &str = "Zebra-Quartz-9931-custody";
 /// `rm.7z`'s own password, never cached before its `rm`, so that `rm` has to prompt.
 const RM_PASSWORD: &str = "Walrus-Ember-4417-remove";
+const LS_PASSWORD: &str = "Heron-Quartz-9063-listing";
 
 /// What `lokr` says when nothing answers on `env`'s socket.
 fn no_daemon(env: &Env) -> String {
@@ -92,6 +93,25 @@ fn password_never_logged() {
         text(&out.stdout)
     );
 
+    // `ls` on an archive with no key prompts, caches the key, and lists. Its password differs from
+    // every cached one, so only the prompt can have supplied it.
+    let ls_archive = env.make_archive("ls.7z", LS_PASSWORD);
+    let out = env.lokr(&["--password-stdin", "ls", "ls.7z"], &format!("{LS_PASSWORD}\n"));
+    assert!(out.status.success(), "ls: {}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        "{\"entries\":[{\"name\":\"statement.pdf\",\"kind\":\"file\",\"size\":19}]}\n"
+    );
+    // A refused ls (a password that does not open the archive) is logged at warn, never with the
+    // password.
+    env.make_archive("other.7z", "Plover-Basalt-2290-other");
+    let out = env.lokr(&["--password-stdin", "ls", "other.7z"], &format!("{LS_PASSWORD}\n"));
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "ls of an archive the password does not open"
+    );
+
     let status = env.lokr(&["status"], "");
     assert!(status.status.success(), "status: {}", text(&status.stderr));
     let shown = text(&status.stdout);
@@ -99,14 +119,25 @@ fn password_never_logged() {
     assert!(shown.contains(&fresh.display().to_string()), "{shown}");
     assert!(shown.contains(&added.display().to_string()), "{shown}");
     assert!(shown.contains(&rm_archive.display().to_string()), "{shown}");
-    assert!(!shown.contains(PASSWORD) && !shown.contains(RM_PASSWORD), "{shown}");
+    assert!(shown.contains(&ls_archive.display().to_string()), "{shown}");
+    assert!(
+        !shown.contains(PASSWORD) && !shown.contains(RM_PASSWORD) && !shown.contains(LS_PASSWORD),
+        "{shown}"
+    );
 
     assert!(daemon.terminate().success());
 
     let utf16: Vec<u8> = PASSWORD.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let logs = env.all_logs();
     let rm_utf16: Vec<u8> = RM_PASSWORD.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let ls_utf16: Vec<u8> = LS_PASSWORD.encode_utf16().flat_map(u16::to_le_bytes).collect();
     for (path, bytes) in &logs {
+        assert!(
+            !contains(bytes, LS_PASSWORD.as_bytes()),
+            "ls password in {}",
+            path.display()
+        );
+        assert!(!contains(bytes, &ls_utf16), "UTF-16 ls password in {}", path.display());
         assert!(!contains(bytes, PASSWORD.as_bytes()), "password in {}", path.display());
         assert!(!contains(bytes, &utf16), "UTF-16 password in {}", path.display());
         assert!(
@@ -145,6 +176,8 @@ fn password_never_logged() {
     );
     for line in [
         "request: Remove".to_string(),
+        "request: List".to_string(),
+        format!("list: {}: 1 entries, 1 listed", ls_archive.display()),
         format!("unlock: {rm_shown} unlocked"),
         format!("rm {rm_shown} failed: statement.pdf matches no entry in {rm_shown}"),
         format!("unlock {rm_shown} failed: wrong password"),
@@ -235,7 +268,7 @@ fn unlock_wrong_password_exits_1_and_caches_nothing() {
 
     let status = env.lokr(&["status"], "");
     assert!(
-        text(&status.stdout).contains("unlocked: none"),
+        text(&status.stdout).contains("\"unlocked\":[]"),
         "{}",
         text(&status.stdout)
     );

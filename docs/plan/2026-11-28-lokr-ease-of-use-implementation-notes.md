@@ -113,3 +113,36 @@ Design: `docs/plan/2026-11-28-lokr-ease-of-use.md`. One section per phase, appen
 ### Open questions
 - `README.md` (the `lokr-daemon is not running: ...` line) and `plugin/skills/status/SKILL.md` (the `cannot read the password` and `lokr-daemon is not running` lines) quote the old messages. They are Phase 8's per the design, so they are untouched. Confirm.
 - `lokr status` now shows checkout expiry in local time too (the design's Time rule says CLI-rendered times are local; Phase 6 owns the rest of `status`). Confirm that belongs here.
+
+## Phase 4: `lokr ls`
+
+### Design decisions
+- Wire: `Request::List { archive }`, `OpResult::Listed { entries: Vec<ListedEntry>, more }`, `ListedEntry { name, kind: ListedKind (file | dir), size }` (`lokr-ipc`). An empty file is `kind: file`, `size: 0`; a directory is `kind: dir`. `Request::List` has a Debug arm and a `request_subject` arm (`ls <archive>`), so a refused ls leaves a warn line.
+- Server arm `list` (`lokr-daemon/src/server.rs`) takes the shape of `remove()` up to the key: identity, destination check, `is_file` (a missing archive is `no archive at ...`, never a create prompt), key resolution with `NeedPassword`. It then calls `engine::open_accepted(..).entries()`. No archive lock and no block decode: the header is read through one open fd, so a concurrent publish (a rename) cannot change what this read sees.
+- Reply cap (`remove::list_preview`): sorted by name, and each entry costs its own encoded JSON plus a separator, against the existing 64 KiB `NAME_PREVIEW_BYTES`. Counting the whole entry (not the name alone) is what keeps the reply line far under the client's 1 MiB read limit however short the names are; a names-only count would let 32k one-byte names through at about 1.6 MB.
+- Format rule in `lokr/src/output.rs`: `Format` (`ValueEnum`, `ignore_case`), `resolve_format` (explicit, else yaml on a tty, json when piped), `render`, `human_bytes` (the second-brain function, 1024 steps, `1.50 KB`). YAML sizes are humanized, JSON sizes are bytes. A directory has no `size` key. `more` appears only when the list was cut. The empty archive prints `entries: []` (serde_yaml), `{"entries":[]}` as JSON.
+- `status` gained `--format` only. It prints `StatusView` (the report with each checkout expiry in local time, keys kebab-case: `unsaved-edits`). Watchers keep `active: bool`; Phase 6 owns state and pending.
+- `password_never_logged` (`tests/custody.rs`) now also runs `ls` against an archive with no key (prompt, key cached, entries listed), and an `ls` whose prompted password opens nothing (refused, warn line), then greps every log for the ls password in UTF-8 and UTF-16 and checks `request: List` and the `list:` info line are present.
+- Existing tests that parsed the old `status` text (`checkout.rs`, `custody.rs`, `remove.rs`, `watch.rs`) now assert on the piped JSON (`"checkouts":[]`, `"unsaved-edits":true`, a watcher object with `"active":false`). `skeleton.rs` `--help` check lists `ls`.
+- Each new named test was broken once on purpose and seen to fail, then restored:
+  - `ls_lists_names_sizes_and_dirs_without_writing_a_file`: `list` made to write a stray file into the runtime dir. It failed on the directory snapshot.
+  - `ls_of_5000_entries_stays_under_the_reply_cap_and_reports_more`: cap raised to `usize::MAX`. It failed on the reply size.
+  - `ls_of_an_empty_archive_prints_an_empty_list_and_a_missing_one_fails` and unit `empty_listing_prints_an_empty_entries_list`: `entries` skipped when empty. Both failed.
+  - `list_preview_sorts_and_reports_kind_and_size`: sort removed. It failed.
+  - `list_preview_stops_at_the_cap_and_counts_the_rest`: cap check loosened. It failed.
+  - `human_bytes_steps_by_1024`: step changed to 1000. It failed.
+  - `list_round_trips_and_its_wire_shape_is_tagged`: Debug arm renamed. It failed.
+  - `password_never_logged` (the ls part): the `list:` info line renamed. It failed on the missing line.
+
+### Deviations
+- The success criterion names two tests; `tests/ls.rs` also holds `ls_of_an_empty_archive_prints_an_empty_list_and_a_missing_one_fails`, for the design's `entries: []` rule.
+- `serde`, `serde_json` and `serde_yaml` (all already workspace dependencies) became direct dependencies of `lokr`; no new crate in `Cargo.lock` beyond lokr's own dependency list.
+
+### Tradeoffs
+- `StatusView` in the CLI vs serializing `StatusReport` directly: the wire report carries the raw UTC stamp and snake-case keys; the CLI owns local time and the kebab-case key rule, and Phase 6 changes this view anyway.
+- `ls` through `open_accepted` vs plain `open`: refuses an archive outside lokr's policy, as every other verb on an archive does, instead of listing something lokr would not write to.
+- Counting whole-entry JSON against the 64 KiB cap vs names only: see the reply-cap decision; the cap is on what actually travels.
+
+### Open questions
+- `status` JSON expiry is local time (`2026-11-28 17:07 PST`), per the design's Time rule, not RFC 3339. A script consuming `status --format json` would want the raw stamp; confirm local time is right for both formats.
+- `README.md` and `plugin/skills/*` do not mention `ls` or the `status` format change. Phase 8 owns them.

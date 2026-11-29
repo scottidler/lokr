@@ -253,3 +253,43 @@ fn encode_line_into_refuses_oversized_line() {
         Err(WireError::TooLong { .. })
     ));
 }
+
+#[test]
+fn list_round_trips_and_its_wire_shape_is_tagged() {
+    roundtrip_request(Request::List {
+        archive: "/a.7z".into(),
+    });
+    assert_eq!(
+        format!(
+            "{:?}",
+            Request::List {
+                archive: "/a.7z".into()
+            }
+        ),
+        r#"List { archive: "/a.7z" }"#
+    );
+    roundtrip_response(Response::Ok {
+        result: OpResult::Listed {
+            entries: vec![
+                ListedEntry {
+                    name: "trip".into(),
+                    kind: ListedKind::Dir,
+                    size: 0,
+                },
+                ListedEntry {
+                    name: "trip/a.jpg".into(),
+                    kind: ListedKind::File,
+                    size: 2048,
+                },
+            ],
+            more: 7,
+        },
+    });
+    assert_eq!(
+        encode_line(Request::List {
+            archive: "/a.7z".into()
+        })
+        .unwrap(),
+        "{\"version\":1,\"type\":\"list\",\"archive\":\"/a.7z\"}\n"
+    );
+}

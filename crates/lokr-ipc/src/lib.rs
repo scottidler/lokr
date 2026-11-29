@@ -54,6 +54,10 @@ pub enum Request {
         /// Every operand is a glob pattern; otherwise every operand is a literal name.
         glob: bool,
     },
+    /// The entries of an archive, read from its header. Takes no lock and decodes no block.
+    List {
+        archive: String,
+    },
     Status,
 }
 
@@ -98,6 +102,7 @@ impl fmt::Debug for Request {
                 .field("names", names)
                 .field("glob", glob)
                 .finish(),
+            Request::List { archive } => f.debug_struct("List").field("archive", archive).finish(),
             Request::Status => f.write_str("Status"),
         }
     }
@@ -157,7 +162,29 @@ pub enum OpResult {
         /// Removed names past the cap, not listed.
         more: u64,
     },
+    Listed {
+        /// Sorted by name, up to a cap on their encoded size.
+        entries: Vec<ListedEntry>,
+        /// Entries past the cap, not listed.
+        more: u64,
+    },
     Status(StatusReport),
+}
+
+/// One entry of an archive as `ls` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedEntry {
+    pub name: String,
+    pub kind: ListedKind,
+    /// Uncompressed bytes; 0 for a directory and for an empty file.
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ListedKind {
+    File,
+    Dir,
 }
 
 /// An entry name `add` reports, so the user sees the name to use with `rm`.

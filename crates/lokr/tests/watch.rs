@@ -316,14 +316,18 @@ fn missing_watch_path_is_inactive_and_the_others_run() {
     let status = text(&out.stdout);
     assert!(
         status.contains(&format!(
-            "{} -> {} (inactive)",
+            "{{\"path\":\"{}\",\"archive\":\"{}\",\"active\":false}}",
             missing.display(),
             missing.join("box.7z").display()
         )),
         "{status}"
     );
     assert!(
-        status.contains(&format!("{} -> {} (active)", w.inbox.display(), w.archive().display())),
+        status.contains(&format!(
+            "{{\"path\":\"{}\",\"archive\":\"{}\",\"active\":true}}",
+            w.inbox.display(),
+            w.archive().display()
+        )),
         "{status}"
     );
     assert!(

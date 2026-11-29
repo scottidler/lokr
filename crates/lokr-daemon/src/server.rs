@@ -35,7 +35,7 @@ use crate::custody::{self, KeyResolution, SourceKey, lock_keys};
 use crate::destination::check_archive_destination;
 use crate::keystore::KeyStore;
 use crate::peer::PeerCredentials;
-use crate::remove::{NAME_PREVIEW_BYTES, Operands, preview};
+use crate::remove::{NAME_PREVIEW_BYTES, Operands, list_preview, preview};
 use crate::seams::AddSeams;
 use crate::watch::Watchers;
 use crate::{add, merge};
@@ -246,6 +246,7 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Response {
         Request::Remove { archive, names, glob } => {
             on_worker(daemon, move |daemon| remove(daemon, &archive, &names, glob)).await
         }
+        Request::List { archive } => on_worker(daemon, move |daemon| list(daemon, &archive)).await,
     };
     outcome.unwrap_or_else(|e| {
         let message = format!("{e:#}");
@@ -264,6 +265,7 @@ pub fn request_subject(request: &Request) -> String {
         Request::Checkin { id } => format!("checkin {id}"),
         Request::Merge { src, dst } => format!("merge {src} into {dst}"),
         Request::Remove { archive, .. } => format!("rm {archive}"),
+        Request::List { archive } => format!("ls {archive}"),
         Request::Status => "status".to_string(),
     }
 }
@@ -538,6 +540,37 @@ fn remove(daemon: &Daemon, archive: &str, names: &[String], glob: bool) -> Resul
             names: listed,
             more,
         },
+    })
+}
+
+/// `ls`: the same checks as `rm` up to the key, then the header inventory. No archive lock and no
+/// block decode: `open_accepted` reads the header through one open fd, so a concurrent publish
+/// (a rename) leaves this read on the archive it opened.
+fn list(daemon: &Daemon, archive: &str) -> Result<Response> {
+    let identity = custody::identity_of(archive)?;
+    check_archive_destination(&identity, &daemon.runtime_dir)?;
+    if !identity.is_file() {
+        bail!("no archive at {}", identity.display());
+    }
+    let key = match custody::resolve_key(&daemon.keys, &identity)? {
+        KeyResolution::Ready(key) => key,
+        KeyResolution::NeedPassword { create } => {
+            return Ok(Response::NeedPassword {
+                archive: identity.display().to_string(),
+                create,
+            });
+        }
+    };
+    let entries = engine::open_accepted(&identity, &key)?.entries();
+    let (listed, more) = list_preview(&entries, NAME_PREVIEW_BYTES)?;
+    log::info!(
+        "list: {}: {} entries, {} listed",
+        identity.display(),
+        entries.len(),
+        listed.len()
+    );
+    Ok(Response::Ok {
+        result: OpResult::Listed { entries: listed, more },
     })
 }
 

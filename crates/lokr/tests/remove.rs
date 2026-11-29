@@ -389,7 +389,7 @@ fn rm_missing_archive_fails_before_any_password() {
 
     let status = env.lokr(&["status"], "");
     assert!(
-        text(&status.stdout).contains("unlocked: none"),
+        text(&status.stdout).contains("\"unlocked\":[]"),
         "{}",
         text(&status.stdout)
     );

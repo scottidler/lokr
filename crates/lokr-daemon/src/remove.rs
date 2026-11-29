@@ -280,6 +280,36 @@ pub fn preview(removed: &BTreeSet<String>, cap: usize) -> (Vec<String>, u64) {
     (listed, more)
 }
 
+/// The entries an `ls` reply lists: sorted by name, as many as fit in `cap` bytes of each entry's
+/// encoded JSON plus its separator, and how many more there are. The cap counts the whole entry,
+/// not the name alone, so the reply line stays far under the client's read limit however short
+/// the names are.
+pub fn list_preview(entries: &[EntryInfo], cap: usize) -> eyre::Result<(Vec<lokr_ipc::ListedEntry>, u64)> {
+    let mut sorted: Vec<&EntryInfo> = entries.iter().collect();
+    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut listed = Vec::new();
+    let mut used = 0usize;
+    for info in &sorted {
+        let (kind, size) = match info.kind {
+            lokr_core::engine::EntryKind::Dir => (lokr_ipc::ListedKind::Dir, 0),
+            _ => (lokr_ipc::ListedKind::File, info.size),
+        };
+        let entry = lokr_ipc::ListedEntry {
+            name: info.name.clone(),
+            kind,
+            size,
+        };
+        let cost = serde_json::to_string(&entry)?.len() + 1;
+        if used + cost > cap {
+            break;
+        }
+        used += cost;
+        listed.push(entry);
+    }
+    let more = u64::try_from(sorted.len() - listed.len()).unwrap_or(u64::MAX);
+    Ok((listed, more))
+}
+
 /// The length of `name` as a JSON string, quotes included, escaped the way serde_json escapes.
 pub(crate) fn json_len(name: &str) -> usize {
     2 + name

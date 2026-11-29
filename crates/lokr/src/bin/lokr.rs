@@ -1,15 +1,18 @@
 #![deny(clippy::unwrap_used)]
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use eyre::{Context, Result, bail};
 use lokr::client::{self, SocketTransport, Transport};
+use lokr::output::{self, Format};
 use lokr::password::{PasswordSource, StdinPasswords, TtyPasswords};
 use lokr_core::Config;
 use lokr_core::identity::archive_identity;
 use lokr_ipc::{OpResult, Request, Response, StatusReport};
+use serde::Serialize;
 
 #[derive(Parser)]
 #[command(
@@ -69,8 +72,19 @@ enum Command {
     },
     /// Hand the daemon the password for an archive without doing an operation
     Unlock { archive: PathBuf },
+    /// List an archive's entries: name, kind and size
+    Ls {
+        archive: PathBuf,
+        /// yaml on a tty, json when piped
+        #[arg(long, value_enum, ignore_case = true)]
+        format: Option<Format>,
+    },
     /// Show unlocked archives, checkouts and watchers
-    Status,
+    Status {
+        /// yaml on a tty, json when piped
+        #[arg(long, value_enum, ignore_case = true)]
+        format: Option<Format>,
+    },
 }
 
 impl Command {
@@ -82,7 +96,8 @@ impl Command {
             Command::Merge { .. } => "merge",
             Command::Rm { .. } => "rm",
             Command::Unlock { .. } => "unlock",
-            Command::Status => "status",
+            Command::Ls { .. } => "ls",
+            Command::Status { .. } => "status",
         }
     }
 }
@@ -117,7 +132,12 @@ fn run() -> Result<()> {
             let mut passwords = password_source(cli.password_stdin)?;
             cmd_unlock(&mut transport, passwords.as_mut(), archive)
         }
-        Command::Status => cmd_status(&mut transport()?),
+        Command::Status { format } => cmd_status(&mut transport()?, *format),
+        Command::Ls { archive, format } => {
+            let mut transport = transport()?;
+            let mut passwords = password_source(cli.password_stdin)?;
+            cmd_ls(&mut transport, passwords.as_mut(), archive, *format)
+        }
         Command::Add {
             archive,
             paths,
@@ -361,12 +381,35 @@ fn utf8(path: &Path) -> Result<String> {
     }
 }
 
-fn cmd_status(transport: &mut dyn Transport) -> Result<()> {
+/// Lists names in daemon order (sorted). Reads the header only, so a locked archive costs one
+/// password prompt and no decode.
+fn cmd_ls(
+    transport: &mut dyn Transport,
+    passwords: &mut dyn PasswordSource,
+    archive: &Path,
+    format: Option<Format>,
+) -> Result<()> {
+    let archive = identity(archive)?;
+    let request = Request::List {
+        archive: utf8(&archive)?,
+    };
+    match client::request_with_password(transport, passwords, &request)? {
+        OpResult::Listed { entries, more } => {
+            let format = output::resolve_format(format, std::io::stdout().is_terminal());
+            print!("{}", output::render_listing(&entries, more, format)?);
+            Ok(())
+        }
+        other => bail!("unexpected response to ls: {other:?}"),
+    }
+}
+
+fn cmd_status(transport: &mut dyn Transport, format: Option<Format>) -> Result<()> {
     match transport.send(&Request::Status)? {
         Response::Ok {
             result: OpResult::Status(report),
         } => {
-            print!("{}", render_status(&report));
+            let format = output::resolve_format(format, std::io::stdout().is_terminal());
+            print!("{}", output::render(&StatusView::of(&report), format)?);
             Ok(())
         }
         Response::Error { message } => bail!(message),
@@ -374,41 +417,53 @@ fn cmd_status(transport: &mut dyn Transport) -> Result<()> {
     }
 }
 
-fn render_status(report: &StatusReport) -> String {
-    let mut out = String::new();
-    section(&mut out, "unlocked", report.unlocked.iter().cloned());
-    section(
-        &mut out,
-        "checkouts",
-        report.checkouts.iter().map(|c| {
-            let unsaved = if c.unsaved_edits { " (unsaved edits)" } else { "" };
-            format!(
-                "{} {} expires {}{unsaved}",
-                c.id,
-                c.archive,
-                lokr::time::local(&c.expires_at)
-            )
-        }),
-    );
-    section(
-        &mut out,
-        "watchers",
-        report.watchers.iter().map(|w| {
-            let state = if w.active { "active" } else { "inactive" };
-            format!("{} -> {} ({state})", w.path, w.archive)
-        }),
-    );
-    out
+/// `status` as printed: the report with each checkout expiry in local time.
+#[derive(Serialize)]
+struct StatusView {
+    unlocked: Vec<String>,
+    checkouts: Vec<CheckoutView>,
+    watchers: Vec<WatcherView>,
 }
 
-fn section(out: &mut String, title: &str, lines: impl Iterator<Item = String>) {
-    let lines: Vec<String> = lines.collect();
-    if lines.is_empty() {
-        out.push_str(&format!("{title}: none\n"));
-    } else {
-        out.push_str(&format!("{title}:\n"));
-        for line in lines {
-            out.push_str(&format!("  {line}\n"));
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct CheckoutView {
+    id: String,
+    archive: String,
+    expires: String,
+    unsaved_edits: bool,
+}
+
+#[derive(Serialize)]
+struct WatcherView {
+    path: String,
+    archive: String,
+    active: bool,
+}
+
+impl StatusView {
+    fn of(report: &StatusReport) -> Self {
+        Self {
+            unlocked: report.unlocked.clone(),
+            checkouts: report
+                .checkouts
+                .iter()
+                .map(|c| CheckoutView {
+                    id: c.id.clone(),
+                    archive: c.archive.clone(),
+                    expires: lokr::time::local(&c.expires_at),
+                    unsaved_edits: c.unsaved_edits,
+                })
+                .collect(),
+            watchers: report
+                .watchers
+                .iter()
+                .map(|w| WatcherView {
+                    path: w.path.clone(),
+                    archive: w.archive.clone(),
+                    active: w.active,
+                })
+                .collect(),
         }
     }
 }

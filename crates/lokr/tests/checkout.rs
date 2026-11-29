@@ -143,7 +143,7 @@ fn checkout_prints_local_time_and_a_clean_path() {
 
     let status = env.lokr_env(&["status"], "", &[("TZ", "PST8")]);
     assert!(
-        text(&status.stdout).contains(&format!(" expires {expiry}")),
+        text(&status.stdout).contains(&format!("\"expires\":\"{expiry}\"")),
         "{}",
         text(&status.stdout)
     );
@@ -216,7 +216,7 @@ fn expiry_unlinks_unchanged() {
     });
 
     assert_eq!(fs::read(&archive).expect("archive"), before, "nothing to write back");
-    assert!(status(&env).contains("checkouts: none"));
+    assert!(status(&env).contains("\"checkouts\":[]"));
     drop(daemon);
 }
 
@@ -283,7 +283,7 @@ fn expiry_without_key_keeps_edits() {
             format!("checkout {}: no key for", id_of(&dir)).as_bytes(),
         )
     });
-    assert!(status(&env).contains("(unsaved edits)"));
+    assert!(status(&env).contains("\"unsaved-edits\":true"));
 
     let out = env.lokr(&["--password-stdin", "unlock", "box.7z"], &stdin());
     assert!(out.status.success(), "unlock: {}", text(&out.stderr));
@@ -335,7 +335,7 @@ fn sigterm_writes_back_and_keeps_checkout() {
     let again = start(&env);
     let report = status(&env);
     assert!(report.contains(&id_of(&dir)), "{report}");
-    assert!(!report.contains("(unsaved edits)"), "{report}");
+    assert!(!report.contains("\"unsaved-edits\":true"), "{report}");
     drop(again);
 }
 
@@ -380,23 +380,17 @@ fn status_lists_unsaved_edits() {
     let id = id_of(&dir);
 
     let clean = status(&env);
-    let line = clean
-        .lines()
-        .find(|l| l.contains(&id))
-        .unwrap_or_else(|| panic!("no line for {id}: {clean}"));
-    assert!(!line.contains("(unsaved edits)"), "{clean}");
+    assert!(clean.contains(&id), "{clean}");
+    assert!(clean.contains("\"unsaved-edits\":false"), "{clean}");
 
     fs::write(dir.join("dir/b.txt"), b"bravo edited").expect("edit");
     let edited = status(&env);
-    let line = edited
-        .lines()
-        .find(|l| l.contains(&id))
-        .unwrap_or_else(|| panic!("no line for {id}: {edited}"));
-    assert!(line.ends_with("(unsaved edits)"), "{edited}");
+    assert!(edited.contains(&id), "{edited}");
+    assert!(edited.contains("\"unsaved-edits\":true"), "{edited}");
 
     let out = env.lokr(&["--password-stdin", "checkin", &id], &stdin());
     assert!(out.status.success(), "checkin: {}", text(&out.stderr));
-    assert!(status(&env).contains("checkouts: none"));
+    assert!(status(&env).contains("\"checkouts\":[]"));
     drop(daemon);
 }
 
@@ -428,7 +422,7 @@ fn failed_extract_removes_partial_dir() {
     let checkouts = env.root().join("run/lokr/checkouts");
     let left: Vec<_> = fs::read_dir(&checkouts).expect("checkouts").collect();
     assert!(left.is_empty(), "a half checkout was left: {left:?}");
-    assert!(status(&env).contains("checkouts: none"));
+    assert!(status(&env).contains("\"checkouts\":[]"));
     drop(daemon);
 }
 
