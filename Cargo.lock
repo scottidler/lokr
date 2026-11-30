@@ -673,6 +673,7 @@ name = "lokr-daemon"
 version = "0.1.0"
 dependencies = [
  "eyre",
+ "futures-util",
  "globset",
  "humantime",
  "log",
@@ -690,6 +691,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "zbus",
  "zeroize",
 ]
 

@@ -494,7 +494,7 @@ fn expiry_and_the_shutdown_save_never_prune() {
     let keys = Mutex::new(KeyStore::default());
     crate::custody::unlock(&keys, &fx.archive(), PW).unwrap();
 
-    expiry::save_on_shutdown(&keys, &checkouts);
+    assert!(expiry::save_live(&keys, &checkouts, "test").is_empty());
     assert_eq!(names(&fx), ["a.txt", "d/b.txt", "new.txt"]);
 
     fx.clock.advance(Duration::from_secs(61));

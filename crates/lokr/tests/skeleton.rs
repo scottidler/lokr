@@ -1,13 +1,21 @@
 //! Phase 1 skeleton: the CLI surface exists; since Phase 6 no subcommand is a stub any more.
 
+use std::path::Path;
 use std::process::{Command, Output};
 
-fn run(bin: &str, args: &[&str], home: &std::path::Path) -> Output {
+/// A system bus address that connects nowhere: these tests spawn `lokr-daemon` without `Env` and
+/// its fake logind, and must never reach the host's bus, whatever the daemon's startup order.
+fn bogus_system_bus(home: &Path) -> String {
+    format!("unix:path={}", home.join("no-such-bus").display())
+}
+
+fn run(bin: &str, args: &[&str], home: &Path) -> Output {
     Command::new(bin)
         .args(args)
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_RUNTIME_DIR", home.join("run"))
+        .env("DBUS_SYSTEM_BUS_ADDRESS", bogus_system_bus(home))
         .current_dir(home)
         .output()
         .expect("spawn")
@@ -75,6 +83,7 @@ fn daemon_without_runtime_dir_exits_1() {
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_DATA_HOME", home.join("data"))
         .env_remove("XDG_RUNTIME_DIR")
+        .env("DBUS_SYSTEM_BUS_ADDRESS", bogus_system_bus(home))
         .current_dir(home)
         .output()
         .expect("spawn");

@@ -650,6 +650,7 @@ impl Checkouts {
                 id,
                 archive: archive.display().to_string(),
                 expires_at: format_time(expires_at),
+                fix: None,
             });
         }
         Ok(infos)

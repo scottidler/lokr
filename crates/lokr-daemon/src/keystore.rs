@@ -22,6 +22,11 @@
 //! read by an operation. [`KeyStore::expire_idle`] drops every key unused for the idle timeout,
 //! except the keys of archives a live checkout still needs for its write-back.
 //!
+//! [`KeyStore::freeze`] runs before the machine sleeps: it drops every key like `lock --all` and
+//! keeps the store frozen until [`KeyStore::thaw`] at wake. While frozen, an insert fails, a key
+//! read finds nothing and a probe has no candidates, so nothing already running (an unlock past its
+//! checks, a save resolving its next key) can cache or use a key across the sleep.
+//!
 //! A drop does not touch sevenz-rust2's cached derived key: any operation still running would
 //! store it again. The [`crate::operation::Operation`] guard overwrites it when the last
 //! operation ends.
@@ -68,6 +73,8 @@ pub struct KeyStore {
     versions: BTreeMap<PathBuf, u64>,
     page_lock: PageLock,
     clock: Arc<dyn Clock>,
+    /// Set by `freeze` before a sleep, cleared by `thaw` at wake.
+    frozen: bool,
 }
 
 impl Default for KeyStore {
@@ -83,6 +90,7 @@ impl fmt::Debug for KeyStore {
             .field("locked", &self.locked)
             .field("generation", &self.generation)
             .field("versions", &self.versions)
+            .field("frozen", &self.frozen)
             .field("keys", &format_args!("<redacted>"))
             .finish()
     }
@@ -97,6 +105,7 @@ impl KeyStore {
             versions: BTreeMap::new(),
             page_lock,
             clock: Arc::new(SystemClock),
+            frozen: false,
         }
     }
 
@@ -107,10 +116,17 @@ impl KeyStore {
     }
 
     /// Cache `password` for the archive identity `archive`, replacing any previous key. If the
-    /// pages cannot be locked, the copy is zeroed and nothing is cached.
+    /// pages cannot be locked, the copy is zeroed and nothing is cached. A frozen store caches
+    /// nothing.
     pub fn insert(&mut self, archive: PathBuf, password: &str) -> Result<()> {
         if password.is_empty() {
             bail!("an archive password must not be empty");
+        }
+        if self.frozen {
+            bail!(
+                "the machine is going to sleep, so no key for {} is cached; run lokr unlock after it wakes",
+                lokr_core::display::shown(&archive)
+            );
         }
         let secret: SecretBox<[u8]> = SecretBox::new(Box::from(password.as_bytes()));
         (self.page_lock)(secret.expose_secret()).with_context(|| {
@@ -148,8 +164,11 @@ impl KeyStore {
     }
 
     /// The engine key for `archive`, if one is cached. A read is a use: it restarts the key's idle
-    /// clock.
+    /// clock. A frozen store holds no key, so the read finds none.
     pub fn key(&mut self, archive: &Path) -> Result<Option<ArchiveKey>> {
+        if self.frozen {
+            return Ok(None);
+        }
         let now = self.clock.now();
         let Some(cached) = self.keys.get_mut(archive) else {
             return Ok(None);
@@ -238,6 +257,28 @@ impl KeyStore {
         dropped
     }
 
+    /// Before a sleep: [`KeyStore::lock_all`], then refuse every insert and key read until
+    /// [`KeyStore::thaw`]. Returns the dropped identities, sorted.
+    pub fn freeze(&mut self) -> Vec<PathBuf> {
+        let dropped = self.lock_all();
+        self.frozen = true;
+        log::info!("keystore: frozen, {} keys dropped", dropped.len());
+        dropped
+    }
+
+    /// At wake: accept keys again. A key dropped by the freeze comes back only through a password.
+    pub fn thaw(&mut self) {
+        if self.frozen {
+            self.frozen = false;
+            log::info!("keystore: thawed");
+        }
+    }
+
+    /// Whether [`KeyStore::freeze`] ran and no [`KeyStore::thaw`] since.
+    pub fn is_frozen(&self) -> bool {
+        self.frozen
+    }
+
     /// Whether `lock` marked `archive` and no unlock has cleared it since.
     pub fn is_locked(&self, archive: &Path) -> bool {
         self.locked.contains(archive)
@@ -255,8 +296,12 @@ impl KeyStore {
         self.generation
     }
 
-    /// One copy of each distinct cached password, for probing an archive with no key.
+    /// One copy of each distinct cached password, for probing an archive with no key. A frozen
+    /// store has none.
     pub fn distinct_passwords(&self) -> Result<Vec<Zeroizing<String>>> {
+        if self.frozen {
+            return Ok(Vec::new());
+        }
         let mut distinct: Vec<&[u8]> = Vec::new();
         for cached in self.keys.values() {
             let bytes = cached.secret.expose_secret();
@@ -423,6 +468,33 @@ mod tests {
         assert_eq!(keys.generation(), 1);
         assert!(keys.lock_all().is_empty(), "nothing left to lock");
         assert_eq!(keys.generation(), 2);
+    }
+
+    #[test]
+    fn freeze_drops_every_key_and_refuses_inserts_until_thaw() {
+        let mut keys = KeyStore::default();
+        keys.insert(PathBuf::from("/a.7z"), "one").unwrap();
+        keys.insert(PathBuf::from("/b.7z"), "two").unwrap();
+        let before = keys.generation();
+        assert!(!keys.is_frozen());
+
+        let dropped = keys.freeze();
+        assert_eq!(dropped, vec![PathBuf::from("/a.7z"), PathBuf::from("/b.7z")]);
+        assert!(keys.is_frozen());
+        assert!(keys.unlocked().is_empty());
+        assert_eq!(keys.generation(), before + 1, "a freeze is a lock");
+        let err = keys.insert(PathBuf::from("/c.7z"), "three").unwrap_err();
+        assert!(format!("{err:#}").contains("the machine is going to sleep"), "{err:#}");
+        assert!(keys.unlocked().is_empty(), "a frozen insert caches nothing");
+        assert_eq!(keys.key_version(Path::new("/c.7z")), 0, "nor moves the version");
+        assert!(keys.key(Path::new("/a.7z")).unwrap().is_none());
+        assert!(keys.distinct_passwords().unwrap().is_empty());
+
+        keys.thaw();
+        assert!(!keys.is_frozen());
+        assert!(keys.unlocked().is_empty(), "thaw brings no key back");
+        keys.insert(PathBuf::from("/c.7z"), "three").unwrap();
+        assert!(keys.key(Path::new("/c.7z")).unwrap().is_some());
     }
 
     #[test]

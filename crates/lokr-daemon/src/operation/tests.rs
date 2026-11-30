@@ -26,8 +26,8 @@ fn failing() -> io::Result<()> {
 #[test]
 fn forget_runs_only_when_the_second_guard_drops() {
     let tracker = Tracker::new(counted);
-    let first = tracker.begin();
-    let second = tracker.begin();
+    let first = tracker.begin("test");
+    let second = tracker.begin("test");
     assert_eq!(tracker.in_flight(), 2);
     drop(first);
     assert_eq!(FORGOTTEN.load(Ordering::SeqCst), 0, "one operation is still running");
@@ -39,7 +39,7 @@ fn forget_runs_only_when_the_second_guard_drops() {
 #[test]
 fn wait_idle_returns_only_after_the_last_forget_completes() {
     let tracker = Tracker::new(slow);
-    let guard = tracker.begin();
+    let guard = tracker.begin("test");
     assert!(
         !tracker.wait_idle(Instant::now() + Duration::from_millis(20)),
         "still busy"
@@ -61,14 +61,27 @@ fn wait_idle_returns_only_after_the_last_forget_completes() {
 #[test]
 fn a_failed_forget_is_logged_and_the_count_still_drops() {
     let tracker = Tracker::new(failing);
-    drop(tracker.begin());
+    drop(tracker.begin("test"));
     assert_eq!(tracker.in_flight(), 0);
     assert!(tracker.wait_idle(Instant::now()));
 }
 
 #[test]
 fn the_global_guard_counts_in_flight() {
-    let guard = Operation::begin();
+    let guard = Operation::begin("global test");
     assert!(in_flight() >= 1);
+    assert!(in_flight_labels().contains(&"global test".to_string()));
     drop(guard);
+}
+
+#[test]
+fn in_flight_labels_name_each_running_operation_in_begin_order() {
+    let tracker = Tracker::new(|| Ok(()));
+    let add = tracker.begin("add /a.7z");
+    let expiry = tracker.begin("expiry 0123abcd");
+    assert_eq!(tracker.in_flight_labels(), ["add /a.7z", "expiry 0123abcd"]);
+    drop(add);
+    assert_eq!(tracker.in_flight_labels(), ["expiry 0123abcd"]);
+    drop(expiry);
+    assert!(tracker.in_flight_labels().is_empty());
 }

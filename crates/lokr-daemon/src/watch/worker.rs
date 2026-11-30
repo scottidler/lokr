@@ -260,7 +260,8 @@ impl Worker {
 
     /// Archive one ready batch with one `add`, or hold it until the archive is unlocked.
     pub(super) fn archive_batch(&mut self, batch: BTreeSet<PathBuf>) {
-        Operation::run(|| self.archive_batch_in_operation(batch));
+        let label = format!("watch batch {}", self.spec.archive.display());
+        Operation::run(label, || self.archive_batch_in_operation(batch));
     }
 
     fn archive_batch_in_operation(&mut self, batch: BTreeSet<PathBuf>) {

@@ -21,8 +21,8 @@ use std::time::Duration;
 use eyre::{Result, bail, eyre};
 use lokr_core::display::shown;
 use lokr_core::engine::{
-    self, ArchiveKey, ClashRule, EngineError, ExtractHooks, LockDir, MergeAction, PolicyViolation, Publish, RekeyHooks,
-    RekeyKeys, WriteHooks,
+    self, ArchiveKey, ClashRule, EngineError, ExtractHooks, LockDir, MergeAction, PathHook, PolicyViolation, Publish,
+    RekeyHooks, RekeyKeys, WriteHooks,
 };
 use lokr_ipc::{
     AddPath, AddedEntry, KeptSource, MAX_LINE_BYTES, MemoryLock, OpResult, Request, Response, SavedAs, StatusReport,
@@ -70,6 +70,8 @@ pub struct Daemon {
     watchers: Arc<Watchers>,
     /// What [`crate::harden::lock_memory`] did at startup, reported by `status`.
     memory: MemoryLock,
+    /// Runs at the start of each `unlock`, before its checks: a test seam; production has none.
+    before_unlock: Option<PathHook>,
 }
 
 impl Daemon {
@@ -99,7 +101,14 @@ impl Daemon {
             checkouts: Arc::new(checkouts),
             watchers: Arc::new(Watchers::none()),
             memory,
+            before_unlock: None,
         }
+    }
+
+    /// A hook run at the start of each `unlock` (see [`crate::seams::unlock_seam_for_daemon`]).
+    pub fn with_unlock_seam(mut self, hook: Option<PathHook>) -> Self {
+        self.before_unlock = hook;
+        self
     }
 
     pub fn with_watchers(mut self, watchers: Watchers) -> Self {
@@ -141,14 +150,15 @@ impl Daemon {
     }
 }
 
-/// Accept connections until `shutdown` resolves. Each connection runs on its own task.
-pub async fn serve(daemon: Arc<Daemon>, listener: UnixListener, shutdown: impl Future<Output = ()>) -> Result<()> {
+/// Accept connections until `shutdown` resolves, and return what it resolved to. Each connection
+/// runs on its own task.
+pub async fn serve<T>(daemon: Arc<Daemon>, listener: UnixListener, shutdown: impl Future<Output = T>) -> Result<T> {
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            () = &mut shutdown => {
+            why = &mut shutdown => {
                 log::info!("serve: shutting down");
-                return Ok(());
+                return Ok(why);
             }
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
@@ -239,10 +249,13 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Response {
     log::debug!("{}", request_log_line(&request));
     let subject = request_subject(&request);
     let outcome = match request {
-        Request::Status => on_worker(daemon, status).await,
+        Request::Status => on_worker(daemon, &subject, status).await,
         Request::Unlock { archive, password } => {
-            on_worker(daemon, move |daemon| {
+            on_worker(daemon, &subject, move |daemon| {
                 let identity = custody::identity_of(&archive)?;
+                if let Some(hook) = &daemon.before_unlock {
+                    hook(&identity)?;
+                }
                 custody::unlock(&daemon.keys, &identity, &password)?;
                 daemon.watchers.flush(&identity)?;
                 Ok(Response::Ok {
@@ -256,28 +269,44 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Response {
             paths,
             cwd,
             replace,
-        } => on_worker(daemon, move |daemon| add(daemon, &archive, &paths, &cwd, replace)).await,
+        } => {
+            on_worker(daemon, &subject, move |daemon| {
+                add(daemon, &archive, &paths, &cwd, replace)
+            })
+            .await
+        }
         Request::Checkout { archive, duration } => {
-            on_worker(daemon, move |daemon| checkout(daemon, &archive, duration.as_deref())).await
+            on_worker(daemon, &subject, move |daemon| {
+                checkout(daemon, &archive, duration.as_deref())
+            })
+            .await
         }
         Request::Checkin { id_or_archive, prune } => {
-            on_worker(daemon, move |daemon| checkin(daemon, &id_or_archive, prune)).await
+            on_worker(daemon, &subject, move |daemon| checkin(daemon, &id_or_archive, prune)).await
         }
-        Request::Merge { src, dst } => on_worker(daemon, move |daemon| merge(daemon, &src, &dst)).await,
+        Request::Merge { src, dst } => on_worker(daemon, &subject, move |daemon| merge(daemon, &src, &dst)).await,
         Request::Remove { archive, names, glob } => {
-            on_worker(daemon, move |daemon| remove(daemon, &archive, &names, glob)).await
+            on_worker(daemon, &subject, move |daemon| remove(daemon, &archive, &names, glob)).await
         }
         Request::Move { archive, from, to } => {
-            on_worker(daemon, move |daemon| move_entries(daemon, &archive, &from, &to)).await
+            on_worker(daemon, &subject, move |daemon| {
+                move_entries(daemon, &archive, &from, &to)
+            })
+            .await
         }
-        Request::List { archive } => on_worker(daemon, move |daemon| list(daemon, &archive)).await,
+        Request::List { archive } => on_worker(daemon, &subject, move |daemon| list(daemon, &archive)).await,
         Request::Get { archive, names, dir } => {
-            on_worker(daemon, move |daemon| get(daemon, &archive, &names, Path::new(&dir))).await
+            on_worker(daemon, &subject, move |daemon| {
+                get(daemon, &archive, &names, Path::new(&dir))
+            })
+            .await
         }
-        Request::Lock { archive, all } => on_worker(daemon, move |daemon| lock(daemon, archive.as_deref(), all)).await,
-        Request::Ready { archive } => on_worker(daemon, move |daemon| ready(daemon, &archive)).await,
+        Request::Lock { archive, all } => {
+            on_worker(daemon, &subject, move |daemon| lock(daemon, archive.as_deref(), all)).await
+        }
+        Request::Ready { archive } => on_worker(daemon, &subject, move |daemon| ready(daemon, &archive)).await,
         Request::Passwd { archive, new_password } => {
-            on_worker(daemon, move |daemon| passwd(daemon, &archive, &new_password)).await
+            on_worker(daemon, &subject, move |daemon| passwd(daemon, &archive, &new_password)).await
         }
     };
     outcome.unwrap_or_else(|e| {
@@ -322,16 +351,26 @@ pub fn error_log_line(subject: &str, message: &str) -> String {
     format!("{subject} failed: {message}")
 }
 
+/// Checkouts are read (and hashed) before the key mutex is taken; each checkout whose archive has
+/// no key cached gets the `lokr unlock` fix.
 fn status(daemon: &Daemon) -> Result<Response> {
-    let unlocked = lock_keys(&daemon.keys)?
+    let mut checkouts = daemon.checkouts.status()?;
+    let keys = lock_keys(&daemon.keys)?;
+    for checkout in &mut checkouts {
+        if !keys.has_key(Path::new(&checkout.archive)) {
+            checkout.fix = Some(format!("lokr unlock {}", checkout.archive));
+        }
+    }
+    let unlocked = keys
         .unlocked()
         .into_iter()
         .map(|path| path.display().to_string())
         .collect();
+    drop(keys);
     Ok(Response::Ok {
         result: OpResult::Status(StatusReport {
             unlocked,
-            checkouts: daemon.checkouts.status()?,
+            checkouts,
             watchers: daemon.watchers.status(),
             memory: daemon.memory,
         }),
@@ -981,12 +1020,15 @@ fn cache_new_key(daemon: &Daemon, identity: &Path, new_password: &str, publish: 
 }
 
 /// Run blocking archive work off the accept loop and the connection's task.
+/// The work runs as one [`Operation`] named `subject`.
 async fn on_worker(
     daemon: &Arc<Daemon>,
+    subject: &str,
     work: impl FnOnce(&Daemon) -> Result<Response> + Send + 'static,
 ) -> Result<Response> {
     let daemon = Arc::clone(daemon);
-    tokio::task::spawn_blocking(move || Operation::run(|| work(&daemon)))
+    let label = format!("request {subject}");
+    tokio::task::spawn_blocking(move || Operation::run(label, || work(&daemon)))
         .await
         .map_err(|e| eyre!("worker failed: {e}"))?
 }

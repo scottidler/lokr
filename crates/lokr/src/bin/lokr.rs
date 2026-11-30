@@ -14,7 +14,7 @@ use lokr::service;
 use lokr_core::Config;
 use lokr_core::display::shown;
 use lokr_core::identity::archive_identity;
-use lokr_ipc::{OpResult, Request, Response, StatusReport, WatchState, WatcherInfo};
+use lokr_ipc::{CheckoutInfo, OpResult, Request, Response, StatusReport, WatchState, WatcherInfo};
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -739,6 +739,25 @@ struct CheckoutView {
     archive: String,
     expires: String,
     unsaved_edits: bool,
+    /// `lokr unlock <archive>` when the archive has no key cached, so edits would not survive
+    /// expiry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fix: Option<String>,
+}
+
+impl CheckoutView {
+    /// The daemon's fix names the canonical archive path; YAML shows it as `~/...` like the
+    /// `archive` line.
+    fn of(info: &CheckoutInfo, format: Format) -> Self {
+        let archive = status_path(&info.archive, format);
+        Self {
+            id: info.id.clone(),
+            fix: info.fix.as_ref().map(|fix| fix.replace(&info.archive, &archive)),
+            archive,
+            expires: lokr::time::local(&info.expires_at),
+            unsaved_edits: info.unsaved_edits,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -806,12 +825,7 @@ impl StatusView {
             checkouts: report
                 .checkouts
                 .iter()
-                .map(|c| CheckoutView {
-                    id: c.id.clone(),
-                    archive: status_path(&c.archive, format),
-                    expires: lokr::time::local(&c.expires_at),
-                    unsaved_edits: c.unsaved_edits,
-                })
+                .map(|info| CheckoutView::of(info, format))
                 .collect(),
             watchers: report
                 .watchers
@@ -887,6 +901,32 @@ mod tests {
         assert_eq!((json.path, json.archive), (info.path.clone(), archive.clone()));
         assert_eq!(json.fix, Some(format!("lokr unlock {archive}")));
         assert_eq!(status_path("/srv/box.7z", Format::Yaml), "/srv/box.7z");
+    }
+
+    /// A checkout whose archive has no key shows the daemon's `lokr unlock` fix, with the archive
+    /// shown `~/...` in YAML and canonical in JSON; a keyed checkout has no fix line.
+    #[test]
+    fn checkout_fix_follows_the_archive_path_format() {
+        let home = std::env::home_dir().expect("a home dir");
+        let archive = home.join("box.7z").display().to_string();
+        let info = CheckoutInfo {
+            id: "0123abcd".into(),
+            archive: archive.clone(),
+            expires_at: "2026-11-27T18:00:00Z".into(),
+            unsaved_edits: true,
+            fix: Some(format!("lokr unlock {archive}")),
+        };
+        assert_eq!(
+            CheckoutView::of(&info, Format::Yaml).fix.as_deref(),
+            Some("lokr unlock ~/box.7z")
+        );
+        assert_eq!(
+            CheckoutView::of(&info, Format::Json).fix,
+            Some(format!("lokr unlock {archive}"))
+        );
+        let keyed = CheckoutInfo { fix: None, ..info };
+        let json = serde_json::to_string(&CheckoutView::of(&keyed, Format::Json)).expect("json");
+        assert!(!json.contains("fix"), "{json}");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! The expiry scheduler and the shutdown save.
+//! The expiry scheduler and the live save (shutdown, screen lock, sleep).
 //!
 //! One task ticks at most every [`TICK`] (sooner when the next deadline is nearer, and at once
 //! when a checkout is added) and compares the clock with
@@ -54,7 +54,9 @@ pub async fn run_scheduler(keys: Arc<Mutex<KeyStore>>, checkouts: Arc<Checkouts>
 /// No plaintext outlives its expiry. Expiry never prunes ([`SettleMode::Finish`]): what the
 /// checkout lost stays in the archive. A discard that fails is retried after [`ERROR_RETRY`].
 pub fn expire(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) {
-    Operation::run(|| expire_in_operation(keys, checkouts, id));
+    Operation::run(format!("expiry of checkout {id}"), || {
+        expire_in_operation(keys, checkouts, id)
+    });
 }
 
 fn expire_in_operation(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) {
@@ -111,43 +113,59 @@ fn expire_once(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) -> Resul
     Ok(())
 }
 
-/// SIGTERM: write back each checkout's edited and new files with the keys in hand, and keep the
-/// checkout. Never prunes ([`SettleMode::SaveOnly`]). Best effort: a checkout whose key is not cached keeps its edits on tmpfs only.
-pub fn save_on_shutdown(keys: &Mutex<KeyStore>, checkouts: &Checkouts) {
-    Operation::run(|| save_in_operation(keys, checkouts));
+/// Write back each live checkout's edited and new files with the keys in hand, and keep the
+/// checkout: on SIGTERM, a screen lock, a sleep, or a lost logind (`why` names which, for the log).
+/// Never prunes ([`SettleMode::SaveOnly`]). Best effort: a checkout whose key is not cached (a
+/// frozen store has none) keeps its edits on tmpfs only. Returns the ids of the checkouts whose
+/// edits were not saved, each logged at error.
+pub fn save_live(keys: &Mutex<KeyStore>, checkouts: &Checkouts, why: &str) -> Vec<String> {
+    Operation::run(format!("save_live ({why})"), || save_in_operation(keys, checkouts, why))
 }
 
-fn save_in_operation(keys: &Mutex<KeyStore>, checkouts: &Checkouts) {
+fn save_in_operation(keys: &Mutex<KeyStore>, checkouts: &Checkouts, why: &str) -> Vec<String> {
     let ids = match checkouts.live_ids() {
         Ok(ids) => ids,
         Err(e) => {
-            log::error!("save_on_shutdown: {e:#}");
-            return;
+            log::error!("save_live ({why}): {e:#}");
+            return Vec::new();
         }
     };
-    log::info!("save_on_shutdown: {} checkouts", ids.len());
+    log::info!("save_live ({why}): {} checkouts", ids.len());
+    let mut unsaved = Vec::new();
     for id in ids {
-        if let Err(e) = save_one(keys, checkouts, &id) {
-            log::error!("save_on_shutdown: checkout {id}: edits not saved: {e:#}");
+        match save_one(keys, checkouts, &id, why) {
+            Ok(true) => {}
+            Ok(false) => unsaved.push(id),
+            Err(e) => {
+                log::error!("save_live ({why}): checkout {id}: edits not saved: {e:#}");
+                unsaved.push(id);
+            }
         }
     }
+    unsaved
 }
 
-fn save_one(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) -> Result<()> {
+/// Save checkout `id`; false when it holds edits that stay on tmpfs only.
+fn save_one(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str, why: &str) -> Result<bool> {
     let super::Lookup::Live { archive } = checkouts.lookup(id)? else {
-        return Ok(());
+        return Ok(true);
     };
     let key = match custody::resolve_key(keys, &archive)? {
         KeyResolution::Ready(key) => Some(key),
         KeyResolution::NeedPassword { .. } => None,
     };
     match checkouts.settle(id, key.as_ref(), SettleMode::SaveOnly)? {
-        Settled::NoKey { unsaved } => log::error!(
-            "save_on_shutdown: checkout {id}: no key for {}; {unsaved} edited or new files stay on tmpfs only, and are deleted at expiry unless the key is cached by then",
-            archive.display()
-        ),
-        Settled::Saved { written } => log::info!("save_on_shutdown: checkout {id}: {written} files written back"),
-        Settled::CheckedIn { .. } | Settled::Gone => {}
+        Settled::NoKey { unsaved } => {
+            log::error!(
+                "save_live ({why}): checkout {id}: no key for {}; {unsaved} edited or new files stay on tmpfs only, and are deleted at expiry unless the key is cached by then",
+                archive.display()
+            );
+            Ok(false)
+        }
+        Settled::Saved { written } => {
+            log::info!("save_live ({why}): checkout {id}: {written} files written back");
+            Ok(true)
+        }
+        Settled::CheckedIn { .. } | Settled::Gone => Ok(true),
     }
-    Ok(())
 }

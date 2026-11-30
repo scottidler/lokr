@@ -394,6 +394,9 @@ pub struct CheckoutInfo {
     pub archive: String,
     pub expires_at: String,
     pub unsaved_edits: bool,
+    /// `lokr unlock <archive>` when no key is cached for the archive (a lock, a screen lock, a
+    /// sleep or a restart dropped it): edits made now are deleted at expiry unless it is unlocked.
+    pub fix: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

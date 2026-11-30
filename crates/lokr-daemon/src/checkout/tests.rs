@@ -940,7 +940,7 @@ fn discard_deletes_the_dir_and_manifest_and_counts_the_edits() {
 }
 
 #[test]
-fn save_on_shutdown_saves_with_cached_keys_only() {
+fn save_live_saves_with_cached_keys_only_and_names_the_unsaved() {
     let fx = Fixture::new();
     let checkouts = fx.checkouts();
     let manifest = checkouts
@@ -949,15 +949,25 @@ fn save_on_shutdown_saves_with_cached_keys_only() {
     let dir = checkouts.dir_of(&manifest.id);
     fs::write(dir.join("a.txt"), b"edited").unwrap();
 
-    expiry::save_on_shutdown(&Mutex::new(KeyStore::default()), &checkouts);
+    let unsaved = expiry::save_live(&Mutex::new(KeyStore::default()), &checkouts, "test");
+    assert_eq!(unsaved, std::slice::from_ref(&manifest.id), "no key: named as unsaved");
     assert_eq!(fx.contents()["a.txt"], sha(b"alpha"), "no key, nothing written");
     assert!(dir.join("d/b.txt").exists(), "a shutdown never unlinks");
 
     let keys = Mutex::new(KeyStore::default());
     crate::custody::unlock(&keys, &fx.archive(), PW).unwrap();
-    expiry::save_on_shutdown(&keys, &checkouts);
+    assert!(expiry::save_live(&keys, &checkouts, "test").is_empty());
     assert_eq!(fx.contents()["a.txt"], sha(b"edited"));
     assert!(dir.join("a.txt").exists() && dir.join("d/b.txt").exists());
+
+    // A frozen store (the machine is going to sleep) has no key to save with.
+    fs::write(dir.join("a.txt"), b"edited again").unwrap();
+    keys.lock().unwrap().freeze();
+    assert_eq!(
+        expiry::save_live(&keys, &checkouts, "test"),
+        std::slice::from_ref(&manifest.id)
+    );
+    assert_eq!(fx.contents()["a.txt"], sha(b"edited"), "frozen, nothing written");
 }
 
 #[test]

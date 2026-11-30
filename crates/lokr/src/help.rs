@@ -116,7 +116,8 @@ the key is cached and used when the first add creates it, and the output says so
 reads its password twice; with --password-stdin that is two lines that must match.
 
 The daemon drops the key after keys.idle-timeout (default 60m) without use, or at once on
-lokr lock.";
+lokr lock. It drops every key when the machine sleeps and when your screen locks, after saving
+each checkout's edits; unlock again afterwards.";
 
 pub const UNLOCK_EXAMPLES: &str = "\
 Examples:
@@ -199,7 +200,9 @@ pub const STATUS_LONG: &str = "\
 Show what the daemon holds and does: unlocked archives (names only), checkouts (id, archive,
 expiry in local time, unsaved-edits), watchers, and whether its memory is locked out of swap.
 
-YAML on a terminal, JSON when piped; --format overrides. Each watcher has a state: watching,
+YAML on a terminal, JSON when piped; --format overrides. A checkout whose archive has no key
+cached (after a lock, a sleep, a screen lock or a restart) has `fix: lokr unlock <archive>`:
+without it, edits made now are deleted at expiry. Each watcher has a state: watching,
 waiting for key (run `lokr unlock <archive>`), key error, or inactive (fix the watch entry, then
 lokr daemon restart). `pending` counts files waiting to be archived. `memory` is `locked`, or
 `not locked` with the hard RLIMIT_MEMLOCK (the daemon calls mlockall only when it is unlimited).";

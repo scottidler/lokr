@@ -9,16 +9,27 @@
 //! [`wait_idle`] seeing 0 means the last forget has finished. Create the guard inside the blocking
 //! closure that does the work, never around an `.await`: a dropped waiter would drop the guard
 //! while the worker still runs.
+//!
+//! Each operation carries a label (its kind and archive, or checkout id), so the sleep path can
+//! name every operation still running when its wait ends ([`in_flight_labels`]).
 
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use lokr_core::engine::forget_derived_key;
 
-/// The in-flight count and what runs when it returns to 0.
+/// The operations in flight, by a per-guard id, each with its label.
+#[derive(Default)]
+struct InFlight {
+    next: u64,
+    labels: BTreeMap<u64, String>,
+}
+
+/// The in-flight operations and what runs when their count returns to 0.
 pub(crate) struct Tracker {
-    count: Mutex<usize>,
+    in_flight: Mutex<InFlight>,
     idle: Condvar,
     forget: fn() -> io::Result<()>,
 }
@@ -26,39 +37,46 @@ pub(crate) struct Tracker {
 impl Tracker {
     pub(crate) fn new(forget: fn() -> io::Result<()>) -> Arc<Self> {
         Arc::new(Self {
-            count: Mutex::new(0),
+            in_flight: Mutex::new(InFlight::default()),
             idle: Condvar::new(),
             forget,
         })
     }
 
-    fn count(&self) -> MutexGuard<'_, usize> {
-        self.count.lock().unwrap_or_else(PoisonError::into_inner)
+    fn state(&self) -> MutexGuard<'_, InFlight> {
+        self.in_flight.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn begin(self: &Arc<Self>) -> Operation {
-        let mut count = self.count();
-        *count += 1;
-        log::trace!("operation: begin, {} in flight", *count);
+    pub(crate) fn begin(self: &Arc<Self>, label: impl Into<String>) -> Operation {
+        let mut state = self.state();
+        let id = state.next;
+        state.next = state.next.wrapping_add(1);
+        state.labels.insert(id, label.into());
+        log::trace!("operation: begin, {} in flight", state.labels.len());
         Operation {
             tracker: Arc::clone(self),
+            id,
         }
     }
 
     pub(crate) fn in_flight(&self) -> usize {
-        *self.count()
+        self.state().labels.len()
+    }
+
+    pub(crate) fn in_flight_labels(&self) -> Vec<String> {
+        self.state().labels.values().cloned().collect()
     }
 
     /// Wait until no operation is in flight and the last forget finished, or `deadline` passes.
     pub(crate) fn wait_idle(&self, deadline: Instant) -> bool {
-        let mut count = self.count();
-        while *count > 0 {
+        let mut state = self.state();
+        while !state.labels.is_empty() {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
-            count = self
+            state = self
                 .idle
-                .wait_timeout(count, left)
+                .wait_timeout(state, left)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
@@ -69,17 +87,18 @@ impl Tracker {
 /// One unit of keyed work in flight. Dropping the last one overwrites the cached derived key.
 pub struct Operation {
     tracker: Arc<Tracker>,
+    id: u64,
 }
 
 impl Operation {
-    /// Count one more operation in flight until the guard drops.
-    pub fn begin() -> Self {
-        global().begin()
+    /// Count one more operation in flight, named `label` (kind and archive), until the guard drops.
+    pub fn begin(label: impl Into<String>) -> Self {
+        global().begin(label)
     }
 
-    /// Run `work` as one operation: the guard drops when it returns, on every path.
-    pub fn run<T>(work: impl FnOnce() -> T) -> T {
-        let operation = Self::begin();
+    /// Run `work` as one operation named `label`: the guard drops when it returns, on every path.
+    pub fn run<T>(label: impl Into<String>, work: impl FnOnce() -> T) -> T {
+        let operation = Self::begin(label);
         let out = work();
         drop(operation);
         out
@@ -88,14 +107,14 @@ impl Operation {
 
 impl Drop for Operation {
     fn drop(&mut self) {
-        let mut count = self.tracker.count();
-        if *count == 1
+        let mut state = self.tracker.state();
+        if state.labels.len() == 1
             && let Err(e) = (self.tracker.forget)()
         {
             log::error!("operation: cannot overwrite the cached derived key: {e}");
         }
-        *count -= 1;
-        log::trace!("operation: end, {} in flight", *count);
+        state.labels.remove(&self.id);
+        log::trace!("operation: end, {} in flight", state.labels.len());
         self.tracker.idle.notify_all();
     }
 }
@@ -108,6 +127,11 @@ fn global() -> &'static Arc<Tracker> {
 /// How many operations are in flight now.
 pub fn in_flight() -> usize {
     global().in_flight()
+}
+
+/// The label of every operation in flight now, in the order they began.
+pub fn in_flight_labels() -> Vec<String> {
+    global().in_flight_labels()
 }
 
 /// Wait until no operation is in flight and the last forget finished, or `deadline` passes.

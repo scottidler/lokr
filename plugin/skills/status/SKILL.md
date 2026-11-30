@@ -39,6 +39,7 @@ memory: not locked (RLIMIT_MEMLOCK is 8 MiB; see README "Swap and hibernation")
 
 - `unlocked` lists archives whose key the daemon holds (names only, never keys).
 - `unsaved-edits: true` means a checkout holds changes that exist only on tmpfs. They are lost on reboot, crash or power loss until `lokr checkin <archive>` runs. Tell the user.
+- A checkout with `fix: lokr unlock <archive>` has no key cached (a lock, a sleep, a screen lock or a daemon restart dropped it). Edits made now are deleted at expiry unless the user runs the `fix` first. Hand it to the user.
 - Expiry is local time.
 - Each watcher has a `state`, `pending` (files waiting to be archived) and, when something needs doing, a `fix`:
   - `watching`: the daemon has the key; new files are archived.

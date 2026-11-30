@@ -85,7 +85,7 @@ fn a_guard_held_across_lock_all_forgets_what_the_operation_derived_after_it() {
     let mut store = KeyStore::default();
     store.insert("/archive.7z".into(), PASSWORD).unwrap();
 
-    let guard = Operation::begin();
+    let guard = Operation::begin("inflight test");
     assert_eq!(store.lock_all().len(), 1);
     encrypt_one_file();
     assert!(

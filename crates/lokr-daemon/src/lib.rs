@@ -13,6 +13,7 @@ pub mod harden;
 pub mod idle;
 pub mod instance;
 pub mod keystore;
+pub mod logind;
 pub mod merge;
 pub mod mv;
 pub mod operation;
@@ -40,13 +41,16 @@ use crate::seams::{AddSeams, WatchSeams};
 use crate::server::{CHECKOUTS_DIR, Daemon};
 use crate::watch::{WatchContext, Watchers};
 
-/// Run the daemon until SIGTERM or SIGINT. Order matters: harden and lock memory before anything
-/// else, then the runtime dir, then the single-instance lock, and only then touch the checkouts,
-/// the watchers and the socket. The watchers start before the socket is bound, so once a client
-/// can connect, every watch is registered and its startup scan done. On SIGTERM or SIGINT the
-/// expiry scheduler stops, the watchers stop (a batch in progress finishes), each checkout's edits
-/// are written back with the keys in hand (best effort; the checkouts stay), and the socket is
-/// removed.
+/// Run the daemon until SIGTERM, SIGINT or a lost logind. Order matters: harden and lock memory
+/// before anything else, then the runtime dir, then the single-instance lock, and only then touch
+/// the checkouts, the watchers, logind and the socket. The watchers start before the socket is
+/// bound, so once a client can connect, every watch is registered and its startup scan done.
+/// logind is connected (and the sleep inhibitor taken) before the socket is bound, and a failure
+/// there is fatal, so no key is ever accepted unwatched. On SIGTERM or SIGINT the expiry scheduler
+/// stops, the watchers stop (a batch in progress finishes), each checkout's edits are written back
+/// with the keys in hand (best effort; the checkouts stay), and the socket is removed. A lost
+/// logind takes the same path after its own save and freeze, and `run` returns its error, so the
+/// process exits 1.
 pub fn run(config: &Config) -> Result<()> {
     log::debug!("run: {} watch entries", config.watch.len());
     harden::harden()?;
@@ -87,6 +91,7 @@ pub fn run(config: &Config) -> Result<()> {
         memory,
     )
     .with_add_seams(AddSeams::for_daemon())
+    .with_unlock_seam(seams::unlock_seam_for_daemon())
     .with_checkouts(checkouts);
     // Every watch is registered and scanned before the socket answers.
     let watchers = Watchers::start(
@@ -99,6 +104,9 @@ pub fn run(config: &Config) -> Result<()> {
         },
     );
     let daemon = Arc::new(daemon.with_watchers(watchers));
+    let watch = runtime
+        .block_on(logind::Watch::connect(uid))
+        .context("lokr-daemon does not start without logind: it drops every key on sleep and screen lock")?;
     let listener = instance.bind_socket()?;
     listener
         .set_nonblocking(true)
@@ -116,13 +124,26 @@ pub fn run(config: &Config) -> Result<()> {
         let listener = tokio::net::UnixListener::from_std(listener).context("cannot register the socket")?;
         let mut term = signal(SignalKind::terminate()).context("cannot install the SIGTERM handler")?;
         let mut int = signal(SignalKind::interrupt()).context("cannot install the SIGINT handler")?;
-        let shutdown = async move {
+        let mut logind = tokio::spawn(watch.run(Arc::clone(daemon.keys()), Arc::clone(daemon.checkouts())));
+        let shutdown = async {
             tokio::select! {
-                _ = term.recv() => log::info!("run: SIGTERM"),
-                _ = int.recv() => log::info!("run: SIGINT"),
+                _ = term.recv() => {
+                    log::info!("run: SIGTERM");
+                    None
+                }
+                _ = int.recv() => {
+                    log::info!("run: SIGINT");
+                    None
+                }
+                lost = &mut logind => Some(match lost {
+                    Ok(Err(e)) => e,
+                    Ok(Ok(never)) => match never {},
+                    Err(e) => eyre::eyre!("the logind task failed: {e}"),
+                }),
             }
         };
         let served = server::serve(Arc::clone(&daemon), listener, shutdown).await;
+        logind.abort();
         scheduler.abort();
         idle.abort();
         let watchers = Arc::clone(daemon.watchers());
@@ -130,10 +151,14 @@ pub fn run(config: &Config) -> Result<()> {
             log::error!("run: stopping the watchers failed: {e}");
         }
         let (keys, checkouts) = (Arc::clone(daemon.keys()), Arc::clone(daemon.checkouts()));
-        if let Err(e) = tokio::task::spawn_blocking(move || expiry::save_on_shutdown(&keys, &checkouts)).await {
+        if let Err(e) = tokio::task::spawn_blocking(move || expiry::save_live(&keys, &checkouts, "shutdown")).await {
             log::error!("run: the shutdown save failed: {e}");
         }
-        served
+        match served {
+            Ok(None) => Ok(()),
+            Ok(Some(lost)) => Err(lost),
+            Err(e) => Err(e),
+        }
     });
     let removed = instance.remove_socket();
     served.and(removed)

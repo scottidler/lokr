@@ -10,6 +10,7 @@ keys:
   # How long the daemon keeps an archive's key after its last use. Any use (ls, get, add, a
   # checkin, a watch batch) restarts the clock. When it runs out the key is dropped and the next
   # command asks for the password again. humantime syntax; must be longer than 0s.
+  # Every key is also dropped when the machine sleeps and when your screen locks, whatever this is.
   idle-timeout: 60m
 
 # One watcher per entry. The daemon archives matching files found directly in `path` (not in its

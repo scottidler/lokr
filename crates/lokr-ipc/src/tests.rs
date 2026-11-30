@@ -146,6 +146,7 @@ fn every_response_round_trips() {
                 archive: "/a.7z".into(),
                 expires_at: "2026-11-27T18:00:00Z".into(),
                 unsaved_edits: true,
+                fix: Some("lokr unlock /a.7z".into()),
             }],
             watchers: vec![
                 WatcherInfo {

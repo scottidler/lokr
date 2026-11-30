@@ -221,7 +221,7 @@ lokr mv box.7z photos/sub/x.jpg photos/
 
 ### lokr unlock
 
-Hands the daemon a key without doing an operation. This is how a watch archive gets its key. It also works for an archive that does not exist yet: the key is cached and used when the archive is created. The daemon drops the key after `keys.idle-timeout` (default `60m`) without use; see the custody model. A missing archive prints `unlocked <archive> (new: the first add creates it with this password)`, and `--password-stdin` reads its password twice (two lines that must match).
+Hands the daemon a key without doing an operation. This is how a watch archive gets its key. It also works for an archive that does not exist yet: the key is cached and used when the archive is created. The daemon drops the key after `keys.idle-timeout` (default `60m`) without use, and drops every key when the machine sleeps or your screen locks (after saving each checkout's edits); see the custody model. A missing archive prints `unlocked <archive> (new: the first add creates it with this password)`, and `--password-stdin` reads its password twice (two lines that must match).
 
 ```bash example
 lokr unlock fresh.7z
@@ -263,7 +263,7 @@ A watcher of a locked archive goes to `waiting for key`, as after a restart; `lo
 
 ### lokr status
 
-Lists unlocked archives (names only), checkouts (id, archive, expiry in local time, `unsaved-edits`), watchers, and `memory`: whether the daemon's memory is locked out of swap (see Swap and hibernation). Same format rule as `ls`: YAML on a terminal, JSON when piped, `--format yaml|json` overrides. Each watcher has a `state`, a `pending` count of files waiting to be archived, and a `reason` line when it is `key error` or `inactive`, and a `fix` line when one applies:
+Lists unlocked archives (names only), checkouts (id, archive, expiry in local time, `unsaved-edits`, and `fix: lokr unlock <archive>` when the archive has no key cached, since edits made then are deleted at expiry without one), watchers, and `memory`: whether the daemon's memory is locked out of swap (see Swap and hibernation). Same format rule as `ls`: YAML on a terminal, JSON when piped, `--format yaml|json` overrides. Each watcher has a `state`, a `pending` count of files waiting to be archived, and a `reason` line when it is `key error` or `inactive`, and a `fix` line when one applies:
 
 | state | means | fix |
 |---|---|---|

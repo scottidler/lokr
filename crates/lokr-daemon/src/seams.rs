@@ -1,7 +1,9 @@
 //! Failure-injection seams for `add` (the engine's write hooks plus two points in the source
-//! delete) and `checkout` (a point after each extracted file and one before the checkout is
-//! registered), and the clock checkouts expire by.
-//! Production passes [`AddSeams::none`], [`CheckoutSeams::none`] and the system clock. The
+//! delete), `checkout` (a point after each extracted file, one before the checkout is registered,
+//! and one before a write-back's rename) and `unlock` (a point before its checks), and the clock
+//! checkouts expire by.
+//! Production passes [`AddSeams::none`], [`CheckoutSeams::none`], no unlock seam and the system
+//! clock. The
 //! `test-seams` cargo feature, enabled only by the `lokr` package's dev-dependency, compiles in
 //! the env readers: the end-to-end tests point `LOKR_TEST_SEAM_HOOK` at a script the daemon runs
 //! at each point, `LOKR_TEST_CLOCK` at a file holding a clock offset in seconds, and
@@ -77,6 +79,19 @@ pub fn checkout_seams_for_daemon() -> CheckoutSeams {
     }
 }
 
+/// What the daemon's `unlock` runs before it reads the key version and checks the password: no
+/// seam, unless built with `test-seams` and `LOKR_TEST_SEAM_HOOK` is set.
+pub fn unlock_seam_for_daemon() -> Option<PathHook> {
+    #[cfg(feature = "test-seams")]
+    {
+        unlock_seam_from_env()
+    }
+    #[cfg(not(feature = "test-seams"))]
+    {
+        None
+    }
+}
+
 /// The clock checkouts expire by: the system clock, unless built with `test-seams` and
 /// `LOKR_TEST_CLOCK` names an offset file.
 pub fn clock_for_daemon() -> Arc<dyn Clock> {
@@ -128,8 +143,10 @@ pub const SEAM_HOOK_ENV: &str = "LOKR_TEST_SEAM_HOOK";
 pub const CLOCK_ENV: &str = "LOKR_TEST_CLOCK";
 
 /// Run the script named by `LOKR_TEST_SEAM_HOOK` as `<script> extract-entry <file>` after each
-/// file a checkout extracts, and as `<script> before-track <dir>` after the extract, with the
-/// archive lock held, before the checkout is registered. A non-zero exit fails the create.
+/// file a checkout extracts, as `<script> before-track <dir>` after the extract, with the
+/// archive lock held, before the checkout is registered, and as `<script> write-back <temp>`
+/// before a write-back's temp archive is renamed over the archive. A non-zero exit fails the
+/// create or the write-back.
 #[cfg(feature = "test-seams")]
 pub fn checkout_seams_from_env() -> CheckoutSeams {
     let Some(script) = std::env::var_os(SEAM_HOOK_ENV) else {
@@ -151,8 +168,29 @@ pub fn checkout_seams_from_env() -> CheckoutSeams {
             after_entry: Some(Box::new(run("extract-entry"))),
         },
         before_track: Some(Box::new(run("before-track"))),
-        write: lokr_core::engine::WriteHooks::none(),
+        write: lokr_core::engine::WriteHooks {
+            before_rename: Some(Box::new(run("write-back"))),
+            ..lokr_core::engine::WriteHooks::none()
+        },
     }
+}
+
+/// Run the script named by `LOKR_TEST_SEAM_HOOK` as `<script> before-unlock <archive>` at the
+/// start of each `unlock`, before its checks. A non-zero exit fails the unlock.
+#[cfg(feature = "test-seams")]
+pub fn unlock_seam_from_env() -> Option<PathHook> {
+    let script = std::env::var_os(SEAM_HOOK_ENV)?;
+    Some(Box::new(move |archive: &Path| -> io::Result<()> {
+        let status = std::process::Command::new(&script)
+            .arg("before-unlock")
+            .arg(archive)
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("seam before-unlock exited {status}")))
+        }
+    }))
 }
 
 #[cfg(feature = "test-seams")]
