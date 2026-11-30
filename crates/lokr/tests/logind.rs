@@ -2,8 +2,9 @@
 //! (`common/logind.rs`). Sleep and a screen lock of the user's own session drop every key; another
 //! uid's does not; a lost logind saves, drops keys and exits 1; no logind at startup is fatal;
 //! a unicast signal spoofed by another client on the bus does nothing.
-//! Checkout write-backs and unlocks are held with the `LOKR_TEST_SEAM_HOOK` script (compiled in
-//! through this package's `test-seams` dev-dependency). Every daemon is reaped on drop.
+//! Checkout write-backs, expiries and unlocks are held with the `LOKR_TEST_SEAM_HOOK` script, and
+//! expiry is driven by the `LOKR_TEST_CLOCK` clock (both compiled in through this package's
+//! `test-seams` dev-dependency). Every daemon is reaped on drop.
 
 mod common;
 
@@ -22,6 +23,9 @@ use lokr_core::engine::{self, ArchiveKey, ClashRule, EntrySource, NewEntry, Writ
 const PASSWORD: &str = "Osprey-Garnet-5521-logind";
 const OTHER: &str = "Marten-Basalt-8064-logind";
 const SEAM_HOOK_ENV: &str = "LOKR_TEST_SEAM_HOOK";
+const CLOCK_ENV: &str = "LOKR_TEST_CLOCK";
+/// Seconds the test clock moves past a default-duration checkout's expiry.
+const PAST_EXPIRY: u64 = 3 * 3600;
 const WAIT: Duration = Duration::from_secs(20);
 
 fn stdin(password: &str) -> String {
@@ -362,9 +366,16 @@ fn two_checkouts_held_past_the_deadline_are_named_before_the_inhibitor_goes() {
     assert!(paused.exists(), "the sleep save never reached the write-back");
     assert!(released, "the inhibitor was still held at the delay max");
     let log_now = log(&env);
+    // Every line naming it, the last included, comes before the release.
+    let unsaved_at = log_now
+        .rfind(&format!("logind: unsaved at sleep: checkout {second}"))
+        .unwrap_or_else(|| panic!("the checkout the save never reached is not named: {log_now}"));
+    let released_at = log_now
+        .find("logind: sleep inhibitor released")
+        .unwrap_or_else(|| panic!("the inhibitor release is not logged: {log_now}"));
     assert!(
-        log_now.contains(&format!("logind: unsaved at sleep: checkout {second}")),
-        "the checkout the save never reached is not named: {log_now}"
+        unsaved_at < released_at,
+        "{second} is named only after the inhibitor went: {log_now}"
     );
     let straggler = format!("checkout {first} ({first_archive})");
     assert!(
@@ -463,6 +474,47 @@ fn shutdown_ending_with_a_sleep_pending_freezes_before_the_inhibitor_closes() {
         log(&env)
     );
     assert!(wait_daemon_exit(&mut daemon).success());
+}
+
+/// Implementation audit round 2, item 4: an expiry the scheduler dispatched before SIGTERM, held
+/// before it resolves its key until after the shutdown save. Shutdown waits for it before the
+/// freeze, so it still finds the key and writes the checkout back instead of discarding it.
+#[test]
+fn an_expiry_dispatched_before_shutdown_writes_back_before_the_freeze() {
+    let env = Env::new();
+    make_box(&env);
+    let (script, paused, resume) = pausing_seam(&env, "before-expiry-key", "");
+    let clock = env.root().join("clock");
+    let mut daemon = env.start_daemon_with(&[(CLOCK_ENV, clock.as_os_str()), (SEAM_HOOK_ENV, script.as_os_str())]);
+    assert!(env.logind().wait_sleep_delays_held(1, WAIT));
+    let dir = checkout(&env);
+    let id = dir.file_name().expect("id").to_string_lossy().into_owned();
+    fs::write(dir.join("a.txt"), b"edit before expiry").expect("edit");
+
+    fs::write(&clock, format!("{PAST_EXPIRY}\n")).expect("advance the clock");
+    wait_until("the expiry's pause before its key", || paused.exists());
+    // Not `Daemon::terminate`: it waits for the exit, and the expiry is held.
+    nix::sys::signal::kill(daemon.pid(), nix::sys::signal::Signal::SIGTERM).expect("SIGTERM");
+    wait_for_either(
+        &env,
+        "the end of the shutdown save",
+        "run: waiting up to",
+        "keystore: frozen",
+    );
+    // With the drain the freeze waits for the expiry; a freeze that does not wait lands in this beat.
+    std::thread::sleep(Duration::from_millis(300));
+    fs::write(&resume, b"").expect("resume");
+    assert!(wait_daemon_exit(&mut daemon).success());
+    let log_now = log(&env);
+    assert!(
+        log_now.contains(&format!("expire: checkout {id} done")),
+        "the expiry did not write the checkout back: {log_now}"
+    );
+    assert!(
+        !log_now.contains("could not be written back"),
+        "the expiry discarded the checkout after the freeze: {log_now}"
+    );
+    assert!(!dir.exists(), "the expired checkout is still there");
 }
 
 /// A sleep that arrives while a screen-lock save is held freezes the store at its deadline and

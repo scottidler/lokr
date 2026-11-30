@@ -26,6 +26,7 @@ pub mod watch;
 pub mod wipe;
 
 use std::sync::{Arc, PoisonError};
+use std::time::{Duration, Instant};
 
 use eyre::{Context, Result};
 use lokr_core::Config;
@@ -41,6 +42,29 @@ use crate::seams::{AddSeams, WatchSeams};
 use crate::server::{CHECKOUTS_DIR, Daemon};
 use crate::watch::{WatchContext, Watchers};
 
+/// How long shutdown waits, after its save, for the operations in flight before it freezes the
+/// store. Well inside the unit's `TimeoutStopSec`.
+pub const SHUTDOWN_DRAIN: Duration = Duration::from_secs(30);
+
+/// Wait up to [`SHUTDOWN_DRAIN`] for the operations in flight. An expiry the scheduler already
+/// dispatched registers its operation before it resolves its key; freezing under it would find no
+/// key and discard the checkout, edits included. One that already holds its key copy is fine
+/// either way, so a wait that ends busy only names it.
+async fn drain_before_freeze() {
+    log::debug!("run: waiting up to {SHUTDOWN_DRAIN:?} for the operations in flight before the freeze");
+    match operation::wait_idle_until(Instant::now() + SHUTDOWN_DRAIN).await {
+        operation::WaitOutcome::Idle => log::debug!("run: no operation in flight at shutdown"),
+        operation::WaitOutcome::Busy(labels) => {
+            for label in labels {
+                log::warn!("run: {label} is still running at shutdown; it holds its own key copy");
+            }
+        }
+        operation::WaitOutcome::Unanswered => {
+            log::error!("run: the operation tracker did not answer by the shutdown drain deadline");
+        }
+    }
+}
+
 /// Run the daemon until SIGTERM, SIGINT or a lost logind. Order matters: harden and lock memory
 /// before anything else, then the runtime dir, then the single-instance lock, and only then touch
 /// the checkouts, the watchers, logind and the socket. The watchers start before the socket is
@@ -48,7 +72,8 @@ use crate::watch::{WatchContext, Watchers};
 /// logind is connected (and the sleep inhibitor taken) before the socket is bound, and a failure
 /// there is fatal, so no key is ever accepted unwatched. On SIGTERM or SIGINT the expiry scheduler
 /// stops, the watchers stop (a batch in progress finishes), each checkout's edits are written back
-/// with the keys in hand (best effort; the checkouts stay), and the socket is removed. A lost
+/// with the keys in hand (best effort; the checkouts stay), the operations in flight get up to
+/// [`SHUTDOWN_DRAIN`] to end, the store is frozen, and the socket is removed. A lost
 /// logind takes the same path after its own save and freeze, and `run` returns its error, so the
 /// process exits 1.
 pub fn run(config: &Config) -> Result<()> {
@@ -153,6 +178,7 @@ pub fn run(config: &Config) -> Result<()> {
         if let Err(e) = tokio::task::spawn_blocking(move || expiry::save_live(&keys, &checkouts, "shutdown")).await {
             log::error!("run: the shutdown save failed: {e}");
         }
+        drain_before_freeze().await;
         // The sleep watch stays up through the save, so a sleep during it still freezes the store.
         // `Watch::run` moved the inhibitor fd into a spawned sleep task that `abort()` only
         // detaches: freeze first so no key is in the store when that fd can close.

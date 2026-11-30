@@ -1,6 +1,6 @@
 //! Failure-injection seams for `add` (the engine's write hooks plus two points in the source
 //! delete), `checkout` (a point after each extracted file, one before the checkout is registered,
-//! and one before a write-back's rename) and `unlock` (a point before its checks), and the clock
+//! one before an expiry resolves its key, and one before a write-back's rename) and `unlock` (a point before its checks), and the clock
 //! checkouts expire by.
 //! Production passes [`AddSeams::none`], [`CheckoutSeams::none`], no unlock seam and the system
 //! clock. The
@@ -144,9 +144,10 @@ pub const CLOCK_ENV: &str = "LOKR_TEST_CLOCK";
 
 /// Run the script named by `LOKR_TEST_SEAM_HOOK` as `<script> extract-entry <file>` after each
 /// file a checkout extracts, as `<script> before-track <dir>` after the extract, with the
-/// archive lock held, before the checkout is registered, and as `<script> write-back <temp>`
-/// before a write-back's temp archive is renamed over the archive. A non-zero exit fails the
-/// create or the write-back.
+/// archive lock held, before the checkout is registered, as `<script> before-expiry-key <archive>`
+/// in an expiry before the checkout's key is resolved, and as `<script> write-back <temp>` before
+/// a write-back's temp archive is renamed over the archive. A non-zero exit fails the create, the
+/// expiry attempt or the write-back.
 #[cfg(feature = "test-seams")]
 pub fn checkout_seams_from_env() -> CheckoutSeams {
     let Some(script) = std::env::var_os(SEAM_HOOK_ENV) else {
@@ -168,6 +169,7 @@ pub fn checkout_seams_from_env() -> CheckoutSeams {
             after_entry: Some(Box::new(run("extract-entry"))),
         },
         before_track: Some(Box::new(run("before-track"))),
+        before_expiry_key: Some(Box::new(run("before-expiry-key"))),
         write: lokr_core::engine::WriteHooks {
             before_rename: Some(Box::new(run("write-back"))),
             ..lokr_core::engine::WriteHooks::none()

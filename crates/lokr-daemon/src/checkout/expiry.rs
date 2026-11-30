@@ -79,6 +79,9 @@ fn expire_once(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) -> Resul
         return Ok(());
     };
     log::info!("expire: checkout {id} of {}", archive.display());
+    if let Some(hook) = &checkouts.seams.before_expiry_key {
+        hook(&archive)?;
+    }
     let why = match custody::resolve_key(keys, &archive) {
         Ok(KeyResolution::Ready(key)) => match checkouts.settle(id, Some(&key), SettleMode::Finish) {
             Ok(Settled::CheckedIn {

@@ -15,16 +15,24 @@
 //!   subscription is a path namespace, so sessions created after startup count. Other uids'
 //!   sessions are ignored. A session that cannot be read (no `User`, no `LockedHint`) counts as
 //!   ours, at error: a lock the daemon cannot attribute fails closed (D1).
-//! - Lost logind: a signal stream ends or errors, or `NameOwnerChanged` shows the name lost or
-//!   moved (a restarted logind on a live bus has dropped the inhibitor without ending the
-//!   stream). Save, freeze, and [`Watch::run`] returns the error, which shuts the daemon down
-//!   with exit 1; `Restart=always` brings it back once logind answers.
+//! - Lost logind: a signal stream ends or errors, a `NameOwnerChanged` body cannot be decoded, or
+//!   a `NameOwnerChanged` whose old owner is the resolved logind unique name shows that owner
+//!   gone (a restarted logind on a live bus has dropped the inhibitor without ending the stream).
+//!   Any other `NameOwnerChanged` is logged at debug and changes nothing. Save, freeze, and
+//!   [`Watch::run`] returns the error, which shuts the daemon down with exit 1; `Restart=always`
+//!   brings it back once logind answers.
 //!
 //! Senders: a match rule filters broadcasts only, and any client may send a unicast signal to
 //! the daemon's unique name past it. So [`Watch::connect`] resolves logind's unique name
-//! (`GetNameOwner`, after subscribing, so an owner change from then on is a `NameOwnerChanged`,
-//! which is fatal), and [`Watch::run`] drops, at warn, any logind-interface signal from another
-//! sender and any `NameOwnerChanged` not from the bus itself. A spoofed signal does nothing.
+//! (`GetNameOwner`, after subscribing, so a loss of that owner from then on arrives as a
+//! `NameOwnerChanged` whose old owner is it, which is fatal), and [`Watch::run`] drops, at warn,
+//! any logind-interface signal from another sender and any `NameOwnerChanged` not from the bus
+//! itself. A spoofed signal does nothing.
+//!
+//! Known limit: if logind's connection releases and re-takes the name before `GetNameOwner`
+//! answers, the resolved owner is still that connection, so `old == ours` holds on its next loss
+//! and the daemon still exits 1 then. A real logind restart gets a new unique name; only the test
+//! fake re-takes the name on the same connection.
 
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -368,7 +376,8 @@ async fn sleep_sequence(
     delay_max: Duration,
 ) {
     let (freeze_after, release_after) = deadlines(delay_max);
-    let release_at = Instant::now() + release_after;
+    let entered = Instant::now();
+    let (freeze_at, release_at) = (entered + freeze_after, entered + release_after);
     log::info!(
         "logind: going to sleep; saving checkouts, keys drop within {freeze_after:?}, the inhibitor goes within {release_after:?}"
     );
@@ -378,21 +387,25 @@ async fn sleep_sequence(
     let (save_keys, save_checkouts, save_pending) = (Arc::clone(&keys), Arc::clone(&checkouts), pending.clone());
     let save =
         tokio::task::spawn_blocking(move || save_live_tracked(&save_keys, &save_checkouts, "sleep", &save_pending));
+    let freeze = || keys.lock().unwrap_or_else(PoisonError::into_inner).freeze();
     tokio::select! {
-        saved = save => match saved {
-            Ok(unsaved) if unsaved.is_empty() => log::info!("logind: sleep save done"),
-            Ok(unsaved) => log::error!("logind: sleep save done; checkouts with edits on tmpfs only: {}", unsaved.join(", ")),
-            Err(e) => log::error!("logind: the sleep save failed: {e}"),
+        saved = save => {
+            match saved {
+                Ok(unsaved) if unsaved.is_empty() => log::info!("logind: sleep save done"),
+                Ok(unsaved) => log::error!("logind: sleep save done; checkouts with edits on tmpfs only: {}", unsaved.join(", ")),
+                Err(e) => log::error!("logind: the sleep save failed: {e}"),
+            }
+            freeze();
         },
-        () = tokio::time::sleep(freeze_after) => {
+        () = tokio::time::sleep_until(freeze_at.into()) => {
             log::error!("logind: the sleep save is still running after {freeze_after:?}; dropping every key anyway");
+            freeze();
             match &listed {
                 Ok(()) => log_unsaved(&pending),
                 Err(e) => log::error!("logind: unsaved at sleep: unknown (cannot list checkouts: {e:#})"),
             }
         }
     }
-    keys.lock().unwrap_or_else(PoisonError::into_inner).freeze();
     match operation::wait_idle_until(release_at).await {
         operation::WaitOutcome::Idle => log::debug!("logind: no operation in flight"),
         operation::WaitOutcome::Busy(labels) => {

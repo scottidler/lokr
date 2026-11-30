@@ -168,6 +168,9 @@ pub struct CheckoutSeams {
     /// checkout registered, with the archive lock held. A test pauses here; an error fails the
     /// create.
     pub before_track: Option<PathHook>,
+    /// Runs on the archive in an expiry, after the checkout's lookup, before its key is resolved.
+    /// A test pauses here; an error fails the expiry attempt, which retries.
+    pub before_expiry_key: Option<PathHook>,
     /// The write-back's hooks: a test fails a publish's durability here.
     pub write: WriteHooks,
 }
@@ -177,6 +180,7 @@ impl fmt::Debug for CheckoutSeams {
         f.debug_struct("CheckoutSeams")
             .field("extract", &self.extract)
             .field("before_track", &self.before_track.is_some())
+            .field("before_expiry_key", &self.before_expiry_key.is_some())
             .field("write", &self.write)
             .finish()
     }
