@@ -32,6 +32,7 @@ zeroize.workspace = true
 libc = "0.2.191"
 
 [dev-dependencies]
+futures-util = { version = "0.3.34", default-features = false }
 # The seeded corpus and expected-tree model of the real-data tests (lifecycle, add).
 lokr-core = { workspace = true, features = ["testdata"] }
 # The end-to-end tests drive the daemon's failure-injection seams; a release build never has them.
@@ -40,6 +41,8 @@ nix = { workspace = true, features = ["signal"] }
 # Writes the out-of-policy and plaintext-header archives the merge tests feed lokr.
 sevenz-rust2 = "0.27.0"
 tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal", "sync", "time", "macros"] }
+zbus = { version = "6.5.0", default-features = false, features = ["proxy", "service", "tokio"] }
 
 [build-dependencies]
 build-version.workspace = true

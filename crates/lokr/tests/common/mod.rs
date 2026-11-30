@@ -1,10 +1,12 @@
 //! Shared end-to-end harness: a real `lokr-daemon` against a temp `XDG_RUNTIME_DIR`,
 //! `XDG_CONFIG_HOME` and `XDG_DATA_HOME`, driven by `lokr --password-stdin`. Every spawned daemon
-//! is owned by a [`Daemon`] guard that kills and reaps it on drop, panics included.
+//! is owned by a [`Daemon`] guard that kills and reaps it on drop, panics included. Every command
+//! an [`Env`] builds talks to that env's own [`FakeLogind`] on a private bus, never the host's.
 // Each test binary uses a different subset of the harness.
 #![allow(dead_code)]
 
 pub mod corpus;
+pub mod logind;
 pub mod stress;
 
 use std::ffi::OsStr;
@@ -23,19 +25,23 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use tempfile::TempDir;
 
+use self::logind::FakeLogind;
+
 pub const STARTUP: Duration = Duration::from_secs(20);
 
 /// A resource limit set in a spawned daemon before exec: `(resource, soft, hard)`.
 type Limit = (Resource, rlim_t, rlim_t);
 
 pub struct Env {
+    logind: FakeLogind,
     dir: TempDir,
 }
 
 impl Env {
     pub fn new() -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
-        let env = Self { dir };
+        let logind = FakeLogind::start().expect("start the fake logind");
+        let env = Self { logind, dir };
         for sub in ["run", "config", "data", "work"] {
             fs::create_dir_all(env.root().join(sub)).expect("mkdir");
         }
@@ -56,6 +62,16 @@ impl Env {
             Ok(rest) => format!("~/{}", rest.display()),
             Err(_) => path.display().to_string(),
         }
+    }
+
+    /// This env's fake logind: the system bus of every command [`Env::command`] builds.
+    pub fn logind(&self) -> &FakeLogind {
+        &self.logind
+    }
+
+    /// [`Env::logind`], mutable, e.g. to kill its bus.
+    pub fn logind_mut(&mut self) -> &mut FakeLogind {
+        &mut self.logind
     }
 
     pub fn work(&self) -> PathBuf {
@@ -83,7 +99,7 @@ impl Env {
     }
 
     /// `HOME` is the test root, so every path under it reads `~/...` on a human line whatever
-    /// the tempdir is: see [`Env::shown`].
+    /// the tempdir is: see [`Env::shown`]. The system bus is this env's fake logind's.
     pub fn command(&self, bin: &str) -> Command {
         let mut command = Command::new(bin);
         command
@@ -92,6 +108,7 @@ impl Env {
             .env("XDG_CONFIG_HOME", self.root().join("config"))
             .env("XDG_DATA_HOME", self.root().join("data"))
             .env("RUST_LOG", "trace")
+            .env("DBUS_SYSTEM_BUS_ADDRESS", self.logind.address())
             .current_dir(self.work());
         command
     }

@@ -20,6 +20,7 @@ SC_PASSWORDS=("$P" "$Q" "$R" "$WRONG")
 
 W=
 DAEMON_PID=
+LOGIND_PID=
 
 fail() {
     echo "FAIL [$SC_NAME] $*" >&2
@@ -42,23 +43,33 @@ trap 'on_err "$?" "$BASH_COMMAND"' ERR
 
 # The binaries under test. `otto scenarios` builds them and exports LOKR_BIN_DIR; a script run
 # alone builds them the same way, into their own target dir, so a parallel `cargo test` never
-# swaps a test-seams build under a running scenario.
+# swaps a test-seams build under a running scenario. The fake logind (LOKR_FAKE_LOGIND) is the
+# `fake-logind` example, built in a cargo invocation and target dir of its own: an example builds
+# with the dev-dependencies, which would turn on lokr-daemon/test-seams in the bins.
 bins() {
-    if [ -z "${LOKR_BIN_DIR:-}" ]; then
-        local repo target
+    local repo target
+    if [ -z "${LOKR_BIN_DIR:-}" ] || [ -z "${LOKR_FAKE_LOGIND:-}" ]; then
         repo=$(cd "$SC_DIR/../../../.." && pwd)
         target=$(cargo metadata --manifest-path "$repo/Cargo.toml" --format-version 1 --no-deps | jq -r .target_directory)
+    fi
+    if [ -z "${LOKR_BIN_DIR:-}" ]; then
         CARGO_TARGET_DIR="$target/scenarios" cargo build --locked --quiet --manifest-path "$repo/Cargo.toml" >&2
         LOKR_BIN_DIR="$target/scenarios/debug"
     fi
+    if [ -z "${LOKR_FAKE_LOGIND:-}" ]; then
+        CARGO_TARGET_DIR="$target/fake-logind" cargo build --locked --quiet --manifest-path "$repo/Cargo.toml" -p lokr --example fake-logind >&2
+        LOKR_FAKE_LOGIND="$target/fake-logind/debug/examples/fake-logind"
+    fi
     [ -x "$LOKR_BIN_DIR/lokr" ] || fail "bins: no lokr in $LOKR_BIN_DIR"
     [ -x "$LOKR_BIN_DIR/lokr-daemon" ] || fail "bins: no lokr-daemon in $LOKR_BIN_DIR"
-    export LOKR_BIN_DIR
+    [ -x "$LOKR_FAKE_LOGIND" ] || fail "bins: no fake-logind at $LOKR_FAKE_LOGIND"
+    export LOKR_BIN_DIR LOKR_FAKE_LOGIND
 }
 
 cleanup() {
     local rc=$?
     stop_daemon
+    stop_logind
     if [ "$rc" -ne 0 ] && [ -n "$W" ] && [ -f "$XDG_DATA_HOME/lokr/logs/lokr-daemon.log" ]; then
         echo "--- [$SC_NAME] daemon log tail" >&2
         tail -n 20 "$XDG_DATA_HOME/lokr/logs/lokr-daemon.log" >&2 || true
@@ -91,7 +102,37 @@ sandbox() {
     bytes=$(printf '%s' "$sock" | wc -c)
     [ "$bytes" -lt 108 ] || fail "sandbox: socket path $sock is $bytes bytes, the limit is 107"
     : >"$W/sources"
+    start_logind
     cd "$W"
+}
+
+# The sandbox's system bus: a private bus with the fake logind on it, never the host's, so a
+# screen lock while the suite runs does not reach the scenario daemon. Driven with `logind_signal`.
+start_logind() {
+    "$LOKR_FAKE_LOGIND" "$W/logind.address" </dev/null >>"$W/logind.out" 2>&1 &
+    LOGIND_PID=$!
+    wait_for "start_logind: the fake logind wrote its address" 10 logind_ready
+    DBUS_SYSTEM_BUS_ADDRESS=$(cat "$W/logind.address")
+    export DBUS_SYSTEM_BUS_ADDRESS
+}
+
+logind_ready() {
+    kill -0 "$LOGIND_PID" 2>/dev/null || fail "start_logind: fake-logind exited: $(cat "$W/logind.out")"
+    [ -s "$W/logind.address" ]
+}
+
+# `logind_signal SIG`: USR1 sleeps and wakes, USR2 locks this uid's session, HUP locks the other
+# uid's session (examples/fake-logind.rs).
+logind_signal() {
+    [ -n "$LOGIND_PID" ] || fail "logind_signal: no fake logind is running"
+    kill "-$1" "$LOGIND_PID"
+}
+
+stop_logind() {
+    [ -n "$LOGIND_PID" ] || return 0
+    kill -TERM "$LOGIND_PID" 2>/dev/null || true
+    wait "$LOGIND_PID" 2>/dev/null || true
+    LOGIND_PID=
 }
 
 # Every call has a deadline: the client has no read timeout. LK_TIMEOUT raises it for the slow tier.

@@ -323,6 +323,10 @@ tasks:
       target=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
       CARGO_TARGET_DIR="$target/scenarios" cargo build --locked
       export LOKR_BIN_DIR="$target/scenarios/debug"
+      # The fake logind every sandbox runs. Its own cargo invocation and target dir: an example
+      # builds with the dev-dependencies, which would turn on lokr-daemon/test-seams in the bins.
+      CARGO_TARGET_DIR="$target/fake-logind" cargo build --locked -p lokr --example fake-logind
+      export LOKR_FAKE_LOGIND="$target/fake-logind/debug/examples/fake-logind"
       ran=0
       for script in crates/lokr/tests/scenarios/[0-9][0-9]-*.sh; do
         name=$(basename "$script" .sh)
