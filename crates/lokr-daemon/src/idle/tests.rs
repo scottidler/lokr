@@ -168,3 +168,25 @@ fn a_checkout_still_extracting_keeps_its_archive_key_past_the_timeout() {
     checkouts.discard(&manifest.id).unwrap();
     assert_eq!(expire_once(&keys, &checkouts, HOUR).unwrap(), vec![archive]);
 }
+
+#[test]
+fn a_checkout_started_during_the_sweep_keeps_its_key() {
+    let fx = Fixture::new();
+    let keys = fx.keys();
+    let checkouts = fx.checkouts();
+    let archive = fx.archive("racing.7z");
+    keys.lock().unwrap().insert(archive.clone(), PW).unwrap();
+    fx.clock.advance(2 * HOUR);
+
+    let register = || {
+        checkouts
+            .checkout(&archive, &ArchiveKey::new(PW).unwrap(), 3 * HOUR)
+            .unwrap();
+    };
+    let dropped = expire_once_with(&keys, &checkouts, HOUR, &register).unwrap();
+    assert!(
+        dropped.is_empty(),
+        "a checkout registered before the key lock lost its key"
+    );
+    assert_eq!(unlocked(&keys), vec![archive]);
+}

@@ -18,8 +18,22 @@ pub const TICK: Duration = Duration::from_secs(1);
 
 /// Drop every idle key once. Returns the dropped identities.
 pub fn expire_once(keys: &Mutex<KeyStore>, checkouts: &Checkouts, idle_timeout: Duration) -> Result<Vec<PathBuf>> {
+    expire_once_with(keys, checkouts, idle_timeout, &|| {})
+}
+
+/// [`expire_once`] with a test seam: `before_lock` runs immediately before the key lock is taken.
+/// The pin set is read under that lock, so a checkout that registers before the lock pins its key.
+pub fn expire_once_with(
+    keys: &Mutex<KeyStore>,
+    checkouts: &Checkouts,
+    idle_timeout: Duration,
+    before_lock: &dyn Fn(),
+) -> Result<Vec<PathBuf>> {
+    before_lock();
+    let mut store = lock_keys(keys)?;
     let pinned = checkouts.live_archives()?;
-    let dropped = lock_keys(keys)?.expire_idle(idle_timeout, &pinned);
+    let dropped = store.expire_idle(idle_timeout, &pinned);
+    drop(store);
     for archive in &dropped {
         log::info!(
             "idle: dropped the key for {} after {} unused",
