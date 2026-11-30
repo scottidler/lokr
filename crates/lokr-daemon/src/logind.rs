@@ -210,7 +210,15 @@ impl Watch {
                 },
                 next = self.owners.next() => match next {
                     Some(Ok(msg)) if !sent_by(&msg, BUS_NAME) => {}
-                    Some(Ok(_)) => break eyre!("org.freedesktop.login1 lost or changed its bus owner (logind stopped or restarted)"),
+                    Some(Ok(msg)) => match msg.body().deserialize::<(String, String, String)>() {
+                        Ok((name, old, new)) if owner_lost(&old, self.logind.as_str()) => {
+                            break eyre!("{name} lost or changed its bus owner ({old} -> {new:?}): logind stopped or restarted");
+                        }
+                        Ok((name, old, new)) => {
+                            log::debug!("logind: NameOwnerChanged for {name} ({old:?} -> {new:?}) is not the loss of {}", self.logind.as_str());
+                        }
+                        Err(e) => break eyre!(e).wrap_err("the bus NameOwnerChanged signal had a bad body"),
+                    },
                     Some(Err(e)) => break eyre!(e).wrap_err("the bus NameOwnerChanged stream failed"),
                     None => break eyre!("the bus NameOwnerChanged stream ended"),
                 },
@@ -419,6 +427,14 @@ pub fn deadlines(delay_max: Duration) -> (Duration, Duration) {
     )
 }
 
+/// Whether a `NameOwnerChanged` whose old owner is `old` is the loss of the resolved logind
+/// unique name `ours`. Unique names are never reused on a bus, so every later loss of the resolved
+/// owner has `old == ours`; a change from an empty old owner (the name appearing) or from another
+/// owner is not ours.
+fn owner_lost(old: &str, ours: &str) -> bool {
+    old == ours
+}
+
 fn signal_rule() -> zbus::match_rule::Builder<'static> {
     MatchRule::builder().msg_type(Type::Signal).sender(LOGIN1)
 }
@@ -455,6 +471,21 @@ async fn inhibit(manager: &Proxy<'static>) -> Result<zbus::OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_resolved_owner_going_away_is_a_loss() {
+        assert!(owner_lost(":1.42", ":1.42"));
+    }
+
+    #[test]
+    fn another_owner_changing_is_not_a_loss() {
+        assert!(!owner_lost(":1.7", ":1.42"));
+    }
+
+    #[test]
+    fn the_name_appearing_from_no_owner_is_not_a_loss() {
+        assert!(!owner_lost("", ":1.42"));
+    }
 
     #[test]
     fn deadlines_are_the_delay_max_minus_five_and_one_seconds() {
