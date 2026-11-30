@@ -5,7 +5,9 @@
 //! each manifest's `expires-at`. Wall-clock time, not a monotonic timer: a deadline that passed
 //! during suspend fires right after resume. Each due checkout expires on a blocking worker.
 
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use eyre::Result;
@@ -113,16 +115,50 @@ fn expire_once(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) -> Resul
     Ok(())
 }
 
+/// The checkout ids a live save has not settled yet: shared between the save and whoever must
+/// name what it left behind (the sleep path, before it releases its inhibitor).
+#[derive(Clone, Default)]
+pub struct Pending(Arc<Mutex<BTreeSet<String>>>);
+
+impl Pending {
+    /// Make the set exactly `ids`.
+    pub fn fill(&self, ids: impl IntoIterator<Item = String>) {
+        *self.lock() = ids.into_iter().collect();
+    }
+
+    /// The ids not settled yet, in order.
+    pub fn left(&self) -> Vec<String> {
+        self.lock().iter().cloned().collect()
+    }
+
+    fn settle(&self, id: &str) {
+        self.lock().remove(id);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeSet<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Write back each live checkout's edited and new files with the keys in hand, and keep the
 /// checkout: on SIGTERM, a screen lock, a sleep, or a lost logind (`why` names which, for the log).
 /// Never prunes ([`SettleMode::SaveOnly`]). Best effort: a checkout whose key is not cached (a
 /// frozen store has none) keeps its edits on tmpfs only. Returns the ids of the checkouts whose
 /// edits were not saved, each logged at error.
 pub fn save_live(keys: &Mutex<KeyStore>, checkouts: &Checkouts, why: &str) -> Vec<String> {
-    Operation::run(format!("save_live ({why})"), || save_in_operation(keys, checkouts, why))
+    save_live_tracked(keys, checkouts, why, &Pending::default())
 }
 
-fn save_in_operation(keys: &Mutex<KeyStore>, checkouts: &Checkouts, why: &str) -> Vec<String> {
+/// [`save_live`], keeping `pending` to the ids it has not settled yet: set to the live ids when
+/// the save lists them, and each id removed once its save returns (saved, unsaved or failed). A
+/// save that cannot list the checkouts leaves `pending` as the caller filled it.
+pub fn save_live_tracked(keys: &Mutex<KeyStore>, checkouts: &Checkouts, why: &str, pending: &Pending) -> Vec<String> {
+    Operation::run(format!("save_live ({why})"), || {
+        save_in_operation(keys, checkouts, why, pending)
+    })
+}
+
+fn save_in_operation(keys: &Mutex<KeyStore>, checkouts: &Checkouts, why: &str, pending: &Pending) -> Vec<String> {
     let ids = match checkouts.live_ids() {
         Ok(ids) => ids,
         Err(e) => {
@@ -130,10 +166,13 @@ fn save_in_operation(keys: &Mutex<KeyStore>, checkouts: &Checkouts, why: &str) -
             return Vec::new();
         }
     };
+    pending.fill(ids.iter().cloned());
     log::info!("save_live ({why}): {} checkouts", ids.len());
     let mut unsaved = Vec::new();
     for id in ids {
-        match save_one(keys, checkouts, &id, why) {
+        let saved = save_one(keys, checkouts, &id, why);
+        pending.settle(&id);
+        match saved {
             Ok(true) => {}
             Ok(false) => unsaved.push(id),
             Err(e) => {
@@ -150,7 +189,12 @@ fn save_one(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str, why: &str) 
     let super::Lookup::Live { archive } = checkouts.lookup(id)? else {
         return Ok(true);
     };
-    let key = match custody::resolve_key(keys, &archive)? {
+    let label = format!("save_live ({why}): checkout {id} ({})", archive.display());
+    Operation::run(label, || save_live_one(keys, checkouts, id, &archive, why))
+}
+
+fn save_live_one(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str, archive: &Path, why: &str) -> Result<bool> {
+    let key = match custody::resolve_key(keys, archive)? {
         KeyResolution::Ready(key) => Some(key),
         KeyResolution::NeedPassword { .. } => None,
     };

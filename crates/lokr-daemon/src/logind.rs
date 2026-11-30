@@ -38,7 +38,7 @@ use zbus::proxy::CacheProperties;
 use zbus::{Connection, MatchRule, Message, MessageStream, OwnedObjectPath, Proxy, fdo};
 
 use crate::checkout::Checkouts;
-use crate::checkout::expiry::save_live;
+use crate::checkout::expiry::{Pending, save_live, save_live_tracked};
 use crate::custody::lock_keys;
 use crate::keystore::KeyStore;
 use crate::operation;
@@ -342,7 +342,8 @@ async fn session_locked_by(conn: &Connection, path: &str, read_hint: bool) -> Re
 }
 
 /// Before a sleep: save, freeze at the save's end or the freeze deadline, wait for the
-/// operations in flight until the release deadline, then release the inhibitor.
+/// operations in flight until the release deadline, name each checkout the save has not reached,
+/// then release the inhibitor.
 async fn sleep_sequence(
     keys: Arc<Mutex<KeyStore>>,
     checkouts: Arc<Checkouts>,
@@ -354,8 +355,12 @@ async fn sleep_sequence(
     log::info!(
         "logind: going to sleep; saving checkouts, keys drop within {freeze_after:?}, the inhibitor goes within {release_after:?}"
     );
-    let (save_keys, save_checkouts) = (Arc::clone(&keys), Arc::clone(&checkouts));
-    let save = tokio::task::spawn_blocking(move || save_live(&save_keys, &save_checkouts, "sleep"));
+    // Filled before the save is spawned: a saturated blocking pool cannot leave it empty.
+    let pending = Pending::default();
+    let listed = checkouts.live_ids().map(|ids| pending.fill(ids));
+    let (save_keys, save_checkouts, save_pending) = (Arc::clone(&keys), Arc::clone(&checkouts), pending.clone());
+    let save =
+        tokio::task::spawn_blocking(move || save_live_tracked(&save_keys, &save_checkouts, "sleep", &save_pending));
     tokio::select! {
         saved = save => match saved {
             Ok(unsaved) if unsaved.is_empty() => log::info!("logind: sleep save done"),
@@ -364,6 +369,10 @@ async fn sleep_sequence(
         },
         () = tokio::time::sleep(freeze_after) => {
             log::error!("logind: the sleep save is still running after {freeze_after:?}; dropping every key anyway");
+            match &listed {
+                Ok(()) => log_unsaved(&pending),
+                Err(e) => log::error!("logind: unsaved at sleep: unknown (cannot list checkouts: {e:#})"),
+            }
         }
     }
     keys.lock().unwrap_or_else(PoisonError::into_inner).freeze();
@@ -380,8 +389,16 @@ async fn sleep_sequence(
             log::error!("logind: the operation tracker did not answer by the release deadline");
         }
     }
+    log_unsaved(&pending);
     drop(inhibitor);
     log::info!("logind: sleep inhibitor released");
+}
+
+/// Name at error each checkout the sleep save has not settled: its edits, if any, stay on tmpfs.
+fn log_unsaved(pending: &Pending) {
+    for id in pending.left() {
+        log::error!("logind: unsaved at sleep: checkout {id}");
+    }
 }
 
 /// From `PrepareForSleep(true)`: how long until the freeze at the latest, and until the inhibitor

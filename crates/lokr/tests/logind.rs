@@ -84,7 +84,12 @@ fn key() -> ArchiveKey {
 
 /// `box.7z` in the work dir holding `a.txt`.
 fn make_box(env: &Env) -> PathBuf {
-    let archive = env.work().join("box.7z");
+    make_box_named(env, "box.7z")
+}
+
+/// `name` in the work dir holding `a.txt`.
+fn make_box_named(env: &Env, name: &str) -> PathBuf {
+    let archive = env.work().join(name);
     let entry = NewEntry::File {
         name: "a.txt".to_string(),
         source: EntrySource::Bytes(b"alpha".to_vec()),
@@ -109,8 +114,13 @@ fn archived(archive: &Path) -> BTreeMap<String, Sha256Digest> {
 
 /// `lokr checkout box.7z`; returns the checkout dir.
 fn checkout(env: &Env) -> PathBuf {
-    let out = env.lokr(&["--password-stdin", "checkout", "box.7z"], &stdin(PASSWORD));
-    assert!(out.status.success(), "checkout: {}", text(&out.stderr));
+    checkout_of(env, "box.7z")
+}
+
+/// `lokr checkout <archive>`; returns the checkout dir.
+fn checkout_of(env: &Env, archive: &str) -> PathBuf {
+    let out = env.lokr(&["--password-stdin", "checkout", archive], &stdin(PASSWORD));
+    assert!(out.status.success(), "checkout {archive}: {}", text(&out.stderr));
     let dir = PathBuf::from(text(&out.stdout).trim());
     assert!(dir.is_dir(), "{} is not a dir", dir.display());
     dir
@@ -307,6 +317,50 @@ fn a_save_held_past_the_deadline_still_drops_keys_and_releases_the_inhibitor() {
     assert!(
         log_now.contains("save_live (sleep) is still running as the machine sleeps"),
         "{log_now}"
+    );
+    fs::write(&resume, b"").expect("resume");
+    assert!(daemon.terminate().success());
+}
+
+/// Audit round 3, item 6: two checkouts, the sleep save held in the first one's write-back past
+/// the deadline. Before the inhibitor goes, the log names the second (not reached) as unsaved at
+/// sleep, and the straggler line names the first checkout and its archive.
+#[test]
+fn two_checkouts_held_past_the_deadline_are_named_before_the_inhibitor_goes() {
+    let env = Env::new();
+    let boxes = [make_box_named(&env, "one.7z"), make_box_named(&env, "two.7z")];
+    let (script, paused, resume) = pausing_seam(&env, "write-back", "");
+    let daemon = env.start_daemon_with(&[(SEAM_HOOK_ENV, script.as_os_str())]);
+    assert!(env.logind().wait_sleep_delays_held(1, WAIT));
+    let mut held: Vec<(String, String)> = boxes
+        .iter()
+        .map(|archive| {
+            let name = archive.file_name().expect("name").to_str().expect("utf-8");
+            let dir = checkout_of(&env, name);
+            fs::write(dir.join("a.txt"), b"held edit").expect("edit");
+            let id = dir.file_name().expect("id").to_string_lossy().into_owned();
+            let identity = fs::canonicalize(archive).expect("canonical archive");
+            (id, identity.display().to_string())
+        })
+        .collect();
+    // The save walks the checkouts in id order, so the first id is the one the seam holds.
+    held.sort();
+    let [(first, first_archive), (second, _)] = <[_; 2]>::try_from(held).expect("two checkouts");
+
+    let released = env.logind().sleep_and_wake().expect("sleep and wake");
+    assert!(paused.exists(), "the sleep save never reached the write-back");
+    assert!(released, "the inhibitor was still held at the delay max");
+    let log_now = log(&env);
+    assert!(
+        log_now.contains(&format!("logind: unsaved at sleep: checkout {second}")),
+        "the checkout the save never reached is not named: {log_now}"
+    );
+    let straggler = format!("checkout {first} ({first_archive})");
+    assert!(
+        log_now
+            .lines()
+            .any(|line| line.contains("is still running as the machine sleeps") && line.contains(&straggler)),
+        "no straggler line names {straggler}: {log_now}"
     );
     fs::write(&resume, b"").expect("resume");
     assert!(daemon.terminate().success());

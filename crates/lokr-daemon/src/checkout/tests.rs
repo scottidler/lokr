@@ -971,6 +971,41 @@ fn save_live_saves_with_cached_keys_only_and_names_the_unsaved() {
 }
 
 #[test]
+fn save_live_tracked_settles_every_live_id_and_drops_a_stale_one() {
+    let fx = Fixture::new();
+    let checkouts = fx.checkouts();
+    let other = fx.root().join("other.7z");
+    fs::copy(fx.archive(), &other).unwrap();
+    let first = checkouts
+        .checkout(&fx.archive(), &key(), Duration::from_secs(60))
+        .unwrap();
+    let second = checkouts.checkout(&other, &key(), Duration::from_secs(60)).unwrap();
+    for id in [&first.id, &second.id] {
+        fs::write(checkouts.dir_of(id).join("a.txt"), b"edited").unwrap();
+    }
+    let pending = expiry::Pending::default();
+    pending.fill(["not-live".to_string()]);
+
+    let unsaved = expiry::save_live_tracked(&Mutex::new(KeyStore::default()), &checkouts, "test", &pending);
+
+    let mut both = vec![first.id, second.id];
+    both.sort();
+    assert_eq!(unsaved, both, "no key: both named as unsaved");
+    assert!(pending.left().is_empty(), "left: {:?}", pending.left());
+}
+
+#[test]
+fn pending_fill_replaces_the_set_and_left_is_ordered() {
+    let pending = expiry::Pending::default();
+    pending.fill(["b".to_string(), "a".to_string()]);
+    assert_eq!(pending.left(), ["a", "b"]);
+    pending.fill(["c".to_string()]);
+    assert_eq!(pending.left(), ["c"], "a fill replaces, never adds");
+    pending.fill(Vec::new());
+    assert!(pending.left().is_empty());
+}
+
+#[test]
 fn recover_picks_up_manifests_and_clears_half_states() {
     let fx = Fixture::new();
     let first = fx.checkouts();
