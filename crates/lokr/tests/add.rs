@@ -11,12 +11,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use common::{Daemon, Env, added_names, corpus, counts_line, text};
+use common::{Daemon, Env, added_names, corpus, counts_line, hard_limit_cap, text};
 use lokr_core::collision::{SuffixForm, conflict_name};
 use lokr_core::digest::Sha256Digest;
 use lokr_core::engine::{self, ArchiveKey, EntryKind};
 use lokr_core::names;
 use lokr_core::testdata::{self, Model};
+use nix::sys::resource::Resource;
 
 const PASSWORD: &str = "Harbor-Lantern-5521-add";
 const SEAM_HOOK_ENV: &str = "LOKR_TEST_SEAM_HOOK";
@@ -854,7 +855,8 @@ fn keep_both_name_of_a_255_byte_file_fits_255_bytes() {
 
 /// Panel round 2: a 255-byte file name (the ext4 limit) is added and its source deleted. The
 /// delete staging name `.` + name + `.lokr-del-<pid>` would exceed the limit, so it is shortened.
-/// The daemon starts at systemd's open-file limits (soft 1024, hard 524288), as installed.
+/// The daemon starts at systemd's open-file limits (soft 1024, hard 524288, capped at the
+/// runner's hard limit), as installed.
 #[test]
 fn add_255_byte_name_deletes_the_source() {
     let env = Env::new();
@@ -911,9 +913,10 @@ fn add_2000_files_under_a_1024_fd_soft_limit() {
         .lines()
         .find(|line| line.starts_with("Max open files"))
         .expect("Max open files line");
+    let hard = hard_limit_cap(Resource::RLIMIT_NOFILE, 524_288).to_string();
     assert_eq!(
         open_files.split_whitespace().collect::<Vec<_>>(),
-        ["Max", "open", "files", "524288", "524288", "files"],
+        ["Max", "open", "files", hard.as_str(), hard.as_str(), "files"],
         "the daemon raised its soft limit to the hard one"
     );
     drop(daemon);

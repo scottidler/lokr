@@ -20,7 +20,7 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use lokr_core::engine::{self, ArchiveKey, ClashRule, EntrySource, LockDir, NewEntry, WriteHooks};
-use nix::sys::resource::{Resource, rlim_t, setrlimit};
+use nix::sys::resource::{Resource, getrlimit, rlim_t, setrlimit};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use tempfile::TempDir;
@@ -166,9 +166,11 @@ impl Env {
     }
 
     /// [`Env::start_daemon`] under an open-file limit of `soft` and `hard`, e.g. the systemd user
-    /// manager's 1024 and 524288.
+    /// manager's 1024 and 524288. `hard` is capped by [`hard_limit_cap`]; read the daemon's
+    /// effective hard limit from that function.
     pub fn start_daemon_with_nofile(&self, soft: rlim_t, hard: rlim_t) -> Daemon {
-        self.start_daemon_custom(&[], &[], &[(Resource::RLIMIT_NOFILE, soft, hard)])
+        let hard = hard_limit_cap(Resource::RLIMIT_NOFILE, hard);
+        self.start_daemon_custom(&[], &[], &[(Resource::RLIMIT_NOFILE, soft.min(hard), hard)])
     }
 
     /// [`Env::start_daemon`] under a locked-memory limit of `soft` and `hard`, so a test fixes
@@ -285,6 +287,14 @@ impl Drop for Daemon {
             let _ = child.wait();
         }
     }
+}
+
+/// `want`, or this process's hard limit for `resource` when that is lower. An unprivileged process
+/// can lower a hard limit but never raise it: asking for systemd's 524288 open files on a CI
+/// runner whose hard limit is lower fails the daemon's spawn with EPERM.
+pub fn hard_limit_cap(resource: Resource, want: rlim_t) -> rlim_t {
+    let (_, hard) = getrlimit(resource).expect("getrlimit");
+    want.min(hard)
 }
 
 pub fn wait_exit(child: &mut Child, limit: Duration) -> ExitStatus {

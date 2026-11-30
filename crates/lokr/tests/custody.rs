@@ -33,22 +33,24 @@ fn no_daemon(env: &Env) -> String {
 #[test]
 fn status_reports_memory_not_locked_under_a_finite_memlock_limit() {
     let env = Env::new();
-    let daemon = env.start_daemon_with_memlock(8_388_608, 8_388_608);
+    // 64 KiB, the smallest default any kernel has shipped: lowering a hard limit needs no
+    // privilege, raising one does, so this spawns on any runner.
+    let daemon = env.start_daemon_with_memlock(65_536, 65_536);
     let out = env.lokr(&["status", "--format", "json"], "");
     assert!(out.status.success(), "status: {}", text(&out.stderr));
     let json = text(&out.stdout);
-    assert!(json.contains(r#""memory":{"not-locked":{"limit":8388608}}"#), "{json}");
+    assert!(json.contains(r#""memory":{"not-locked":{"limit":65536}}"#), "{json}");
     let out = env.lokr(&["status", "--format", "yaml"], "");
     assert!(out.status.success(), "status: {}", text(&out.stderr));
     let yaml = text(&out.stdout);
     assert!(
-        yaml.contains("memory: not locked (RLIMIT_MEMLOCK is 8 MiB; see README \"Swap and hibernation\")\n"),
+        yaml.contains("memory: not locked (RLIMIT_MEMLOCK is 64 KiB; see README \"Swap and hibernation\")\n"),
         "{yaml}"
     );
     assert!(daemon.terminate().success());
     let log = fs::read_to_string(env.root().join("data/lokr/logs/lokr-daemon.log")).expect("daemon log");
     assert!(
-        log.contains("memory not locked: the hard RLIMIT_MEMLOCK is 8388608 bytes"),
+        log.contains("memory not locked: the hard RLIMIT_MEMLOCK is 65536 bytes"),
         "{log}"
     );
 }
