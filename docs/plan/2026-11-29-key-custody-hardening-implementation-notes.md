@@ -134,3 +134,24 @@ Measurements, scenario debug build (`target/scenarios`, codec crates at opt-leve
 
 ### Open questions
 - None.
+
+## Phase 5: Scenario, docs, live check
+### Design decisions
+- `crates/lokr/tests/scenarios/26-key-custody.sh`: one daemon with `keys.idle-timeout: 3s` proves the idle drop; it is then restarted with `1h`, so only a signal can drop a key. `SIGUSR1` (sleep) with a checkout edit made before it: waits for the log lines `logind: sleep save done` and `logind: woke up`, asserts `unlocked` is empty, unlocks again, checks in, and `get`s the file to compare the edit byte for byte. `SIGUSR2` (own session lock) drops the key. `SIGHUP` (other uid) is waited on through the daemon log line ending `; ignored`, then the key must still be there. Waiting on the log, not a sleep, keeps the negative case from passing before the daemon has seen the signal.
+- Break-the-code, reverted after each (`logind.rs` diffed clean): with the `freeze()` calls in the sleep path and the `lock_all` in `screen_lock` removed, the scenario fails at `eq sleep dropped every key: want <0>, got <1>`; with only `screen_lock`'s `lock_all` removed it fails at `wait_for the screen lock dropped the key: not true after 20s`.
+- `forget_derived_key` (`crates/lokr-core/src/engine/crypto.rs`) no longer calls `writer.finish()`. sevenz-rust2 0.27 builds its header LZMA encoder in `finish` with `EncoderConfiguration::new(EncoderMethod::LZMA)` and no option reaches it (`set_encrypt_header(false)` still compresses the header), so the 64 MiB dictionary cannot be turned off on that path. The derivation happens when the entry's AES encoder is built in `push_archive_entry`, so the writer is simply dropped unfinished. `cargo test -p lokr-core --test forget` passes, and fails with `the derived key is still cached` when the body is `return Ok(())`.
+- Measurements (release build, one key cached before each `lokr lock`, 10 runs): `lokr lock` median 3 ms with the change (2-3 ms), 17 ms before (16-21 ms). Daemon VmHWM on a fresh daemon: 8372 kB before a `status` request and 9196 kB after, with the change; 8512 kB and 73744 kB before it.
+- README: custody model bullets for sleep, screen lock, lost logind, wiping and the memory lock; limits (root, unlocked session, physical control of a running unlocked machine, boot chain, weak password, in-flight clone); "Swap and hibernation" rewritten to the residuals that remain (tmpfs checkout data, live derived key and password clones under `memory: not locked`); new "Machine hardening" subsection with the `user@.service.d` `LimitMEMLOCK=infinity` drop-in. The heading "Swap and hibernation" is kept because `lokr status` output and tests quote it.
+- `LOCK_LONG` and `plugin/skills/lock/SKILL.md` say the daemon also drops keys on sleep, screen lock and idle timeout. `STATUS_LONG`, `### lokr status`, and the status skill already carried the memory line and the `fix` text from Phases 2 and 4; no change needed.
+
+### Deviations
+- The live check and `otto install` are not run here: they need the author at the keyboard; the orchestrator runs them.
+- `forget_derived_key` drops the writer instead of finishing it, rather than choosing a no-header-compression method: the crate offers none.
+- The drop-in path `/etc/systemd/system/user@.service.d/memlock.conf` and the log-out step come from systemd's documented drop-in mechanism and are not verified on this machine (a root change, not made).
+
+### Tradeoffs
+- Log-line waits in the scenario vs fixed sleeps: log lines, which pin the exact daemon decision; the cost is coupling to three log messages in `logind.rs`.
+- Dropping the writer unfinished vs patching the crate: no vendored code, and the throwaway archive is never read.
+
+### Open questions
+- None.

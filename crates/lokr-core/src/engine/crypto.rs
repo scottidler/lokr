@@ -72,7 +72,9 @@ const FORGET_PASSWORD: &str = "lokr-forget";
 /// private static that nothing zeroes, so after a key is dropped the derived key would outlive it.
 /// Encoding one byte under a throwaway password with a KDF power of 0 derives a key whose
 /// fingerprint differs from every archive key, and the crate writes it over the cached one in
-/// place.
+/// place. The derivation happens when the entry's encoder is built, so the writer is dropped
+/// without `finish`: finishing would build the crate's header LZMA encoder, which cannot be
+/// turned off and allocates a 64 MiB dictionary.
 pub fn forget_derived_key() -> std::io::Result<()> {
     let encode = std::io::Error::other;
     let mut aes = AesEncoderOptions::new(Password::from(FORGET_PASSWORD));
@@ -82,7 +84,6 @@ pub fn forget_derived_key() -> std::io::Result<()> {
     writer
         .push_archive_entry(sevenz_rust2::ArchiveEntry::new_file("x"), Some(&b"x"[..]))
         .map_err(encode)?;
-    writer.finish()?;
     log::debug!("forget_derived_key: the cached derived key was overwritten");
     Ok(())
 }

@@ -396,8 +396,13 @@ Watch behavior:
 - A key is dropped after `keys.idle-timeout` (default `60m`) without use. Any command that uses it, and each watch batch, restarts that clock. The key of an archive with a live checkout is kept until the checkout ends, because its write-back needs it. `lokr lock <archive>` (`lokr lock --all` for every key) drops keys at once, and stopping the daemon drops every key too.
 - A watcher does not hold its key: with no batch for the timeout, the key goes and new files wait unarchived (`waiting for key`) until `lokr unlock`.
 - sevenz-rust2 keeps the last derived AES key in a private static. The daemon overwrites it each time the last operation in flight ends, so no derived key outlives the operation that made it. A repeated command on one archive derives its key again.
+- Sleep: the daemon holds a logind delay inhibitor. On `PrepareForSleep` it saves every live checkout's edits, then drops every key and refuses to cache a new one until the machine wakes. The save has a deadline (logind's `InhibitDelayMaxUSec` minus 5s), and the keys go at the deadline whether or not the save finished. A checkout not saved by then keeps its edits on tmpfs only; `lokr status` shows it with `fix: lokr unlock <archive>`, and with no key at its expiry it is deleted.
+- Screen lock: when logind says your session is locked (`LockedHint`, or a `Lock` signal), the daemon saves every live checkout, then drops every key. Another user's session locking does nothing. After a sleep or a lock, run `lokr unlock <archive>` again.
+- The daemon does not start without logind, and if it loses logind later it saves, drops every key and exits 1, so a restart (`Restart=always`) brings it back watching again.
+- Freed memory is wiped: a global allocator zeroes every heap block before it is freed, so a dropped password or derived key does not linger in freed heap.
+- Memory lock: the daemon calls `mlockall` at startup when the hard `RLIMIT_MEMLOCK` is unlimited, and `lokr status` says `memory: locked`. Under a finite limit it runs and says `memory: not locked` (see Swap and hibernation).
 - The password is never logged. `Debug` output of an unlock or passwd request prints `<redacted>`, and a test checks the log files for the password bytes.
-- Threat model: other local users and stray plaintext. Root, and a debugger attached as you, are out of scope.
+- Threat model: other local users and stray plaintext. Limits that stay: root can read the daemon's memory, and so can anyone who has your unlocked session (a debugger attached as you). Someone with physical control of the machine while it is running and unlocked has the same access you do. Dropping keys on sleep and lock shrinks the window to the time you are at the machine; it does not defend a running, unlocked one. A tampered boot chain and a weak password are out of scope too. An operation still running when keys drop keeps its own copy of the key until it ends; the copy is wiped when freed.
 
 ### Shared archives are not supported
 
@@ -405,14 +410,24 @@ The archive lock lives in your own `$XDG_RUNTIME_DIR`, so it serializes your dae
 
 ### Swap and hibernation: an operator precondition
 
-The daemon zeroes every heap block before it frees it, so a freed copy of a password or derived key does not linger. It calls `mlockall` only when the hard `RLIMIT_MEMLOCK` is unlimited; `lokr status` shows `memory: locked` or `memory: not locked` with the limit. On a stock desktop the hard limit is 8 MiB, so the daemon runs unlocked: it locks only the pages that hold its copy of the password, and a live derived key or cloned password buffer can be paged out mid-operation. Non-dumpable plus a zero core limit keeps them out of core dumps. Nothing else keeps them out of swap.
+Keys leave the daemon before any sleep, hibernation included, and freed copies are zeroed, so what can still reach disk is data in use: checkout files on tmpfs, which swap can page out, and, when memory is not locked, a live derived key or cloned password buffer paged out in the middle of an operation. sevenz-rust2's cipher state is wiped only when it is freed. Non-dumpable plus a zero core limit keeps all of it out of core dumps.
 
-So you must make sure of both of these. lokr cannot check them for you:
+`lokr status` shows `memory: locked` or `memory: not locked` with the limit. On a stock desktop the hard `RLIMIT_MEMLOCK` is 8 MiB, below the daemon's own size, so `mlockall` cannot succeed and the daemon runs `not locked`: it locks only the pages that hold its copy of the password. The residuals above are then live, and swap must stay encrypted. lokr cannot check any of this for you, so make sure of it:
 
 - Swap is encrypted or absent. Swap on a LUKS root passes. zram with no backing device passes.
-- Hibernation is disabled. Check that `/sys/power/disk` shows `[disabled]`.
+- Hibernation is disabled, or its image is on an encrypted device. Check that `/sys/power/disk` shows `[disabled]`.
 
-If either fails, key material can reach unencrypted disk.
+If either fails, key material and checkout plaintext can reach unencrypted disk.
+
+### Machine hardening
+
+These are yours to do; lokr changes none of them:
+
+- Lock memory: a root-owned drop-in, `/etc/systemd/system/user@.service.d/memlock.conf`, holding `[Service]` and `LimitMEMLOCK=infinity`. Then `systemctl daemon-reload`, log out and back in, and `lokr daemon restart`. `lokr status` should then say `memory: locked`. This closes the swap residual above.
+- Encrypted swap, or none (see above).
+- Hibernation off.
+- A screen lock that sets logind's `LockedHint`, and a short auto-lock, since the screen lock is what drops the keys while you are away.
+- A strong archive password: the KDF slows guessing, it does not stop it.
 
 ## Checkout durability boundary
 

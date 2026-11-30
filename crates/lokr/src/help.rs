@@ -151,7 +151,11 @@ shares its password; those other archives keep their keys. `--all` drops every k
 lock` when none is cached). A watcher of a locked archive goes to `waiting for key`, as after a
 daemon restart, and picks up again after the next `lokr unlock` of that archive. A checkout of a
 locked archive is deleted at expiry, edits included, unless the archive is unlocked again first;
-check it in before locking to keep its edits.";
+check it in before locking to keep its edits.
+
+Locking by hand is for when you leave a running session. The daemon also drops every key by
+itself when the machine sleeps and when your screen locks, after saving each checkout's edits,
+and after keys.idle-timeout (default 60m) without use.";
 
 pub const LOCK_EXAMPLES: &str = "\
 Examples:
