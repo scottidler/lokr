@@ -7,6 +7,7 @@ use super::*;
 
 static FORGOTTEN: AtomicUsize = AtomicUsize::new(0);
 static SLOW_FORGOTTEN: AtomicUsize = AtomicUsize::new(0);
+static PANICKY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 fn counted() -> io::Result<()> {
     FORGOTTEN.fetch_add(1, Ordering::SeqCst);
@@ -21,6 +22,14 @@ fn slow() -> io::Result<()> {
 
 fn failing() -> io::Result<()> {
     Err(io::Error::other("boom"))
+}
+
+/// Panics on its first call, as `forget_derived_key` would if getrandom failed; counts after.
+fn panics_once() -> io::Result<()> {
+    if PANICKY_CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+        panic!("injected forget panic");
+    }
+    Ok(())
 }
 
 #[test]
@@ -63,6 +72,21 @@ fn a_failed_forget_is_logged_and_the_count_still_drops() {
     let tracker = Tracker::new(failing);
     drop(tracker.begin("test"));
     assert_eq!(tracker.in_flight(), 0);
+    assert!(tracker.wait_idle(Instant::now()));
+}
+
+/// A forget that panics is caught: the guard still leaves the count, and the next last guard's
+/// forget runs.
+#[test]
+fn a_panicking_forget_does_not_wedge_the_count_and_the_next_forget_runs() {
+    let tracker = Tracker::new(panics_once);
+    let first = tracker.begin("panics");
+    // Caught either way, so a regression shows as the assertions below, not as this test's panic.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(first))).ok();
+    assert_eq!(PANICKY_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(tracker.in_flight(), 0, "the panicking guard leaked its entry");
+    drop(tracker.begin("next"));
+    assert_eq!(PANICKY_CALLS.load(Ordering::SeqCst), 2, "the next forget did not run");
     assert!(tracker.wait_idle(Instant::now()));
 }
 

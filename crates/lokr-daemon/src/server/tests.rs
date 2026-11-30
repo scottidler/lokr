@@ -1263,3 +1263,69 @@ async fn an_unlock_across_a_passwd_that_cached_nothing_does_not_cache_the_old_pa
     drop(store);
     drop(dir);
 }
+
+/// Implementation audit round 3, item 2: a `passwd` whose key idles out mid-rekey, then a
+/// `lock --all` (which marks only the keys it finds, so not this archive), must not cache the new
+/// key after the lock: the lock generation moved since `passwd` began.
+#[tokio::test]
+async fn a_passwd_whose_key_idled_out_before_a_lock_all_caches_no_new_key() {
+    let (dir, real) = scratch();
+    let archive = real.join("box.7z");
+    make_archive(&archive, &["a.txt"]);
+    let runtime_dir = real.join("run");
+    crate::instance::prepare_runtime_dir(&runtime_dir, own_uid()).unwrap();
+    let staged = Hold::new();
+    let hooks = RekeyHooks {
+        after_staged: Some(Box::new({
+            let staged = Arc::clone(&staged);
+            move |_: &std::path::Path| {
+                staged.hook();
+                Ok(())
+            }
+        })),
+        ..RekeyHooks::none()
+    };
+    let d = Arc::new(
+        Daemon::new(
+            KeyStore::default(),
+            own_uid(),
+            Box::new(SoPeerCred),
+            Duration::from_secs(5),
+            runtime_dir,
+            NOT_LOCKED,
+        )
+        .with_rekey_hooks(hooks),
+    );
+    exchange(&d, unlock_request(&archive)).await;
+    let passwd = tokio::spawn({
+        let (d, archive) = (Arc::clone(&d), archive.clone());
+        async move { exchange(&d, passwd_request(&archive, NEW_PW)).await }
+    });
+    staged.wait_reached().await;
+    let idled = lock_keys(&d.keys)
+        .unwrap()
+        .expire_idle(Duration::ZERO, &std::collections::BTreeSet::new());
+    assert_eq!(idled, std::slice::from_ref(&archive), "the key did not idle out");
+    let lock_all = Request::Lock {
+        archive: None,
+        all: true,
+    };
+    assert!(matches!(exchange(&d, lock_all).await, Response::Ok { .. }));
+    assert!(
+        !lock_keys(&d.keys).unwrap().is_locked(&archive),
+        "lock --all marked a keyless archive, so this test no longer covers the gap"
+    );
+    staged.release().await;
+    assert_eq!(
+        passwd.await.unwrap(),
+        Response::Ok {
+            result: OpResult::Rekeyed
+        }
+    );
+    assert!(opens_with(&archive, NEW_PW));
+    assert!(
+        lock_keys(&d.keys).unwrap().key(&archive).unwrap().is_none(),
+        "the new key was cached after lock --all"
+    );
+    drop(dir);
+}

@@ -12,6 +12,9 @@
 //!
 //! Each operation carries a label (its kind and archive, or checkout id), so the sleep path can
 //! name every operation still running when its wait ends ([`in_flight_labels`]).
+//!
+//! A forget that fails or panics is logged at error and the guard still leaves the count, so the
+//! next operation to end last tries again.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -108,10 +111,16 @@ impl Operation {
 impl Drop for Operation {
     fn drop(&mut self) {
         let mut state = self.tracker.state();
-        if state.labels.len() == 1
-            && let Err(e) = (self.tracker.forget)()
-        {
-            log::error!("operation: cannot overwrite the cached derived key: {e}");
+        if state.labels.len() == 1 {
+            // A panic here must not skip the remove below: a leaked entry would keep the count
+            // above 0 for the process's life, so no later guard would ever forget again.
+            match std::panic::catch_unwind(self.tracker.forget) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => log::error!("operation: cannot overwrite the cached derived key: {e}"),
+                Err(_) => log::error!(
+                    "operation: overwriting the cached derived key panicked; the next operation tries again"
+                ),
+            }
         }
         state.labels.remove(&self.id);
         log::trace!("operation: end, {} in flight", state.labels.len());

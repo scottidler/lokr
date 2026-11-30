@@ -7,6 +7,7 @@
 //! live buffer, or statics.
 
 use std::alloc::{GlobalAlloc, Layout};
+use std::mem::MaybeUninit;
 
 use zeroize::Zeroize;
 
@@ -30,10 +31,11 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for WipeOnFree<A> {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: `ptr` was returned by this allocator for `layout`, so it is valid for writes of
-        // `layout.size()` bytes until it is freed. `zeroize` writes volatile and fences, so the
+        // `layout.size()` bytes until it is freed. The bytes may never have been written, so the
+        // slice is of `MaybeUninit<u8>`, never `u8`. `zeroize` writes volatile and fences, so the
         // stores are not removed as dead before the free.
         unsafe {
-            std::slice::from_raw_parts_mut(ptr, layout.size()).zeroize();
+            std::slice::from_raw_parts_mut(ptr.cast::<MaybeUninit<u8>>(), layout.size()).zeroize();
             self.0.dealloc(ptr, layout);
         }
     }

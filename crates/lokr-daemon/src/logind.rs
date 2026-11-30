@@ -19,8 +19,11 @@
 //!   stream). Save, freeze, and [`Watch::run`] returns the error, which shuts the daemon down
 //!   with exit 1; `Restart=always` brings it back once logind answers.
 //!
-//! Every subscription filters on the `org.freedesktop.login1` sender, so only logind's signals
-//! arrive; a spoof could only drop keys anyway.
+//! Senders: a match rule filters broadcasts only, and any client may send a unicast signal to
+//! the daemon's unique name past it. So [`Watch::connect`] resolves logind's unique name
+//! (`GetNameOwner`, after subscribing, so an owner change from then on is a `NameOwnerChanged`,
+//! which is fatal), and [`Watch::run`] drops, at warn, any logind-interface signal from another
+//! sender and any `NameOwnerChanged` not from the bus itself. A spoofed signal does nothing.
 
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -30,6 +33,7 @@ use eyre::{Context, Result, eyre};
 use futures_util::StreamExt;
 use tokio::task::JoinHandle;
 use zbus::message::Type;
+use zbus::names::OwnedUniqueName;
 use zbus::proxy::CacheProperties;
 use zbus::{Connection, MatchRule, Message, MessageStream, OwnedObjectPath, Proxy, fdo};
 
@@ -60,6 +64,8 @@ const WHY: &str = "drop cached keys";
 /// A live subscription to logind with the sleep delay inhibitor held.
 pub struct Watch {
     conn: Connection,
+    /// logind's unique name, resolved at connect: the only sender a logind signal is taken from.
+    logind: OwnedUniqueName,
     manager: Proxy<'static>,
     uid: u32,
     delay_max: Duration,
@@ -112,6 +118,13 @@ impl Watch {
                 .member("Lock"),
         )
         .await?;
+        let logind = fdo::DBusProxy::new(&conn)
+            .await
+            .context("cannot reach the bus driver (org.freedesktop.DBus)")?
+            .get_name_owner(LOGIN1.try_into().context("logind's bus name")?)
+            .await
+            .context("logind (org.freedesktop.login1) has no owner on the system bus")?;
+        log::debug!("logind: org.freedesktop.login1 is {logind}");
         let manager = proxy(&conn, MANAGER_PATH.to_string(), MANAGER_IFACE).await?;
         let usec: u64 = manager
             .get_property("InhibitDelayMaxUSec")
@@ -122,6 +135,7 @@ impl Watch {
         log::info!("logind: watching sleep and screen lock for uid {uid}; sleep delay max {delay_max:?}");
         Ok(Self {
             conn,
+            logind,
             manager,
             uid,
             delay_max,
@@ -144,6 +158,7 @@ impl Watch {
         let lost = loop {
             tokio::select! {
                 next = self.sleeps.next() => match next {
+                    Some(Ok(msg)) if !self.sent_by_logind(&msg) => {}
                     Some(Ok(msg)) => match msg.body().deserialize::<(bool,)>() {
                         Ok((true,)) => {
                             if sleeping.as_ref().is_some_and(|task| !task.is_finished()) {
@@ -178,11 +193,13 @@ impl Watch {
                     None => break eyre!("the logind PrepareForSleep stream ended"),
                 },
                 next = self.hints.next() => match next {
+                    Some(Ok(msg)) if !self.sent_by_logind(&msg) => {}
                     Some(Ok(msg)) => self.on_properties_changed(&msg, &keys, &checkouts),
                     Some(Err(e)) => break eyre!(e).wrap_err("the logind session property stream failed"),
                     None => break eyre!("the logind session property stream ended"),
                 },
                 next = self.locks.next() => match next {
+                    Some(Ok(msg)) if !self.sent_by_logind(&msg) => {}
                     Some(Ok(msg)) => match msg.header().path() {
                         Some(path) => self.spawn_session_check(path.to_string(), "Lock", false, &keys, &checkouts),
                         None => log::warn!("logind: a Session.Lock signal with no path"),
@@ -191,6 +208,7 @@ impl Watch {
                     None => break eyre!("the logind Session.Lock stream ended"),
                 },
                 next = self.owners.next() => match next {
+                    Some(Ok(msg)) if !sent_by(&msg, BUS_NAME) => {}
                     Some(Ok(_)) => break eyre!("org.freedesktop.login1 lost or changed its bus owner (logind stopped or restarted)"),
                     Some(Err(e)) => break eyre!(e).wrap_err("the bus NameOwnerChanged stream failed"),
                     None => break eyre!("the bus NameOwnerChanged stream ended"),
@@ -209,6 +227,12 @@ impl Watch {
             keys.lock().unwrap_or_else(PoisonError::into_inner).freeze();
         }
         Err(lost.wrap_err("lost the connection to logind"))
+    }
+
+    /// Whether `msg` came from logind's unique name; a signal from any other sender is a spoof,
+    /// logged at warn.
+    fn sent_by_logind(&self, msg: &Message) -> bool {
+        sent_by(msg, self.logind.as_str())
     }
 
     /// `PropertiesChanged` on a session: a screen lock when `LockedHint` changed to true, or was
@@ -272,6 +296,23 @@ impl Watch {
             }
         });
     }
+}
+
+/// Whether `msg`'s header sender is `expected`. Logs a mismatch at warn: the bus stamps the
+/// sender, so a mismatch is another client's unicast signal.
+fn sent_by(msg: &Message, expected: &str) -> bool {
+    let header = msg.header();
+    let sender = header.sender().map(|name| name.as_str());
+    if sender == Some(expected) {
+        return true;
+    }
+    log::warn!(
+        "logind: dropped a spoofed {}.{} from {}, not {expected}",
+        header.interface().map_or("?", |iface| iface.as_str()),
+        header.member().map_or("?", |member| member.as_str()),
+        sender.unwrap_or("no sender")
+    );
+    false
 }
 
 /// A screen lock: save every live checkout, then drop every key. No deadline.

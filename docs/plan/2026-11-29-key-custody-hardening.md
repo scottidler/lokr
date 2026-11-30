@@ -227,7 +227,7 @@ Observed on main (branch `lokr` at 4f22911 plus the uncommitted Phase 1 tree, ru
 ### Security
 - Gains: keys absent during sleep, hibernation and screen lock; at most `idle-timeout` after last use otherwise; no derived key once no operation is running; freed buffers zeroed; no swap when the limit allows.
 - Unchanged limits: root, the unlocked session, a tampered boot chain, weak passwords. An operation in flight when keys drop keeps its own `ArchiveKey` clone and cipher state until it ends (on sleep, every operation still running at the end of the wait, D3); the clone is wiped on free. sevenz-rust2's `aes` 0.9 dependency has no `zeroize` feature, so round keys in a live cipher are wiped only when freed from the heap. Stack residue of derived keys in worker threads is not wiped (no portable way); it is overwritten by later calls and covered by `mlockall` where active.
-- Spoofed logind signals: the subscription filters on the `org.freedesktop.login1` owner; a spoof could only drop keys anyway.
+- Spoofed logind signals: a match rule filters broadcasts only, and any local client may send a unicast signal to the daemon. So the daemon resolves logind's unique name at connect (`GetNameOwner`, after subscribing) and drops, at warn, any logind signal from another sender and any `NameOwnerChanged` not from the bus itself. A spoof does nothing (audit round 3).
 
 ### Testing Strategy
 - Unit: allocator, `lock_memory_with`, idle, KeyStore.

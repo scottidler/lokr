@@ -60,10 +60,11 @@ wait_for "the sleep save finished" 20 logged 1 "logind: sleep save done"
 wait_for "the machine woke" 20 logged 1 "logind: woke up"
 eq "sleep dropped every key" 0 "$(unlocked_count)"
 unlock_box
-lkn checkin "$HOME/box.7z" >/dev/null
+# Read the archive before the checkin, so only the sleep save can have written the edit.
 mkdir out
 lkn get -o out "$HOME/box.7z" docs >/dev/null
-cmp -s "$W/fx/plan-v2.txt" out/docs/plan.txt || fail "the edit made before sleep is not in the archive"
+cmp -s "$W/fx/plan-v2.txt" out/docs/plan.txt || fail "the sleep save did not write the edit to the archive"
+lkn checkin "$HOME/box.7z" >/dev/null
 
 step "screen lock of this uid's session (SIGUSR2) drops the key"
 unlock_box

@@ -179,3 +179,44 @@ Measurements, scenario debug build (`target/scenarios`, codec crates at opt-leve
 - `rg -n 'mlockall|global_allocator|PrepareForSleep|LockedHint' ...`: PASS (mlockall 12, global_allocator 2, PrepareForSleep 9, LockedHint 15).
 - `lokr status --format yaml` on the installed daemon: PASS (`memory: not locked (RLIMIT_MEMLOCK is 8 MiB; see README "Swap and hibernation")`).
 - Live screen lock: PASS. Daemon PID 1501132 throughout; before lock `["/home/saidler/Downloads/archive.7z"]`, after `[]`.
+
+## Audit round 3 fold-in (2026-11-29)
+
+Findings from the round 3 implementation audit (`faeb7c2..5fc957a`), items 1-7 and 9. Item 8 (restart the installed daemon so it drops `idle-timeout: 4h`) is the orchestrator's.
+
+### Design decisions
+- Item 1, spoofed unicast signals: `crates/lokr-daemon/src/logind.rs` `Watch::connect` resolves logind's unique name with `GetNameOwner` after subscribing (an owner change from then on is a `NameOwnerChanged`, already fatal), and `Watch::run` drops any `PrepareForSleep`, `PropertiesChanged` or `Session.Lock` whose header sender is not that name, and any `NameOwnerChanged` not sent by `org.freedesktop.DBus`, logged at warn (`logind: dropped a spoofed <iface>.<member> from <sender>, not <expected>`). The bus stamps the sender, so a client cannot forge it.
+- Item 1 tests (`crates/lokr/tests/logind.rs`): `FakeLogind::spoof_to` (`common/logind.rs`) opens a second client on the private bus, finds the daemon's connection by pid (`GetConnectionUnixProcessID`) and sends it a unicast signal. Three tests: a spoofed `PrepareForSleep(false)` in the sleep save window (the sleep still freezes and drops the key), a spoofed `PrepareForSleep(true)` outside a sleep (no sleep starts, the key and inhibitor stay), and a spoofed `NameOwnerChanged` in the save window (the daemon does not exit, the sleep still freezes).
+- Item 2, passwd after a lock: `server.rs` `passwd` reads `KeyStore::generation()` before anything else, and `cache_new_key` refuses the insert when it moved, as well as when the identity is marked. Logged at info, response still `Rekeyed`, as the existing marked case does. Test `server::tests::a_passwd_whose_key_idled_out_before_a_lock_all_caches_no_new_key`: passwd held at `after_staged`, the key idles out (`expire_idle(ZERO, ..)`), `lock --all` (asserted to leave the identity unmarked), resume: no key cached.
+- Item 3: `wipe.rs` zeroizes a `[MaybeUninit<u8>]` slice over the block (zeroize implements it), never `&mut [u8]` over bytes that may be uninitialized.
+- Item 4: `KeyStore::refuse_if_frozen` holds the one sleep refusal message; `insert` and the top of `custody::unlock_with` (before `check_password`) both call it, so an unlock on a frozen store runs no KDF. Test `custody::tests::unlock_on_a_frozen_store_is_refused_before_the_password_check` uses a wrong password: the check would say `wrong password`, the refusal says `the machine is going to sleep`.
+- Item 5: scenario 26 now runs `get` right after the post-sleep unlock and before `checkin`, so only the sleep save can have put the edit in the archive.
+- Item 6: README Machine hardening lists kernel lockdown `confidentiality`, `ptrace_scope=3`, AMD SME and LUKS TPM+PIN, the four the doc's Non-Goals promise.
+- Item 7: README "Checkout durability boundary" now matches `expiry.rs` and README's sleep bullet: with no key at expiry, or a failed write-back, the checkout is deleted, edits included, and the loss is logged; only a failed delete keeps it and retries every 30 seconds. The old sentence (keeps edits, writes them back after the next unlock) predates this build and was wrong about the failed-write-back case too.
+- Item 9: `operation.rs` `Drop for Operation` runs the forget under `std::panic::catch_unwind` and logs a panic at error, so the entry is always removed and the next last guard forgets again. Test `operation::tests::a_panicking_forget_does_not_wedge_the_count_and_the_next_forget_runs` with a forget that panics once.
+- Design doc Security line updated to the new behavior (a spoof does nothing); Status left as Implemented.
+
+### Deviations
+- Item 1, `NameOwnerChanged` half: not a live hole. zbus_names parses `org.freedesktop.DBus` as a unique name (its `UniqueName` grammar special-cases the bus driver), so zbus's local matcher compares the owners rule's sender exactly and already dropped the spoof. The spoofed `NameOwnerChanged` test passes on c506648's `logind.rs`. The explicit sender check is kept as the user asked, as defense that does not depend on that zbus detail. The test bites when both the rule's `.sender(BUS_NAME)` and the explicit check are removed, and passes with the explicit check alone. Because zbus drops the spoof before the daemon sees it, there is no warn line for it: the test waits a fixed 500 ms instead of a log line.
+- Item 1, `PrepareForSleep` half: confirmed real. On c506648's `logind.rs` the spoofed wake test fails with `a key crossed the sleep` and the spoofed sleep test with `a spoofed sleep dropped the key`.
+- Item 2: the refusal fires on any lock since passwd began, including `lokr lock` of another archive, not only a lock that covered this one. Same rule `unlock_with` already applies; the user runs `lokr unlock` with the new password.
+
+### Tradeoffs
+- `catch_unwind` around the forget vs a scope guard that removes the entry during unwind: `catch_unwind`, because a panic escaping `Drop` while the thread is already unwinding aborts the process, and the forget's failure is already a logged, retried condition.
+- Item 2 compares the generation vs adding a mark for idle-expired keys: the generation, the same mechanism the unlock and the probe use; marking idle-expired keys would stop sibling probes the idle design keeps on purpose.
+
+### Open questions
+- None.
+
+### Deferred from audit round 3
+- 10. SIGTERM aborts the logind watcher before the shutdown save, so a sleep landing during a long shutdown save gets no freeze: the process is exiting anyway; worth noting only.
+- 11. `wait_idle` in `sleep_sequence` has no outer timeout and the last guard holds the tracker mutex across the forget: starving tokio's 512-thread blocking pool is not plausible; not a demonstrated bug.
+- 12. Stale `pinned` snapshot in idle `expire_once`: needs the sweep thread descheduled for a full idle-timeout; real only at a 1-3s timeout, and the resolve-to-pin gap is already disclosed (Phase 1 tradeoff 2).
+- 13. `NameOwnerChanged` between subscribe and the `InhibitDelayMaxUSec` read at startup: exit 1 and a restart, which fails closed and self-heals.
+- 14. Session `User`/`LockedHint` read failures only log, so a key survives that lock event: a judgment call (fail closed with `lock_all` on a read error); raise only if it matters to the author.
+- 15. Sleep straggler labels lack checkout ids and archives, and the deadline branch never names unsaved ids before the inhibitor goes: `save_one` logs each NoKey id at error as it settles; partial against D3, low impact.
+
+### Verification
+- `otto ci`: `✅ All CI checks passed!`. `otto scenarios`: `scenarios: 24 passed`.
+- Break checks, each reverted after: item 1 tests on c506648's `logind.rs`: `a_spoofed_wake_in_the_sleep_save_window_does_not_cancel_the_freeze` FAILED, `a_spoofed_prepare_for_sleep_does_not_start_a_sleep` FAILED (`a spoofed sleep dropped the key`); item 2 with the generation check removed: FAILED (`the new key was cached after lock --all`); item 4 with `refuse_if_frozen` removed from `unlock_with`: FAILED (`wrong password for ...one.7z`); item 9 with the forget called without `catch_unwind`: FAILED (`the panicking guard leaked its entry`); item 5 with the sleep `save_live` replaced by an empty result: `FAIL [26-key-custody] the sleep save did not write the edit to the archive`.
+- Item 3: `cargo test -p lokr-daemon --release --lib wipe`: 4 passed.

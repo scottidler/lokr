@@ -1,6 +1,7 @@
 //! Key custody hardening G2 end to end: a real `lokr-daemon` against this env's fake logind
 //! (`common/logind.rs`). Sleep and a screen lock of the user's own session drop every key; another
-//! uid's does not; a lost logind saves, drops keys and exits 1; no logind at startup is fatal.
+//! uid's does not; a lost logind saves, drops keys and exits 1; no logind at startup is fatal;
+//! a unicast signal spoofed by another client on the bus does nothing.
 //! Checkout write-backs and unlocks are held with the `LOKR_TEST_SEAM_HOOK` script (compiled in
 //! through this package's `test-seams` dev-dependency). Every daemon is reaped on drop.
 
@@ -451,5 +452,121 @@ fn after_a_screen_lock_status_shows_the_checkouts_unlock_fix() {
         yaml.contains(&format!("  fix: lokr unlock {}\n", env.shown(&archive))),
         "{yaml}"
     );
+    assert!(daemon.terminate().success());
+}
+
+/// The daemon's process id, as the bus reports it for the daemon's connection.
+fn pid_of(daemon: &Daemon) -> u32 {
+    u32::try_from(daemon.pid().as_raw()).expect("pid")
+}
+
+/// Wait until the daemon logged either line, whichever way it decided.
+fn wait_for_either(env: &Env, what: &str, one: &str, other: &str) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let log_now = log(env);
+        if log_now.contains(one) || log_now.contains(other) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}: {log_now}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A checkout with an edit, its write-back held at the seam, and a real `PrepareForSleep(true)`
+/// whose save reached that write-back: the sleep save window. Returns the daemon and the seam's
+/// resume marker.
+fn in_the_sleep_save_window(env: &Env) -> (Daemon, PathBuf) {
+    make_box(env);
+    let (script, paused, resume) = pausing_seam(env, "write-back", "");
+    let daemon = env.start_daemon_with(&[(SEAM_HOOK_ENV, script.as_os_str())]);
+    assert!(env.logind().wait_sleep_delays_held(1, WAIT));
+    let dir = checkout(env);
+    fs::write(dir.join("a.txt"), b"edit before a spoof").expect("edit");
+    env.logind().prepare_for_sleep(true).expect("PrepareForSleep(true)");
+    wait_until("the sleep save's pause", || paused.exists());
+    assert_eq!(unlocked(env).len(), 1, "the keys went before the save");
+    (daemon, resume)
+}
+
+/// The rest of the sleep after a spoof in its save window: let the save finish; the store freezes
+/// and the inhibitor goes before the delay max, then logind wakes the machine.
+fn finish_the_sleep(env: &Env, resume: &Path) {
+    fs::write(resume, b"").expect("resume");
+    assert!(
+        env.logind().wait_sleep_delays_held(0, env.logind().delay_max()),
+        "the inhibitor was still held at the delay max"
+    );
+    assert!(unlocked(env).is_empty(), "a key crossed the sleep");
+    assert!(log(env).contains("keystore: frozen, 1 keys dropped"), "{}", log(env));
+    env.logind().prepare_for_sleep(false).expect("PrepareForSleep(false)");
+}
+
+/// Audit round 3, item 1: another client's unicast `PrepareForSleep(false)` in the sleep save
+/// window is dropped at warn; the sleep still freezes the store and drops every key.
+#[test]
+fn a_spoofed_wake_in_the_sleep_save_window_does_not_cancel_the_freeze() {
+    let env = Env::new();
+    let (daemon, resume) = in_the_sleep_save_window(&env);
+    env.logind()
+        .spoof_prepare_for_sleep(pid_of(&daemon), false)
+        .expect("spoof PrepareForSleep(false)");
+    wait_for_either(
+        &env,
+        "the daemon's decision on the spoof",
+        "dropped a spoofed org.freedesktop.login1.Manager.PrepareForSleep",
+        "logind: woke up",
+    );
+    finish_the_sleep(&env, &resume);
+    assert!(daemon.terminate().success());
+}
+
+/// Audit round 3, item 1: another client's unicast `PrepareForSleep(true)` is dropped: no sleep
+/// starts, the key stays cached and the inhibitor stays held.
+#[test]
+fn a_spoofed_prepare_for_sleep_does_not_start_a_sleep() {
+    let env = Env::new();
+    let (daemon, archive) = keyed(&env, &[]);
+    env.logind()
+        .spoof_prepare_for_sleep(pid_of(&daemon), true)
+        .expect("spoof PrepareForSleep(true)");
+    wait_for_either(
+        &env,
+        "the daemon's decision on the spoof",
+        "dropped a spoofed org.freedesktop.login1.Manager.PrepareForSleep",
+        "logind: going to sleep",
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(unlocked(&env), [archive], "a spoofed sleep dropped the key");
+    assert_eq!(
+        env.logind().sleep_delays_held(),
+        1,
+        "a spoofed sleep released the inhibitor"
+    );
+    assert!(!log(&env).contains("logind: going to sleep"), "{}", log(&env));
+    assert!(daemon.terminate().success());
+}
+
+/// Audit round 3, item 1: another client's unicast `NameOwnerChanged` saying logind is gone, in
+/// the sleep save window, is dropped: the daemon does not exit, and the sleep still freezes.
+/// zbus already drops it locally (it parses `org.freedesktop.DBus` as a unique name, so the
+/// owners rule's sender is compared exactly), so there is no drop line to wait for: the test
+/// gives a shutdown time to land instead.
+#[test]
+fn a_spoofed_name_owner_changed_in_the_sleep_save_window_does_not_exit() {
+    let env = Env::new();
+    let (mut daemon, resume) = in_the_sleep_save_window(&env);
+    env.logind()
+        .spoof_logind_name_lost(pid_of(&daemon))
+        .expect("spoof NameOwnerChanged");
+    std::thread::sleep(Duration::from_millis(500));
+    finish_the_sleep(&env, &resume);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        daemon.try_wait().is_none(),
+        "a spoofed NameOwnerChanged shut the daemon down: {}",
+        log(&env)
+    );
+    assert!(!log(&env).contains("lost or changed its bus owner"), "{}", log(&env));
     assert!(daemon.terminate().success());
 }

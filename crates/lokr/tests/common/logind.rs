@@ -490,6 +490,54 @@ impl FakeLogind {
             .wrap_err("taking org.freedesktop.login1 again")
     }
 
+    /// From a second client on the private bus, not logind, send the signal `iface.member` on
+    /// `path` straight to the connection of the process `pid` (a unicast signal, which the bus
+    /// routes past every match rule), as any local uid may on the system bus.
+    pub fn spoof_to<B>(&self, pid: u32, path: &str, iface: &str, member: &str, body: &B) -> Result<()>
+    where
+        B: serde::Serialize + zbus::DynamicType,
+    {
+        self.block_on(async {
+            let spoofer = connection::Builder::address(self.address.as_str())
+                .build()
+                .await
+                .wrap_err("connecting the spoofer to the private bus")?;
+            let own = spoofer.unique_name().map(|name| name.to_string());
+            let driver = fdo::DBusProxy::new(&spoofer).await?;
+            let mut target = None;
+            for name in driver.list_names().await? {
+                if !name.starts_with(':') || own.as_deref() == Some(name.as_str()) {
+                    continue;
+                }
+                if driver.get_connection_unix_process_id(name.as_ref()).await? == pid {
+                    target = Some(name.to_string());
+                    break;
+                }
+            }
+            let target = target.ok_or_else(|| eyre!("no connection of process {pid} on the private bus"))?;
+            spoofer
+                .emit_signal(Some(target.as_str()), path, iface, member, body)
+                .await
+                .wrap_err_with(|| format!("spoofing {iface}.{member} to {target}"))
+        })
+    }
+
+    /// [`FakeLogind::spoof_to`] a `Manager.PrepareForSleep(start)`.
+    pub fn spoof_prepare_for_sleep(&self, pid: u32, start: bool) -> Result<()> {
+        self.spoof_to(pid, MANAGER_PATH, MANAGER_IFACE, "PrepareForSleep", &(start,))
+    }
+
+    /// [`FakeLogind::spoof_to`] a bus `NameOwnerChanged` saying logind lost its name.
+    pub fn spoof_logind_name_lost(&self, pid: u32) -> Result<()> {
+        self.spoof_to(
+            pid,
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+            &(LOGIN1, ":1.0", ""),
+        )
+    }
+
     /// Kill the bus, as a dead system bus looks to every client on it.
     pub fn kill_bus(&mut self) {
         stop(&mut self.bus);

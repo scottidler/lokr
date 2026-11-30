@@ -69,6 +69,7 @@ pub(crate) fn unlock_with(
     for attempt in 1..=CHECK_ATTEMPTS {
         let (version, generation) = {
             let store = lock_keys(keys)?;
+            store.refuse_if_frozen(identity)?;
             (store.key_version(identity), store.generation())
         };
         check_password(identity, &key)?;
@@ -484,6 +485,21 @@ mod tests {
         let keys = Mutex::new(KeyStore::with_page_lock(|_| Err(io::Error::other("mlock failed"))));
         let err = unlock(&keys, &archive, PW).unwrap_err();
         assert!(format!("{err:#}").contains("nothing cached"), "{err:#}");
+        assert!(lock_keys(&keys).unwrap().unlocked().is_empty());
+        drop(dir);
+    }
+
+    /// An unlock on a frozen store is refused before the password is checked, so no KDF runs
+    /// and no derived key exists after the freeze: a wrong password gets the sleep refusal, not
+    /// the wrong-password error the check would give.
+    #[test]
+    fn unlock_on_a_frozen_store_is_refused_before_the_password_check() {
+        let (dir, real) = base();
+        let archive = make_archive(&real, "one.7z", PW);
+        let keys = Mutex::new(KeyStore::default());
+        lock_keys(&keys).unwrap().freeze();
+        let err = unlock(&keys, &archive, "not-the-password").unwrap_err();
+        assert!(format!("{err:#}").contains("the machine is going to sleep"), "{err:#}");
         assert!(lock_keys(&keys).unwrap().unlocked().is_empty());
         drop(dir);
     }

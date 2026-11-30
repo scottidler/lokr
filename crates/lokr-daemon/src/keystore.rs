@@ -122,12 +122,7 @@ impl KeyStore {
         if password.is_empty() {
             bail!("an archive password must not be empty");
         }
-        if self.frozen {
-            bail!(
-                "the machine is going to sleep, so no key for {} is cached; run lokr unlock after it wakes",
-                lokr_core::display::shown(&archive)
-            );
-        }
+        self.refuse_if_frozen(&archive)?;
         let secret: SecretBox<[u8]> = SecretBox::new(Box::from(password.as_bytes()));
         (self.page_lock)(secret.expose_secret()).with_context(|| {
             format!(
@@ -277,6 +272,17 @@ impl KeyStore {
     /// Whether [`KeyStore::freeze`] ran and no [`KeyStore::thaw`] since.
     pub fn is_frozen(&self) -> bool {
         self.frozen
+    }
+
+    /// The error a frozen store gives anything that would cache a key for `archive`.
+    pub fn refuse_if_frozen(&self, archive: &Path) -> Result<()> {
+        if self.frozen {
+            bail!(
+                "the machine is going to sleep, so no key for {} is cached; run lokr unlock after it wakes",
+                lokr_core::display::shown(archive)
+            );
+        }
+        Ok(())
     }
 
     /// Whether `lock` marked `archive` and no unlock has cleared it since.

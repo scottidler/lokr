@@ -428,6 +428,10 @@ These are yours to do; lokr changes none of them:
 - Hibernation off.
 - A screen lock that sets logind's `LockedHint`, and a short auto-lock, since the screen lock is what drops the keys while you are away.
 - A strong archive password: the KDF slows guessing, it does not stop it.
+- Kernel lockdown in `confidentiality` mode (`lockdown=confidentiality` on the kernel command line, or Secure Boot with a kernel that enforces it), so root cannot read kernel or process memory through `/dev/mem`, `/proc/kcore` or kprobes.
+- `kernel.yama.ptrace_scope=3` (a `sysctl.d` drop-in), so no process, yours or root's, can attach a debugger to the daemon. It cannot be lowered again without a reboot.
+- AMD SME (Secure Memory Encryption) on in firmware where the CPU has it, so RAM contents are encrypted against a cold-boot read.
+- LUKS unlocked by TPM plus a PIN (`systemd-cryptenroll --tpm2-device=auto --tpm2-with-pin=yes`), so a stolen, powered-off machine does not boot to a disk anyone can read.
 
 ## Checkout durability boundary
 
@@ -436,7 +440,7 @@ An edit in a checkout is safe only after a successful `lokr checkin <archive>` o
 Expiry is not a guarantee either:
 
 - On SIGTERM the daemon writes back edited and new files with the keys it has, then keeps the checkout. systemd can kill a long write at the stop timeout. The unit sets `TimeoutStopSec=5min`, which widens that window and does not close it.
-- A daemon that restarted and was not unlocked has no key. At expiry it unlinks the unchanged files and keeps your edits and the manifest, then writes them back after the next `lokr unlock` of that archive. Any other expiry failure (an unreadable archive, a full disk) keeps the checkout, is logged, and is retried every 30 seconds.
+- With no key cached at expiry (a daemon that restarted and was not unlocked, `lokr lock`, a screen lock or a sleep), or a write-back that fails (an unreadable archive, a full disk), the checkout is deleted anyway, edits included, and the daemon logs how many files were lost. Only a delete that fails keeps the checkout; it is logged and retried every 30 seconds. Run `lokr unlock <archive>` before a checkout expires to keep its edits.
 - If the archive was deleted or moved while checked out, write-back recreates it at the old path holding only the edited and new files.
 
 Run `lokr checkin <archive>` when you are done editing.

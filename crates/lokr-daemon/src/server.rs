@@ -930,6 +930,7 @@ fn ready(daemon: &Daemon, archive: &str) -> Result<Response> {
 /// archive and its old key.
 fn passwd(daemon: &Daemon, archive: &str, new_password: &str) -> Result<Response> {
     let identity = custody::identity_of(archive)?;
+    let generation = lock_keys(&daemon.keys)?.generation();
     check_rekeyable(daemon, &identity)?;
     let new_key = ArchiveKey::new(new_password)?;
     let old_key = match custody::resolve_key(&daemon.keys, &identity)? {
@@ -955,7 +956,8 @@ fn passwd(daemon: &Daemon, archive: &str, new_password: &str) -> Result<Response
         }
         Ok(())
     };
-    let published = |publish: &Publish| -> Result<()> { cache_new_key(daemon, &identity, new_password, publish) };
+    let published =
+        |publish: &Publish| -> Result<()> { cache_new_key(daemon, &identity, new_password, generation, publish) };
     let report = engine::rekey(
         &identity,
         RekeyKeys {
@@ -982,18 +984,27 @@ fn passwd(daemon: &Daemon, archive: &str, new_password: &str) -> Result<Response
 
 /// After `passwd`'s publish, under the archive lock: the new key replaces this archive's key, and
 /// only this archive's. A publish whose durability is not confirmed caches neither key, since
-/// either archive may be the one on disk after a crash. A `lock` that ran during the rekey stands:
-/// the new key is not cached. Whatever the outcome, the identity's key version moves first
+/// either archive may be the one on disk after a crash. A lock of any kind that ran since `passwd`
+/// began stands: the new key is not cached when the lock `generation` moved, as an unlock refuses
+/// (a `lock --all` or a screen lock marks only the keys it found, and this archive's may have
+/// idled out mid-rekey). Whatever the outcome, the identity's key version moves first
 /// ([`KeyStore::rekeyed`]), so an unlock or a probe that checked a password against the old
 /// archive does not cache it.
-fn cache_new_key(daemon: &Daemon, identity: &Path, new_password: &str, publish: &Publish) -> Result<()> {
+fn cache_new_key(
+    daemon: &Daemon,
+    identity: &Path,
+    new_password: &str,
+    generation: u64,
+    publish: &Publish,
+) -> Result<()> {
     let mut store = lock_keys(&daemon.keys)?;
     store.rekeyed(identity);
     match publish {
-        Publish::Published if store.is_locked(identity) => {
+        Publish::Published if store.is_locked(identity) || store.generation() != generation => {
             log::info!(
-                "passwd: {} was locked during the rekey; its new key is not cached",
-                identity.display()
+                "passwd: a lock ran during the rekey of {} (generation {generation} -> {}); its new key is not cached",
+                identity.display(),
+                store.generation()
             );
             Ok(())
         }
