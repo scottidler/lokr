@@ -67,10 +67,20 @@ pub(crate) fn unlock_with(
     log::debug!("unlock: {}", identity.display());
     let key = ArchiveKey::new(password)?;
     for attempt in 1..=CHECK_ATTEMPTS {
-        let version = lock_keys(keys)?.key_version(identity);
+        let (version, generation) = {
+            let store = lock_keys(keys)?;
+            (store.key_version(identity), store.generation())
+        };
         check_password(identity, &key)?;
         before_insert();
         let mut store = lock_keys(keys)?;
+        if store.generation() != generation {
+            bail!(
+                "a lock ran while {} was being unlocked, so its password was not cached; run lokr unlock {} again",
+                shown(identity),
+                shown(identity)
+            );
+        }
         if store.key_version(identity) != version {
             log::info!(
                 "unlock: the key of {} changed during the check (attempt {attempt}); checking again",

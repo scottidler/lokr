@@ -10,10 +10,12 @@ pub mod custody;
 pub mod destination;
 pub mod get;
 pub mod harden;
+pub mod idle;
 pub mod instance;
 pub mod keystore;
 pub mod merge;
 pub mod mv;
+pub mod operation;
 pub mod peer;
 pub mod remove;
 pub mod seams;
@@ -60,11 +62,12 @@ pub fn run(config: &Config) -> Result<()> {
     let runtime_dir = runtime_dir
         .canonicalize()
         .with_context(|| format!("cannot resolve {}", runtime_dir.display()))?;
+    let clock = seams::clock_for_daemon();
     let checkouts = Checkouts::new(
         runtime_dir.join(CHECKOUTS_DIR),
         runtime_dir.clone(),
         uid,
-        seams::clock_for_daemon(),
+        Arc::clone(&clock),
         config.checkout.default_duration,
     )
     .with_seams(seams::checkout_seams_for_daemon());
@@ -73,7 +76,7 @@ pub fn run(config: &Config) -> Result<()> {
     let cleared = merge::clear_stale_staging(&runtime_dir, uid)?;
     log::info!("run: {cleared} stale merge staging entries removed");
     let daemon = Daemon::new(
-        KeyStore::default(),
+        KeyStore::default().with_clock(clock),
         uid,
         Box::new(SoPeerCred),
         IO_TIMEOUT,
@@ -101,6 +104,11 @@ pub fn run(config: &Config) -> Result<()> {
             Arc::clone(daemon.keys()),
             Arc::clone(daemon.checkouts()),
         ));
+        let idle = tokio::spawn(idle::run(
+            Arc::clone(daemon.keys()),
+            Arc::clone(daemon.checkouts()),
+            config.keys.idle_timeout,
+        ));
         let listener = tokio::net::UnixListener::from_std(listener).context("cannot register the socket")?;
         let mut term = signal(SignalKind::terminate()).context("cannot install the SIGTERM handler")?;
         let mut int = signal(SignalKind::interrupt()).context("cannot install the SIGINT handler")?;
@@ -112,6 +120,7 @@ pub fn run(config: &Config) -> Result<()> {
         };
         let served = server::serve(Arc::clone(&daemon), listener, shutdown).await;
         scheduler.abort();
+        idle.abort();
         let watchers = Arc::clone(daemon.watchers());
         if let Err(e) = tokio::task::spawn_blocking(move || watchers.shutdown()).await {
             log::error!("run: stopping the watchers failed: {e}");

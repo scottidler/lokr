@@ -18,6 +18,7 @@ use crate::add::{self, AddOutcome};
 use crate::custody::{self, KeyResolution};
 use crate::instance::prepare_lock_dir;
 use crate::keystore::KeyStore;
+use crate::operation::Operation;
 use crate::seams::{AddSeams, WatchSeams};
 
 pub(super) enum Msg {
@@ -259,6 +260,10 @@ impl Worker {
 
     /// Archive one ready batch with one `add`, or hold it until the archive is unlocked.
     pub(super) fn archive_batch(&mut self, batch: BTreeSet<PathBuf>) {
+        Operation::run(|| self.archive_batch_in_operation(batch));
+    }
+
+    fn archive_batch_in_operation(&mut self, batch: BTreeSet<PathBuf>) {
         let archive = self.spec.archive.clone();
         let resolved = custody::resolve_key(&self.keys, &archive);
         let version = self.key_version();

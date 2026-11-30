@@ -17,16 +17,28 @@
 //! and caches the password only if it is unchanged, so a password checked against the archive
 //! `passwd` replaced is never cached over the new key. A watcher holding a failed batch retries
 //! it once the version moves.
+//!
+//! Each key also carries the time of its last use: the unlock that cached it, or a [`KeyStore::key`]
+//! read by an operation. [`KeyStore::expire_idle`] drops every key unused for the idle timeout,
+//! except the keys of archives a live checkout still needs for its write-back.
+//!
+//! A drop does not touch sevenz-rust2's cached derived key: any operation still running would
+//! store it again. The [`crate::operation::Operation`] guard overwrites it when the last
+//! operation ends.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use eyre::{Context, Result, bail, eyre};
 use lokr_core::engine::ArchiveKey;
 use secrecy::{ExposeSecret, SecretBox};
 use zeroize::Zeroizing;
+
+use crate::checkout::clock::{Clock, SystemClock};
 
 /// Lock the pages under `bytes` into RAM.
 pub type PageLock = fn(&[u8]) -> io::Result<()>;
@@ -39,8 +51,14 @@ pub fn region_page_lock(bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// One cached password and when it was last used.
+struct Cached {
+    secret: SecretBox<[u8]>,
+    last_used: SystemTime,
+}
+
 pub struct KeyStore {
-    keys: BTreeMap<PathBuf, SecretBox<[u8]>>,
+    keys: BTreeMap<PathBuf, Cached>,
     /// Identities `lock` marked: never probed, cleared only by an unlock.
     locked: BTreeSet<PathBuf>,
     /// Bumped by every `lock`.
@@ -49,6 +67,7 @@ pub struct KeyStore {
     /// never changed reads 0.
     versions: BTreeMap<PathBuf, u64>,
     page_lock: PageLock,
+    clock: Arc<dyn Clock>,
 }
 
 impl Default for KeyStore {
@@ -77,7 +96,14 @@ impl KeyStore {
             generation: 0,
             versions: BTreeMap::new(),
             page_lock,
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// The clock last-use times and idle expiry read.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Cache `password` for the archive identity `archive`, replacing any previous key. If the
@@ -95,7 +121,8 @@ impl KeyStore {
         })?;
         log::debug!("keystore: cached a key for {}", archive.display());
         self.bump_version(&archive);
-        self.keys.insert(archive, secret);
+        let last_used = self.clock.now();
+        self.keys.insert(archive, Cached { secret, last_used });
         Ok(())
     }
 
@@ -120,9 +147,40 @@ impl KeyStore {
         *version = version.wrapping_add(1);
     }
 
-    /// The engine key for `archive`, if one is cached.
-    pub fn key(&self, archive: &Path) -> Result<Option<ArchiveKey>> {
-        self.keys.get(archive).map(secret_to_key).transpose()
+    /// The engine key for `archive`, if one is cached. A read is a use: it restarts the key's idle
+    /// clock.
+    pub fn key(&mut self, archive: &Path) -> Result<Option<ArchiveKey>> {
+        let now = self.clock.now();
+        let Some(cached) = self.keys.get_mut(archive) else {
+            return Ok(None);
+        };
+        cached.last_used = now;
+        secret_to_key(&cached.secret).map(Some)
+    }
+
+    /// Drop every key unused for `idle_timeout`, except those of the archives in `pinned` (the
+    /// archives of live checkouts). A clock that went backwards counts as no idle time. Returns
+    /// the dropped identities, sorted. No lock mark is set: a sibling with the same password may
+    /// open the archive again by probing.
+    pub fn expire_idle(&mut self, idle_timeout: Duration, pinned: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+        let now = self.clock.now();
+        let idle: Vec<PathBuf> = self
+            .keys
+            .iter()
+            .filter(|(archive, cached)| {
+                !pinned.contains(*archive)
+                    && now.duration_since(cached.last_used).unwrap_or(Duration::ZERO) >= idle_timeout
+            })
+            .map(|(archive, _)| archive.clone())
+            .collect();
+        for archive in &idle {
+            self.keys.remove(archive);
+            self.bump_version(archive);
+        }
+        if !idle.is_empty() {
+            log::debug!("keystore: {} keys idle for {idle_timeout:?} dropped", idle.len());
+        }
+        idle
     }
 
     /// Whether a key is cached for `archive`. Reads no key material.
@@ -200,8 +258,8 @@ impl KeyStore {
     /// One copy of each distinct cached password, for probing an archive with no key.
     pub fn distinct_passwords(&self) -> Result<Vec<Zeroizing<String>>> {
         let mut distinct: Vec<&[u8]> = Vec::new();
-        for secret in self.keys.values() {
-            let bytes = secret.expose_secret();
+        for cached in self.keys.values() {
+            let bytes = cached.secret.expose_secret();
             if !distinct.contains(&bytes) {
                 distinct.push(bytes);
             }

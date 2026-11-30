@@ -56,7 +56,22 @@ fn config_name_is_pinned_to_lokr() {
 fn default_is_one_hour_and_no_watchers() {
     let config = Config::default();
     assert_eq!(config.checkout.default_duration, Duration::from_secs(3600));
+    assert_eq!(config.keys.idle_timeout, Duration::from_secs(3600));
     assert!(config.watch.is_empty());
+}
+
+#[test]
+fn idle_timeout_is_read_and_zero_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("c.yml");
+    fs::write(&file, "keys:\n  idle-timeout: 15m\n").unwrap();
+    let config = Config::load(Some(&file)).unwrap();
+    assert_eq!(config.keys.idle_timeout, Duration::from_secs(15 * 60));
+    fs::write(&file, "keys:\n  idle-timeout: 0s\n").unwrap();
+    let err = Config::load(Some(&file)).unwrap_err();
+    assert!(format!("{err:#}").contains("must be longer than 0s"), "{err:#}");
+    fs::write(&file, "keys:\n  idle-timeout: never\n").unwrap();
+    assert!(Config::load(Some(&file)).is_err());
 }
 
 #[test]
@@ -64,6 +79,7 @@ fn example_config_parses() {
     let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../../lokr.example.yml");
     let config = Config::load(Some(&PathBuf::from(example))).unwrap();
     assert_eq!(config.checkout.default_duration, Duration::from_secs(3600));
+    assert_eq!(config.keys.idle_timeout, Duration::from_secs(3600));
     assert_eq!(config.watch.len(), 1);
     assert_eq!(config.watch[0].patterns, vec!["*.pdf".to_string()]);
     assert_eq!(config.watch[0].archive, "statements.7z");

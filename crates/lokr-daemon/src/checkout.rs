@@ -133,6 +133,31 @@ struct State {
     live: BTreeMap<String, Tracked>,
     /// Checkouts finished during this daemon's life, with their archive.
     finished: BTreeMap<String, PathBuf>,
+    /// Archives whose checkout resolved its key and has not registered yet (or failed), with how
+    /// many: a long extract keeps its key past the idle timeout.
+    starting: BTreeMap<PathBuf, usize>,
+}
+
+/// Holds an archive in [`State::starting`] while a checkout of it extracts.
+struct Starting<'a> {
+    checkouts: &'a Checkouts,
+    archive: PathBuf,
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .checkouts
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = state.starting.get_mut(&self.archive) {
+            *count -= 1;
+            if *count == 0 {
+                state.starting.remove(&self.archive);
+            }
+        }
+    }
 }
 
 /// Test-only failure injection for checkouts. Production passes [`CheckoutSeams::none`].
@@ -262,10 +287,18 @@ impl Checkouts {
     ///
     /// The archive lock is held from before an extract until the checkout is registered, and a
     /// deadline counts from when the lock is held, so time spent waiting behind another write is
-    /// not taken from the checkout.
+    /// not taken from the checkout. The archive's key is pinned against idle expiry from entry
+    /// until this returns ([`Checkouts::live_archives`]).
     pub fn checkout(&self, archive: &Path, key: &ArchiveKey, duration: Duration) -> Result<Manifest> {
         log::debug!("checkout: {} for {duration:?}", archive.display());
         deadline(self.clock.now(), duration)?;
+        let starting = self.start(archive)?;
+        let created = self.checkout_pinned(archive, key, duration);
+        drop(starting);
+        created
+    }
+
+    fn checkout_pinned(&self, archive: &Path, key: &ArchiveKey, duration: Duration) -> Result<Manifest> {
         self.ensure_root()?;
         let locks = self.locks()?;
         let mut round = 0u64;
@@ -288,6 +321,15 @@ impl Checkouts {
                 None => log::debug!("checkout: round {round} handed out nothing; searching again"),
             }
         }
+    }
+
+    /// Pin `archive`'s key against idle expiry until the returned guard drops.
+    fn start(&self, archive: &Path) -> Result<Starting<'_>> {
+        *self.state()?.starting.entry(archive.to_path_buf()).or_insert(0) += 1;
+        Ok(Starting {
+            checkouts: self,
+            archive: archive.to_path_buf(),
+        })
     }
 
     /// Under the archive lock with no op lock held: reuse a live checkout whose op lock is free at
@@ -834,6 +876,18 @@ impl Checkouts {
             manifest.archive.display()
         );
         Ok(lost)
+    }
+
+    /// The archive identities with a live or starting checkout: the keys idle expiry must keep
+    /// for their write-back (live) or their extract (starting).
+    pub fn live_archives(&self) -> Result<BTreeSet<PathBuf>> {
+        let state = self.state()?;
+        Ok(state
+            .live
+            .values()
+            .map(|t| t.manifest.archive.clone())
+            .chain(state.starting.keys().cloned())
+            .collect())
     }
 
     /// Ids of every live checkout.

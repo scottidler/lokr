@@ -59,7 +59,27 @@ pub fn expand_home(path: &Path) -> Result<PathBuf> {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
     pub checkout: CheckoutConfig,
+    pub keys: KeysConfig,
     pub watch: Vec<WatchConfig>,
+}
+
+/// The default of [`KeysConfig::idle_timeout`].
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct KeysConfig {
+    /// How long the daemon keeps a key after its last use. Never zero.
+    #[serde(deserialize_with = "nonzero_humantime_duration")]
+    pub idle_timeout: Duration,
+}
+
+impl Default for KeysConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -90,6 +110,14 @@ pub struct WatchConfig {
 fn humantime_duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
     let text = String::deserialize(deserializer)?;
     humantime::parse_duration(&text).map_err(serde::de::Error::custom)
+}
+
+fn nonzero_humantime_duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+    let duration = humantime_duration(deserializer)?;
+    if duration.is_zero() {
+        return Err(serde::de::Error::custom("must be longer than 0s"));
+    }
+    Ok(duration)
 }
 
 impl Config {

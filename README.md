@@ -221,7 +221,7 @@ lokr mv box.7z photos/sub/x.jpg photos/
 
 ### lokr unlock
 
-Hands the daemon a key without doing an operation. This is how a watch archive gets its key. It also works for an archive that does not exist yet: the key is cached and used when the archive is created. A missing archive prints `unlocked <archive> (new: the first add creates it with this password)`, and `--password-stdin` reads its password twice (two lines that must match).
+Hands the daemon a key without doing an operation. This is how a watch archive gets its key. It also works for an archive that does not exist yet: the key is cached and used when the archive is created. The daemon drops the key after `keys.idle-timeout` (default `60m`) without use; see the custody model. A missing archive prints `unlocked <archive> (new: the first add creates it with this password)`, and `--password-stdin` reads its password twice (two lines that must match).
 
 ```bash example
 lokr unlock fresh.7z
@@ -390,7 +390,9 @@ Watch behavior:
 - The daemon is non-dumpable (`PR_SET_DUMPABLE 0`) and sets `RLIMIT_CORE` to 0. If either call fails, it exits 1.
 - Only one daemon runs per user: it takes an exclusive lock on `daemon.lock` first.
 - On a cache miss for an archive, the daemon tries its cached keys against the archive header before it asks you. A match is cached for that archive. Otherwise you are prompted once. A wrong password is an error, not a retry loop.
-- The key lives until the daemon exits or you run `lokr lock <archive>` (`lokr lock --all` for every key). There is no idle timeout. Stopping the daemon drops every key too.
+- A key is dropped after `keys.idle-timeout` (default `60m`) without use. Any command that uses it, and each watch batch, restarts that clock. The key of an archive with a live checkout is kept until the checkout ends, because its write-back needs it. `lokr lock <archive>` (`lokr lock --all` for every key) drops keys at once, and stopping the daemon drops every key too.
+- A watcher does not hold its key: with no batch for the timeout, the key goes and new files wait unarchived (`waiting for key`) until `lokr unlock`.
+- sevenz-rust2 keeps the last derived AES key in a private static. The daemon overwrites it each time the last operation in flight ends, so no derived key outlives the operation that made it. A repeated command on one archive derives its key again.
 - The password is never logged. `Debug` output of an unlock or passwd request prints `<redacted>`, and a test checks the log files for the password bytes.
 - Threat model: other local users and stray plaintext. Root, and a debugger attached as you, are out of scope.
 

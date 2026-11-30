@@ -65,6 +65,28 @@ impl WriteCrypto {
     }
 }
 
+/// The throwaway password [`forget_derived_key`] derives a key from.
+const FORGET_PASSWORD: &str = "lokr-forget";
+
+/// Overwrite sevenz-rust2's cache of the last derived AES key. The crate keeps that key in a
+/// private static that nothing zeroes, so after a key is dropped the derived key would outlive it.
+/// Encoding one byte under a throwaway password with a KDF power of 0 derives a key whose
+/// fingerprint differs from every archive key, and the crate writes it over the cached one in
+/// place.
+pub fn forget_derived_key() -> std::io::Result<()> {
+    let encode = std::io::Error::other;
+    let mut aes = AesEncoderOptions::new(Password::from(FORGET_PASSWORD));
+    aes.num_cycles_power = 0;
+    let mut writer = sevenz_rust2::ArchiveWriter::new(std::io::Cursor::new(Vec::new())).map_err(encode)?;
+    writer.set_content_methods(vec![aes.into(), EncoderConfiguration::new(EncoderMethod::COPY)]);
+    writer
+        .push_archive_entry(sevenz_rust2::ArchiveEntry::new_file("x"), Some(&b"x"[..]))
+        .map_err(encode)?;
+    writer.finish()?;
+    log::debug!("forget_derived_key: the cached derived key was overwritten");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

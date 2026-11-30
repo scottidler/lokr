@@ -113,7 +113,10 @@ Hand the daemon the password for an archive without doing an operation.
 
 This is how a watch archive gets its key. It also works for an archive that does not exist yet:
 the key is cached and used when the first add creates it, and the output says so. A new archive
-reads its password twice; with --password-stdin that is two lines that must match.";
+reads its password twice; with --password-stdin that is two lines that must match.
+
+The daemon drops the key after keys.idle-timeout (default 60m) without use, or at once on
+lokr lock.";
 
 pub const UNLOCK_EXAMPLES: &str = "\
 Examples:

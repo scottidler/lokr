@@ -40,6 +40,7 @@ use crate::destination::check_archive_destination;
 use crate::get::{Watched, check_unwatched};
 use crate::keystore::KeyStore;
 use crate::mv::{self, MoveOperands};
+use crate::operation::Operation;
 use crate::peer::PeerCredentials;
 use crate::remove::{NAME_PREVIEW_BYTES, list_preview, preview};
 use crate::seams::AddSeams;
@@ -980,7 +981,7 @@ async fn on_worker(
     work: impl FnOnce(&Daemon) -> Result<Response> + Send + 'static,
 ) -> Result<Response> {
     let daemon = Arc::clone(daemon);
-    tokio::task::spawn_blocking(move || work(&daemon))
+    tokio::task::spawn_blocking(move || Operation::run(|| work(&daemon)))
         .await
         .map_err(|e| eyre!("worker failed: {e}"))?
 }

@@ -13,6 +13,7 @@ use eyre::Result;
 use super::{Attempt, Checkouts, ERROR_RETRY, SettleMode, Settled};
 use crate::custody::{self, KeyResolution};
 use crate::keystore::KeyStore;
+use crate::operation::Operation;
 
 /// The longest the scheduler sleeps while checkouts exist.
 pub const TICK: Duration = Duration::from_secs(1);
@@ -53,6 +54,10 @@ pub async fn run_scheduler(keys: Arc<Mutex<KeyStore>>, checkouts: Arc<Checkouts>
 /// No plaintext outlives its expiry. Expiry never prunes ([`SettleMode::Finish`]): what the
 /// checkout lost stays in the archive. A discard that fails is retried after [`ERROR_RETRY`].
 pub fn expire(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) {
+    Operation::run(|| expire_in_operation(keys, checkouts, id));
+}
+
+fn expire_in_operation(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) {
     let attempt = match expire_once(keys, checkouts, id) {
         Ok(()) => Attempt::Done,
         Err(e) => {
@@ -109,6 +114,10 @@ fn expire_once(keys: &Mutex<KeyStore>, checkouts: &Checkouts, id: &str) -> Resul
 /// SIGTERM: write back each checkout's edited and new files with the keys in hand, and keep the
 /// checkout. Never prunes ([`SettleMode::SaveOnly`]). Best effort: a checkout whose key is not cached keeps its edits on tmpfs only.
 pub fn save_on_shutdown(keys: &Mutex<KeyStore>, checkouts: &Checkouts) {
+    Operation::run(|| save_in_operation(keys, checkouts));
+}
+
+fn save_in_operation(keys: &Mutex<KeyStore>, checkouts: &Checkouts) {
     let ids = match checkouts.live_ids() {
         Ok(ids) => ids,
         Err(e) => {

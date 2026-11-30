@@ -25,7 +25,7 @@ mod write;
 mod write_back;
 
 pub use add::{AddAction, AddReport, AddedItem, ClashRule, add, add_and_then};
-pub use crypto::{ArchiveKey, KDF_NUM_CYCLES_POWER};
+pub use crypto::{ArchiveKey, KDF_NUM_CYCLES_POWER, forget_derived_key};
 pub use error::{EngineError, PolicyViolation, SpecProblem};
 pub use extract::{Extracted, extract};
 pub use get::{GetReport, Placement, get};

@@ -1111,6 +1111,41 @@ async fn an_unlock_that_checked_the_old_password_before_passwd_does_not_cache_it
     drop(dir);
 }
 
+/// An `unlock` that checked its password before a `lokr lock --all` ran must not cache it after:
+/// the lock was ordered after the check began, so the key stays dropped.
+#[tokio::test]
+async fn an_unlock_paused_across_lock_all_is_refused_and_caches_nothing() {
+    let (dir, real) = scratch();
+    let archive = real.join("box.7z");
+    make_archive(&archive, &["a.txt"]);
+    let d = daemon_in(&real);
+
+    let hold = Hold::new();
+    let unlocking = {
+        let (keys, archive, hold) = (Arc::clone(&d.keys), archive.clone(), Arc::clone(&hold));
+        std::thread::spawn(move || custody::unlock_with(&keys, &archive, PW, &|| hold.hook()))
+    };
+    hold.wait_reached().await;
+    let lock_all = Request::Lock {
+        archive: None,
+        all: true,
+    };
+    assert!(matches!(exchange(&d, lock_all).await, Response::Ok { .. }));
+    hold.release().await;
+    let unlocked = tokio::task::spawn_blocking(move || unlocking.join().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        unlocked.is_err(),
+        "the unlock overtaken by lock --all succeeded: {unlocked:?}"
+    );
+    assert!(
+        lock_keys(&d.keys).unwrap().key(&archive).unwrap().is_none(),
+        "a key is cached"
+    );
+    drop(dir);
+}
+
 /// Staff-engineer audit, P1 (Phase 8): a probe that opened the archive with a sibling's key
 /// before `passwd` published must not cache that key after `passwd` cached the new one. It
 /// resolves again and returns the new key.
@@ -1212,7 +1247,7 @@ async fn an_unlock_across_a_passwd_that_cached_nothing_does_not_cache_the_old_pa
         .await
         .unwrap();
     assert!(unlocked.is_err(), "the stale unlock succeeded: {unlocked:?}");
-    let store = lock_keys(&d.keys).unwrap();
+    let mut store = lock_keys(&d.keys).unwrap();
     assert!(store.key(&archive).unwrap().is_none(), "a key is cached");
     assert!(store.is_locked(&archive), "the lock mark was cleared");
     drop(store);
