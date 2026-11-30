@@ -155,3 +155,27 @@ Measurements, scenario debug build (`target/scenarios`, codec crates at opt-leve
 
 ### Open questions
 - None.
+
+## Orchestrator: live check and acceptance criteria (2026-11-29)
+
+### Design decisions
+- Live trace captured with `gdbus monitor --system --dest org.freedesktop.login1`: `busctl monitor --system` needs root (`BecomeMonitor failed: Access denied`). gdbus subscribes to broadcast signals with a match rule, as the daemon does, so it sees the same signals.
+- Captured on GNOME 50.1, session `_33`: lock -> `PropertiesChanged ('org.freedesktop.login1.Session', {'LockedHint': <true>}, @as [])`; no `Session.Lock` signal; unlock -> `Session.Unlock ()` then `LockedHint: <false>`. This matches the fake's changed-property form (Phase 3). No fix forward needed (D7, D10).
+- Daemon log: `logind: screen lock (LockedHint on /org/freedesktop/login1/session/_33); saving checkouts, then dropping every key`, `save_live (screen lock): 0 checkouts`, `logind: screen lock dropped 1 keys`.
+- `idle-timeout: 4h` was set for the check, then `~/.config/lokr/lokr.yml` was restored to its prior content (default 60m).
+
+### Deviations
+- `busctl monitor` -> `gdbus monitor` for the trace (root required; see above).
+
+### Tradeoffs
+- None.
+
+### Open questions
+- None.
+
+### Acceptance criteria
+- `otto ci` and `otto scenarios` (incl. `26-key-custody.sh`): PASS (Phase 5: `✅ All CI checks passed!`, `scenarios: 24 passed`).
+- `cargo test -p lokr-core --test forget`, and fails with forget a no-op: PASS (Phase 5).
+- `rg -n 'mlockall|global_allocator|PrepareForSleep|LockedHint' ...`: PASS (mlockall 12, global_allocator 2, PrepareForSleep 9, LockedHint 15).
+- `lokr status --format yaml` on the installed daemon: PASS (`memory: not locked (RLIMIT_MEMLOCK is 8 MiB; see README "Swap and hibernation")`).
+- Live screen lock: PASS. Daemon PID 1501132 throughout; before lock `["/home/saidler/Downloads/archive.7z"]`, after `[]`.
