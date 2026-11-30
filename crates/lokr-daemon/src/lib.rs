@@ -22,6 +22,7 @@ pub mod seams;
 pub mod select;
 pub mod server;
 pub mod watch;
+pub mod wipe;
 
 use std::sync::Arc;
 
@@ -39,15 +40,17 @@ use crate::seams::{AddSeams, WatchSeams};
 use crate::server::{CHECKOUTS_DIR, Daemon};
 use crate::watch::{WatchContext, Watchers};
 
-/// Run the daemon until SIGTERM or SIGINT. Order matters: harden before anything else, then the
-/// runtime dir, then the single-instance lock, and only then touch the checkouts, the watchers and
-/// the socket. The watchers start before the socket is bound, so once a client can connect, every
-/// watch is registered and its startup scan done. On SIGTERM or SIGINT the expiry scheduler stops,
-/// the watchers stop (a batch in progress finishes), each checkout's edits are written back with
-/// the keys in hand (best effort; the checkouts stay), and the socket is removed.
+/// Run the daemon until SIGTERM or SIGINT. Order matters: harden and lock memory before anything
+/// else, then the runtime dir, then the single-instance lock, and only then touch the checkouts,
+/// the watchers and the socket. The watchers start before the socket is bound, so once a client
+/// can connect, every watch is registered and its startup scan done. On SIGTERM or SIGINT the
+/// expiry scheduler stops, the watchers stop (a batch in progress finishes), each checkout's edits
+/// are written back with the keys in hand (best effort; the checkouts stay), and the socket is
+/// removed.
 pub fn run(config: &Config) -> Result<()> {
     log::debug!("run: {} watch entries", config.watch.len());
     harden::harden()?;
+    let memory = harden::lock_memory()?;
     let runtime_dir = lokr_core::runtime::runtime_dir()?;
     lokr_core::runtime::check_socket_len(&runtime_dir)?;
     let uid = nix::unistd::getuid().as_raw();
@@ -81,6 +84,7 @@ pub fn run(config: &Config) -> Result<()> {
         Box::new(SoPeerCred),
         IO_TIMEOUT,
         runtime_dir.clone(),
+        memory,
     )
     .with_add_seams(AddSeams::for_daemon())
     .with_checkouts(checkouts);

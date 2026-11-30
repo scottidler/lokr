@@ -25,6 +25,9 @@ use tempfile::TempDir;
 
 pub const STARTUP: Duration = Duration::from_secs(20);
 
+/// A resource limit set in a spawned daemon before exec: `(resource, soft, hard)`.
+type Limit = (Resource, rlim_t, rlim_t);
+
 pub struct Env {
     dir: TempDir,
 }
@@ -99,17 +102,12 @@ impl Env {
 
     /// Spawn `lokr-daemon` with extra environment, e.g. a test seam.
     pub fn spawn_daemon_process_with(&self, envs: &[(&str, &OsStr)]) -> Child {
-        self.spawn_daemon_process_custom(envs, &[], None)
+        self.spawn_daemon_process_custom(envs, &[], &[])
     }
 
-    /// Spawn `lokr-daemon` with extra environment, with the variables in `removed` unset, and,
-    /// when `nofile` is `(soft, hard)`, with that `RLIMIT_NOFILE` set in the child before exec.
-    fn spawn_daemon_process_custom(
-        &self,
-        envs: &[(&str, &OsStr)],
-        removed: &[&str],
-        nofile: Option<(rlim_t, rlim_t)>,
-    ) -> Child {
+    /// Spawn `lokr-daemon` with extra environment, with the variables in `removed` unset, and
+    /// with each `(resource, soft, hard)` in `limits` set in the child before exec.
+    fn spawn_daemon_process_custom(&self, envs: &[(&str, &OsStr)], removed: &[&str], limits: &[Limit]) -> Child {
         let stderr = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -119,11 +117,11 @@ impl Env {
         for name in removed {
             command.env_remove(name);
         }
-        if let Some((soft, hard)) = nofile {
+        for &(resource, soft, hard) in limits {
             // SAFETY: the closure runs in the forked child before exec and calls only setrlimit(2),
             // which is async-signal-safe; it touches no lock and allocates nothing.
             unsafe {
-                command.pre_exec(move || setrlimit(Resource::RLIMIT_NOFILE, soft, hard).map_err(std::io::Error::from));
+                command.pre_exec(move || setrlimit(resource, soft, hard).map_err(std::io::Error::from));
             }
         }
         command
@@ -142,28 +140,29 @@ impl Env {
 
     /// [`Env::start_daemon`] with extra environment for the daemon.
     pub fn start_daemon_with(&self, envs: &[(&str, &OsStr)]) -> Daemon {
-        self.start_daemon_custom(envs, &[], None)
+        self.start_daemon_custom(envs, &[], &[])
     }
 
     /// [`Env::start_daemon`] with `RUST_LOG` unset, as the systemd unit runs it.
     pub fn start_daemon_without_log_filter(&self) -> Daemon {
-        self.start_daemon_custom(&[], &["RUST_LOG"], None)
+        self.start_daemon_custom(&[], &["RUST_LOG"], &[])
     }
 
     /// [`Env::start_daemon`] under an open-file limit of `soft` and `hard`, e.g. the systemd user
     /// manager's 1024 and 524288.
     pub fn start_daemon_with_nofile(&self, soft: rlim_t, hard: rlim_t) -> Daemon {
-        self.start_daemon_custom(&[], &[], Some((soft, hard)))
+        self.start_daemon_custom(&[], &[], &[(Resource::RLIMIT_NOFILE, soft, hard)])
     }
 
-    fn start_daemon_custom(
-        &self,
-        envs: &[(&str, &OsStr)],
-        removed: &[&str],
-        nofile: Option<(rlim_t, rlim_t)>,
-    ) -> Daemon {
+    /// [`Env::start_daemon`] under a locked-memory limit of `soft` and `hard`, so a test fixes
+    /// what `lokr status` reports as `memory` instead of inheriting the runner's limit.
+    pub fn start_daemon_with_memlock(&self, soft: rlim_t, hard: rlim_t) -> Daemon {
+        self.start_daemon_custom(&[], &[], &[(Resource::RLIMIT_MEMLOCK, soft, hard)])
+    }
+
+    fn start_daemon_custom(&self, envs: &[(&str, &OsStr)], removed: &[&str], limits: &[Limit]) -> Daemon {
         let mut daemon = Daemon {
-            child: Some(self.spawn_daemon_process_custom(envs, removed, nofile)),
+            child: Some(self.spawn_daemon_process_custom(envs, removed, limits)),
         };
         let deadline = Instant::now() + STARTUP;
         while UnixStream::connect(self.socket()).is_err() {

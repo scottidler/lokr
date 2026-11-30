@@ -11,6 +11,9 @@ use crate::peer::SoPeerCred;
 
 const PW: &str = "server-test-password";
 
+/// A test daemon never calls `lock_memory`, so its memory is not locked.
+const NOT_LOCKED: MemoryLock = MemoryLock::NotLocked { limit: 0 };
+
 struct ForeignPeer(u32);
 
 impl PeerCredentials for ForeignPeer {
@@ -30,6 +33,7 @@ fn daemon_with(peer: Box<dyn PeerCredentials>, io_timeout: Duration) -> Arc<Daem
         peer,
         io_timeout,
         PathBuf::from("/nonexistent/lokr-runtime"),
+        NOT_LOCKED,
     ))
 }
 
@@ -48,6 +52,7 @@ fn daemon_in(real: &std::path::Path) -> Arc<Daemon> {
         Box::new(SoPeerCred),
         Duration::from_secs(5),
         runtime_dir,
+        NOT_LOCKED,
     ))
 }
 
@@ -323,6 +328,7 @@ async fn checkout_asks_for_a_password_then_extracts_and_checkin_removes_it() {
         Box::new(SoPeerCred),
         Duration::from_secs(5),
         real.join("run"),
+        NOT_LOCKED,
     ));
     let checkout = Request::Checkout {
         archive: archive.display().to_string(),
@@ -399,6 +405,7 @@ async fn a_cold_key_prune_by_archive_names_the_checkout_then_prunes_on_the_resen
         Box::new(SoPeerCred),
         Duration::from_secs(5),
         real.join("run"),
+        NOT_LOCKED,
     ));
     exchange(&d, unlock_request(&archive)).await;
     let Response::Ok {
@@ -564,6 +571,7 @@ async fn merge_asks_for_each_archive_once_then_merges() {
         Duration::from_secs(5),
         // lokr's runtime dir beside the archives, never above them: an archive under it is refused.
         real.join("run"),
+        NOT_LOCKED,
     ));
     let merge = Request::Merge {
         src: src.display().to_string(),
@@ -964,6 +972,7 @@ async fn a_failed_passwd_publish_keeps_the_old_archive_and_the_old_key() {
             Box::new(SoPeerCred),
             Duration::from_secs(5),
             runtime_dir,
+            NOT_LOCKED,
         )
         .with_rekey_hooks(hooks),
     );
@@ -1213,6 +1222,7 @@ async fn an_unlock_across_a_passwd_that_cached_nothing_does_not_cache_the_old_pa
             Box::new(SoPeerCred),
             Duration::from_secs(5),
             runtime_dir,
+            NOT_LOCKED,
         )
         .with_rekey_hooks(hooks),
     );

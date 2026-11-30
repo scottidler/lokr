@@ -25,8 +25,8 @@ use lokr_core::engine::{
     RekeyKeys, WriteHooks,
 };
 use lokr_ipc::{
-    AddPath, AddedEntry, KeptSource, MAX_LINE_BYTES, OpResult, Request, Response, SavedAs, StatusReport, decode_line,
-    encode_line,
+    AddPath, AddedEntry, KeptSource, MAX_LINE_BYTES, MemoryLock, OpResult, Request, Response, SavedAs, StatusReport,
+    decode_line, encode_line,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -68,6 +68,8 @@ pub struct Daemon {
     rekey_hooks: RekeyHooks,
     checkouts: Arc<Checkouts>,
     watchers: Arc<Watchers>,
+    /// What [`crate::harden::lock_memory`] did at startup, reported by `status`.
+    memory: MemoryLock,
 }
 
 impl Daemon {
@@ -77,6 +79,7 @@ impl Daemon {
         peer: Box<dyn PeerCredentials>,
         io_timeout: Duration,
         runtime_dir: PathBuf,
+        memory: MemoryLock,
     ) -> Self {
         let checkouts = Checkouts::new(
             runtime_dir.join(CHECKOUTS_DIR),
@@ -95,6 +98,7 @@ impl Daemon {
             rekey_hooks: RekeyHooks::none(),
             checkouts: Arc::new(checkouts),
             watchers: Arc::new(Watchers::none()),
+            memory,
         }
     }
 
@@ -329,6 +333,7 @@ fn status(daemon: &Daemon) -> Result<Response> {
             unlocked,
             checkouts: daemon.checkouts.status()?,
             watchers: daemon.watchers.status(),
+            memory: daemon.memory,
         }),
     })
 }

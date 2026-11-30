@@ -174,6 +174,7 @@ fn every_response_round_trips() {
                     state: WatchState::Watching { pending: 0 },
                 },
             ],
+            memory: MemoryLock::NotLocked { limit: 8_388_608 },
         }),
     });
     roundtrip_response(Response::NeedPassword {
@@ -494,4 +495,18 @@ fn passwd_debug_is_redacted() {
     assert_eq!(shown, r#"Passwd { archive: "/a.7z", new_password: <redacted> }"#);
     let pretty = format!("{request:#?}");
     assert!(!pretty.contains("hunter2-new-secret"), "{pretty}");
+}
+
+#[test]
+fn memory_lock_wire_shape() {
+    assert_eq!(serde_json::to_string(&MemoryLock::Locked).unwrap(), r#""locked""#);
+    assert_eq!(
+        serde_json::to_string(&MemoryLock::NotLocked { limit: 8_388_608 }).unwrap(),
+        r#"{"not-locked":{"limit":8388608}}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<MemoryLock>(r#"{"not-locked":{"limit":65536}}"#).unwrap(),
+        MemoryLock::NotLocked { limit: 65_536 }
+    );
+    assert!(serde_json::from_str::<MemoryLock>(r#""unlocked""#).is_err());
 }

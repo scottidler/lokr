@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use eyre::{Context, Result, bail};
 use lokr::client::{self, SocketTransport, Transport};
 use lokr::help;
-use lokr::output::{self, Format};
+use lokr::output::{self, Format, MemoryView};
 use lokr::password::{PasswordSource, StdinPasswords, TtyPasswords};
 use lokr::service;
 use lokr_core::Config;
@@ -729,6 +729,7 @@ struct StatusView {
     unlocked: Vec<String>,
     checkouts: Vec<CheckoutView>,
     watchers: Vec<WatcherView>,
+    memory: MemoryView,
 }
 
 #[derive(Serialize)]
@@ -817,6 +818,7 @@ impl StatusView {
                 .iter()
                 .map(|info| WatcherView::of(info, format))
                 .collect(),
+            memory: MemoryView::of(report.memory, format),
         }
     }
 }

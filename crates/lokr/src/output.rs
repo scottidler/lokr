@@ -3,7 +3,7 @@
 
 use clap::ValueEnum;
 use eyre::{Context, Result};
-use lokr_ipc::{ListedEntry, ListedKind};
+use lokr_ipc::{ListedEntry, ListedKind, MemoryLock};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -49,6 +49,41 @@ pub fn human_bytes(bytes: u64) -> String {
     } else {
         format!("{value:.2} {}", UNITS[unit])
     }
+}
+
+/// `status`'s `memory` field. JSON is for scripts and carries the wire shape (`"locked"`,
+/// `{"not-locked":{"limit":8388608}}`); YAML is for a person and says it in words.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum MemoryView {
+    Wire(MemoryLock),
+    Words(String),
+}
+
+impl MemoryView {
+    pub fn of(memory: MemoryLock, format: Format) -> Self {
+        match (format, memory) {
+            (Format::Json, memory) => Self::Wire(memory),
+            (Format::Yaml, MemoryLock::Locked) => Self::Words("locked".to_string()),
+            (Format::Yaml, MemoryLock::NotLocked { limit }) => Self::Words(format!(
+                "not locked (RLIMIT_MEMLOCK is {}; see README \"Swap and hibernation\")",
+                exact_bytes(limit)
+            )),
+        }
+    }
+}
+
+/// A byte count in the largest 1024 unit that divides it exactly (`8 MiB`, `64 KiB`, `1000 B`),
+/// for a limit a person compares against a config value; [`human_bytes`] rounds.
+pub fn exact_bytes(bytes: u64) -> String {
+    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes;
+    let mut unit = 0;
+    while value != 0 && value.is_multiple_of(1024) && unit < UNITS.len() - 1 {
+        value /= 1024;
+        unit += 1;
+    }
+    format!("{value} {}", UNITS[unit])
 }
 
 /// The `ls` document: `entries`, and `more` only when the daemon cut the list.
@@ -150,6 +185,45 @@ mod tests {
         assert_eq!(human_bytes(1024), "1.00 KiB");
         assert_eq!(human_bytes(1536), "1.50 KiB");
         assert_eq!(human_bytes(3 * 1024 * 1024), "3.00 MiB");
+    }
+
+    #[test]
+    fn exact_bytes_uses_the_largest_unit_that_divides() {
+        assert_eq!(exact_bytes(0), "0 B");
+        assert_eq!(exact_bytes(1000), "1000 B");
+        assert_eq!(exact_bytes(65_536), "64 KiB");
+        assert_eq!(exact_bytes(8_388_608), "8 MiB");
+        assert_eq!(exact_bytes(8_388_608 + 1024), "8193 KiB");
+    }
+
+    #[derive(Serialize)]
+    struct Doc {
+        memory: MemoryView,
+    }
+
+    fn memory(memory: MemoryLock, format: Format) -> String {
+        render(
+            &Doc {
+                memory: MemoryView::of(memory, format),
+            },
+            format,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn memory_is_words_in_yaml_and_the_wire_shape_in_json() {
+        let not_locked = MemoryLock::NotLocked { limit: 8_388_608 };
+        assert_eq!(memory(MemoryLock::Locked, Format::Yaml), "memory: locked\n");
+        assert_eq!(
+            memory(not_locked, Format::Yaml),
+            "memory: not locked (RLIMIT_MEMLOCK is 8 MiB; see README \"Swap and hibernation\")\n"
+        );
+        assert_eq!(memory(MemoryLock::Locked, Format::Json), "{\"memory\":\"locked\"}\n");
+        assert_eq!(
+            memory(not_locked, Format::Json),
+            "{\"memory\":{\"not-locked\":{\"limit\":8388608}}}\n"
+        );
     }
 
     #[test]

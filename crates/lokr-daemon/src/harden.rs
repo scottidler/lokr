@@ -7,10 +7,18 @@
 //! source open until its encode, and systemd's user manager starts services at a soft limit of 1024
 //! (`DefaultLimitNOFILESoft`), so a batch of about 1,000 files would fail with EMFILE. That raise
 //! failing is logged at warn and is not fatal: it limits batch size, not custody.
+//!
+//! [`lock_memory`] then keeps every page out of swap with `mlockall`, but only when the hard
+//! `RLIMIT_MEMLOCK` is unlimited. Under a finite limit (8 MiB on a stock desktop, below the
+//! daemon's own RSS) `mlockall(MCL_CURRENT)` fails, and with `MCL_FUTURE` every later allocation
+//! past the limit would fail, so the daemon runs unlocked and `lokr status` says so.
 
 use eyre::{Context, Result};
+use lokr_ipc::MemoryLock;
+use nix::libc;
+use nix::sys::mman::{MlockAllFlags, mlockall};
 use nix::sys::prctl;
-use nix::sys::resource::{Resource, getrlimit, rlim_t, setrlimit};
+use nix::sys::resource::{RLIM_INFINITY, Resource, getrlimit, rlim_t, setrlimit};
 
 /// Make this process non-dumpable and set `RLIMIT_CORE` to 0 (soft and hard), then raise the
 /// soft `RLIMIT_NOFILE` to its hard limit.
@@ -21,6 +29,47 @@ pub fn harden() -> Result<()> {
         |soft, hard| setrlimit(Resource::RLIMIT_NOFILE, soft, hard),
     );
     Ok(())
+}
+
+/// Lock every current and future page of the process into RAM when the hard `RLIMIT_MEMLOCK`
+/// allows it; otherwise report [`MemoryLock::NotLocked`] with the hard limit.
+pub fn lock_memory() -> Result<MemoryLock> {
+    lock_memory_with(
+        || getrlimit(Resource::RLIMIT_MEMLOCK),
+        |soft, hard| setrlimit(Resource::RLIMIT_MEMLOCK, soft, hard),
+        // nix 0.32's `MlockAllFlags` has no `MCL_ONFAULT`: without it, `MCL_FUTURE` faults in every
+        // new mapping whole (each thread's stack reservation included).
+        || {
+            mlockall(MlockAllFlags::from_bits_retain(
+                libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT,
+            ))
+        },
+    )
+}
+
+/// [`lock_memory`] with the three system calls injected. A hard limit of `RLIM_INFINITY` raises
+/// the soft limit to match and calls `mlockall`; any of those failing is fatal, since the daemon
+/// would hold keys in swappable memory while claiming otherwise. A finite hard limit is logged at
+/// warn with the fix and returned as [`MemoryLock::NotLocked`].
+pub fn lock_memory_with(
+    get: impl FnOnce() -> nix::Result<(rlim_t, rlim_t)>,
+    set: impl FnOnce(rlim_t, rlim_t) -> nix::Result<()>,
+    lock_all: impl FnOnce() -> nix::Result<()>,
+) -> Result<MemoryLock> {
+    let (soft, hard) = get().context("getrlimit(RLIMIT_MEMLOCK) failed")?;
+    log::debug!("lock_memory: RLIMIT_MEMLOCK soft {soft} hard {hard}");
+    if hard != RLIM_INFINITY {
+        log::warn!(
+            "harden: memory not locked: the hard RLIMIT_MEMLOCK is {hard} bytes; set LimitMEMLOCK=infinity in a user@.service drop-in to keep keys out of swap"
+        );
+        return Ok(MemoryLock::NotLocked { limit: hard });
+    }
+    if soft != RLIM_INFINITY {
+        set(RLIM_INFINITY, RLIM_INFINITY).context("setrlimit(RLIMIT_MEMLOCK, unlimited) failed")?;
+    }
+    lock_all().context("mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) failed")?;
+    log::info!("harden: memory locked (mlockall)");
+    Ok(MemoryLock::Locked)
 }
 
 /// What [`raise_open_file_limit_with`] did.
@@ -137,6 +186,72 @@ mod tests {
         );
         let outcome = raise_open_file_limit_with(|| Err(Errno::EINVAL), |_, _| panic!("must not set"));
         assert!(matches!(outcome, OpenFileLimit::NotRaised(_)), "{outcome:?}");
+    }
+
+    #[test]
+    fn unlimited_memlock_raises_soft_and_locks() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let outcome = lock_memory_with(
+            || Ok((8_388_608, RLIM_INFINITY)),
+            |soft, hard| {
+                calls.borrow_mut().push(format!("setrlimit {soft} {hard}"));
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("mlockall".to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, MemoryLock::Locked);
+        assert_eq!(
+            calls.into_inner(),
+            [
+                format!("setrlimit {RLIM_INFINITY} {RLIM_INFINITY}"),
+                "mlockall".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn unlimited_soft_and_hard_memlock_locks_without_setrlimit() {
+        let outcome = lock_memory_with(
+            || Ok((RLIM_INFINITY, RLIM_INFINITY)),
+            |_, _| panic!("must not set"),
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(outcome, MemoryLock::Locked);
+    }
+
+    #[test]
+    fn finite_memlock_runs_unlocked_and_reports_the_hard_limit() {
+        let outcome = lock_memory_with(
+            || Ok((8_388_608, 8_388_608)),
+            |_, _| panic!("must not set"),
+            || panic!("must not mlockall"),
+        )
+        .unwrap();
+        assert_eq!(outcome, MemoryLock::NotLocked { limit: 8_388_608 });
+    }
+
+    #[test]
+    fn failing_mlockall_is_fatal() {
+        let err = lock_memory_with(
+            || Ok((RLIM_INFINITY, RLIM_INFINITY)),
+            |_, _| Ok(()),
+            || Err(Errno::ENOMEM),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("mlockall"), "{err}");
+    }
+
+    #[test]
+    fn failing_memlock_getrlimit_or_setrlimit_is_fatal() {
+        let err = lock_memory_with(|| Err(Errno::EINVAL), |_, _| Ok(()), || Ok(())).unwrap_err();
+        assert!(err.to_string().contains("getrlimit(RLIMIT_MEMLOCK)"), "{err}");
+        let err = lock_memory_with(|| Ok((0, RLIM_INFINITY)), |_, _| Err(Errno::EPERM), || Ok(())).unwrap_err();
+        assert!(err.to_string().contains("setrlimit(RLIMIT_MEMLOCK"), "{err}");
     }
 
     #[test]

@@ -367,12 +367,25 @@ pub struct SavedAs {
     pub saved_as: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusReport {
     /// Archive paths only, never key material.
     pub unlocked: Vec<String>,
     pub checkouts: Vec<CheckoutInfo>,
     pub watchers: Vec<WatcherInfo>,
+    pub memory: MemoryLock,
+}
+
+/// Whether the daemon's memory is locked out of swap (`mlockall`). JSON: `"locked"` or
+/// `{"not-locked":{"limit":8388608}}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MemoryLock {
+    Locked,
+    /// The hard `RLIMIT_MEMLOCK`, in bytes, was finite, so the daemon did not lock its memory.
+    NotLocked {
+        limit: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

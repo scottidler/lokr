@@ -1,11 +1,17 @@
 #![deny(clippy::unwrap_used)]
 
+use std::alloc::System;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
 use eyre::{Context, Result};
 use lokr_core::Config;
+use lokr_daemon::wipe::WipeOnFree;
+
+/// Every heap block the daemon frees is zeroed first, key copies included.
+#[global_allocator]
+static ALLOCATOR: WipeOnFree<System> = WipeOnFree(System);
 
 #[derive(Parser)]
 #[command(

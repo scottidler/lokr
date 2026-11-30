@@ -197,11 +197,12 @@ Examples:
 
 pub const STATUS_LONG: &str = "\
 Show what the daemon holds and does: unlocked archives (names only), checkouts (id, archive,
-expiry in local time, unsaved-edits) and watchers.
+expiry in local time, unsaved-edits), watchers, and whether its memory is locked out of swap.
 
 YAML on a terminal, JSON when piped; --format overrides. Each watcher has a state: watching,
 waiting for key (run `lokr unlock <archive>`), key error, or inactive (fix the watch entry, then
-lokr daemon restart). `pending` counts files waiting to be archived.";
+lokr daemon restart). `pending` counts files waiting to be archived. `memory` is `locked`, or
+`not locked` with the hard RLIMIT_MEMLOCK (the daemon calls mlockall only when it is unlimited).";
 
 pub const STATUS_EXAMPLES: &str = "\
 Examples:

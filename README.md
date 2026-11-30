@@ -263,7 +263,7 @@ A watcher of a locked archive goes to `waiting for key`, as after a restart; `lo
 
 ### lokr status
 
-Lists unlocked archives (names only), checkouts (id, archive, expiry in local time, `unsaved-edits`), and watchers. Same format rule as `ls`: YAML on a terminal, JSON when piped, `--format yaml|json` overrides. Each watcher has a `state`, a `pending` count of files waiting to be archived, and a `reason` line when it is `key error` or `inactive`, and a `fix` line when one applies:
+Lists unlocked archives (names only), checkouts (id, archive, expiry in local time, `unsaved-edits`), watchers, and `memory`: whether the daemon's memory is locked out of swap (see Swap and hibernation). Same format rule as `ls`: YAML on a terminal, JSON when piped, `--format yaml|json` overrides. Each watcher has a `state`, a `pending` count of files waiting to be archived, and a `reason` line when it is `key error` or `inactive`, and a `fix` line when one applies:
 
 | state | means | fix |
 |---|---|---|
@@ -279,7 +279,10 @@ watchers:
   state: waiting for key
   pending: 1
   fix: lokr unlock ~/Downloads/statements.7z
+memory: not locked (RLIMIT_MEMLOCK is 8 MiB; see README "Swap and hibernation")
 ```
+
+In JSON, `memory` is `"locked"` or `{"not-locked":{"limit":8388608}}`, the hard `RLIMIT_MEMLOCK` in bytes.
 
 ### lokr daemon
 
@@ -402,7 +405,7 @@ The archive lock lives in your own `$XDG_RUNTIME_DIR`, so it serializes your dae
 
 ### Swap and hibernation: an operator precondition
 
-lokr does not call `mlockall`. It locks only the pages that hold its copy of the password. The derived AES key in the sevenz-rust2 crate's key cache, and the crate's cloned password buffers, are neither locked nor zeroized. Non-dumpable plus a zero core limit keeps them out of core dumps. Nothing keeps them out of swap.
+The daemon zeroes every heap block before it frees it, so a freed copy of a password or derived key does not linger. It calls `mlockall` only when the hard `RLIMIT_MEMLOCK` is unlimited; `lokr status` shows `memory: locked` or `memory: not locked` with the limit. On a stock desktop the hard limit is 8 MiB, so the daemon runs unlocked: it locks only the pages that hold its copy of the password, and a live derived key or cloned password buffer can be paged out mid-operation. Non-dumpable plus a zero core limit keeps them out of core dumps. Nothing else keeps them out of swap.
 
 So you must make sure of both of these. lokr cannot check them for you:
 

@@ -27,6 +27,32 @@ fn no_daemon(env: &Env) -> String {
     )
 }
 
+/// Key custody hardening D5: under a finite hard `RLIMIT_MEMLOCK` the daemon starts, does not
+/// lock its memory, and `status` says so with the limit. The `Locked` path is unit-tested only: an
+/// unprivileged test cannot raise a hard limit.
+#[test]
+fn status_reports_memory_not_locked_under_a_finite_memlock_limit() {
+    let env = Env::new();
+    let daemon = env.start_daemon_with_memlock(8_388_608, 8_388_608);
+    let out = env.lokr(&["status", "--format", "json"], "");
+    assert!(out.status.success(), "status: {}", text(&out.stderr));
+    let json = text(&out.stdout);
+    assert!(json.contains(r#""memory":{"not-locked":{"limit":8388608}}"#), "{json}");
+    let out = env.lokr(&["status", "--format", "yaml"], "");
+    assert!(out.status.success(), "status: {}", text(&out.stderr));
+    let yaml = text(&out.stdout);
+    assert!(
+        yaml.contains("memory: not locked (RLIMIT_MEMLOCK is 8 MiB; see README \"Swap and hibernation\")\n"),
+        "{yaml}"
+    );
+    assert!(daemon.terminate().success());
+    let log = fs::read_to_string(env.root().join("data/lokr/logs/lokr-daemon.log")).expect("daemon log");
+    assert!(
+        log.contains("memory not locked: the hard RLIMIT_MEMLOCK is 8388608 bytes"),
+        "{log}"
+    );
+}
+
 /// Audit round 3 finding 4: the systemd unit sets no `RUST_LOG`, so the daemon's default filter
 /// must keep its info and warn lines (custody, checkout, locked watch batches).
 #[test]
