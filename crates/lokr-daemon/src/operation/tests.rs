@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -17,6 +18,16 @@ fn counted() -> io::Result<()> {
 fn slow() -> io::Result<()> {
     std::thread::sleep(Duration::from_millis(300));
     SLOW_FORGOTTEN.fetch_add(1, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Met by the forget on entry and by the test, so the test knows the forget holds the mutex.
+static HOLDING_FORGET_ENTERED: LazyLock<Barrier> = LazyLock::new(|| Barrier::new(2));
+
+/// Signals entry, then holds the tracker mutex (the forget runs under it) for 300 ms.
+fn holding() -> io::Result<()> {
+    HOLDING_FORGET_ENTERED.wait();
+    std::thread::sleep(Duration::from_millis(300));
     Ok(())
 }
 
@@ -108,4 +119,72 @@ fn in_flight_labels_name_each_running_operation_in_begin_order() {
     assert_eq!(tracker.in_flight_labels(), ["expiry 0123abcd"]);
     drop(expiry);
     assert!(tracker.in_flight_labels().is_empty());
+}
+
+/// A forget holding the tracker mutex past the deadline cannot hold the bounded wait: it returns
+/// `Unanswered` by `release_at`, not when the forget lets go.
+#[tokio::test]
+async fn wait_idle_until_returns_by_the_deadline_while_a_forget_holds_the_mutex() {
+    let tracker = Tracker::new(holding);
+    let guard = tracker.begin("held");
+    let dropper = std::thread::spawn(move || drop(guard));
+    HOLDING_FORGET_ENTERED.wait();
+    let start = Instant::now();
+    let outcome = wait_idle_until_with(Arc::clone(&tracker), start + Duration::from_millis(20), Duration::ZERO).await;
+    let elapsed = start.elapsed();
+    dropper.join().unwrap();
+    assert_eq!(outcome, WaitOutcome::Unanswered, "elapsed {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_millis(150),
+        "the wait overshot its deadline: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn wait_idle_until_names_what_is_still_running_or_reports_idle() {
+    let tracker = Tracker::new(|| Ok(()));
+    let guard = tracker.begin("add /a.7z");
+    let busy = wait_idle_until_with(
+        Arc::clone(&tracker),
+        Instant::now() + Duration::from_millis(50),
+        Duration::from_millis(20),
+    )
+    .await;
+    assert_eq!(busy, WaitOutcome::Busy(vec!["add /a.7z".to_string()]));
+    drop(guard);
+    let idle = wait_idle_until_with(
+        Arc::clone(&tracker),
+        Instant::now() + Duration::from_millis(50),
+        Duration::from_millis(20),
+    )
+    .await;
+    assert_eq!(idle, WaitOutcome::Idle);
+}
+
+/// A delay max under the release margin makes `release_at` now: the wait returns at once.
+#[tokio::test]
+async fn wait_idle_until_with_a_deadline_already_reached_returns_at_once() {
+    let tracker = Tracker::new(|| Ok(()));
+    let guard = tracker.begin("add /a.7z");
+    let start = Instant::now();
+    let outcome = wait_idle_until_with(Arc::clone(&tracker), start, LABEL_SLACK).await;
+    assert_ne!(outcome, WaitOutcome::Idle, "an operation is in flight");
+    assert!(
+        start.elapsed() < Duration::from_millis(100),
+        "took {:?}",
+        start.elapsed()
+    );
+    drop(guard);
+}
+
+/// The global form: other tests run operations beside this one, so only promptness is asserted.
+#[tokio::test]
+async fn the_global_wait_idle_until_returns_by_its_deadline() {
+    let start = Instant::now();
+    wait_idle_until(start + Duration::from_millis(20)).await;
+    assert!(
+        start.elapsed() < Duration::from_millis(150),
+        "took {:?}",
+        start.elapsed()
+    );
 }

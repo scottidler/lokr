@@ -13,13 +13,17 @@
 //! Each operation carries a label (its kind and archive, or checkout id), so the sleep path can
 //! name every operation still running when its wait ends ([`in_flight_labels`]).
 //!
+//! The sleep path waits with [`wait_idle_until`], which returns by its deadline even while a
+//! forget holds the tracker mutex: [`Tracker::wait_idle`] honours its deadline only once it has
+//! that mutex.
+//!
 //! A forget that fails or panics is logged at error and the guard still leaves the count, so the
 //! next operation to end last tries again.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lokr_core::engine::forget_derived_key;
 
@@ -147,6 +151,57 @@ pub fn in_flight_labels() -> Vec<String> {
 /// True only for the first.
 pub fn wait_idle(deadline: Instant) -> bool {
     global().wait_idle(deadline)
+}
+
+/// How long before the release deadline the tracker wait gives up, so the labels of what is still
+/// running can be read before the deadline.
+pub const LABEL_SLACK: Duration = Duration::from_millis(200);
+
+/// How a bounded wait on the operations in flight ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitOutcome {
+    /// No operation in flight and the last forget finished.
+    Idle,
+    /// The wait ended with these operations still in flight.
+    Busy(Vec<String>),
+    /// The tracker did not answer by the deadline: its mutex was held (a forget running) or no
+    /// blocking thread was free to wait on it.
+    Unanswered,
+}
+
+/// Wait until no operation is in flight, ending by `release_at` whatever the tracker mutex is
+/// doing. The tracker wait ends [`LABEL_SLACK`] before `release_at`, leaving time to read labels.
+pub async fn wait_idle_until(release_at: Instant) -> WaitOutcome {
+    wait_idle_until_with(Arc::clone(global()), release_at, LABEL_SLACK).await
+}
+
+/// [`wait_idle_until`] on `tracker`, with the tracker wait ending `label_slack` before
+/// `release_at`. On the deadline the blocking wait is detached, not cancelled: it owns no fd and
+/// ends on its own.
+pub(crate) async fn wait_idle_until_with(
+    tracker: Arc<Tracker>,
+    release_at: Instant,
+    label_slack: Duration,
+) -> WaitOutcome {
+    let wait_until = release_at.checked_sub(label_slack).unwrap_or(release_at);
+    log::debug!("operation: waiting until idle, tracker wait ends {label_slack:?} before the release deadline");
+    let wait = tokio::task::spawn_blocking(move || {
+        if tracker.wait_idle(wait_until) {
+            WaitOutcome::Idle
+        } else {
+            WaitOutcome::Busy(tracker.in_flight_labels())
+        }
+    });
+    let outcome = match tokio::time::timeout_at(tokio::time::Instant::from_std(release_at), wait).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(e)) => {
+            log::error!("operation: the idle wait failed: {e}");
+            WaitOutcome::Unanswered
+        }
+        Err(_) => WaitOutcome::Unanswered,
+    };
+    log::debug!("operation: idle wait ended: {outcome:?}");
+    outcome
 }
 
 #[cfg(test)]

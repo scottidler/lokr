@@ -367,12 +367,17 @@ async fn sleep_sequence(
         }
     }
     keys.lock().unwrap_or_else(PoisonError::into_inner).freeze();
-    let idle = tokio::task::spawn_blocking(move || operation::wait_idle(release_at))
-        .await
-        .unwrap_or(false);
-    if !idle {
-        for label in operation::in_flight_labels() {
-            log::error!("logind: {label} is still running as the machine sleeps; it holds its own key copy into sleep");
+    match operation::wait_idle_until(release_at).await {
+        operation::WaitOutcome::Idle => log::debug!("logind: no operation in flight"),
+        operation::WaitOutcome::Busy(labels) => {
+            for label in labels {
+                log::error!(
+                    "logind: {label} is still running as the machine sleeps; it holds its own key copy into sleep"
+                );
+            }
+        }
+        operation::WaitOutcome::Unanswered => {
+            log::error!("logind: the operation tracker did not answer by the release deadline");
         }
     }
     drop(inhibitor);
