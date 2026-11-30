@@ -6,6 +6,7 @@
 //!   delay max, `PrepareForSleep(false)`)
 //! - `SIGUSR2`: lock this uid's session (`LockedHint` to true, as GNOME Shell does)
 //! - `SIGHUP`: lock the other uid's session
+//! - `SIGALRM`: `Session.Lock` on a session path with no object (an unreadable session)
 //! - `SIGTERM` or `SIGINT`: exit; the bus goes away with it
 //!
 //! Built in its own cargo invocation and target dir (`otto scenarios`, `lib.sh`): it needs the
@@ -46,6 +47,7 @@ fn run() -> Result<()> {
         Signal::SIGUSR1,
         Signal::SIGUSR2,
         Signal::SIGHUP,
+        Signal::SIGALRM,
         Signal::SIGTERM,
         Signal::SIGINT,
     ] {
@@ -72,6 +74,10 @@ fn run() -> Result<()> {
                 fake.screen_lock(OTHER_SESSION)?;
                 eprintln!("fake-logind: locked session {OTHER_SESSION} (uid {})", fake.uid() + 1);
             }
+            Signal::SIGALRM => {
+                fake.lock_signal(UNREADABLE_SESSION)?;
+                eprintln!("fake-logind: Lock on session {UNREADABLE_SESSION}, which has no object");
+            }
             _ => {
                 eprintln!("fake-logind: {signal}, exiting");
                 return Ok(());
@@ -79,6 +85,9 @@ fn run() -> Result<()> {
         }
     }
 }
+
+/// A session id no object answers for: reading its `User` fails.
+const UNREADABLE_SESSION: &str = "nope";
 
 /// Write the address whole: a reader polling for the file never sees half of it.
 fn write_address(path: &Path, address: &str) -> Result<()> {

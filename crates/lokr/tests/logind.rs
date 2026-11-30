@@ -271,6 +271,17 @@ fn another_uids_session_lock_does_not_drop_keys() {
     assert!(daemon.terminate().success());
 }
 
+/// A lock on a session the daemon cannot read fails closed: it counts as ours.
+#[test]
+fn a_lock_on_an_unreadable_session_drops_keys() {
+    let env = Env::new();
+    let (daemon, _) = keyed(&env, &[]);
+    env.logind().lock_signal("nope").expect("Lock");
+    wait_for_no_keys(&env);
+    assert!(log(&env).contains("cannot read the session"), "{}", log(&env));
+    assert!(daemon.terminate().success());
+}
+
 /// An edit in a checkout before the machine sleeps is written back before the keys go.
 #[test]
 fn a_checkout_edit_made_before_sleep_is_in_the_archive_after_it() {

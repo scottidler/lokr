@@ -77,5 +77,9 @@ unlock_box
 logind_signal HUP
 wait_for "the daemon ignored the other uid's lock" 20 logged 1 "; ignored"
 eq "the other uid's lock left the key" 1 "$(unlocked_count)"
-lk lock "$HOME/box.7z" >/dev/null
+
+step "a lock on a session the daemon cannot read (SIGALRM) drops the key"
+logind_signal ALRM
+wait_for "the unreadable session's lock dropped the key" 20 key_dropped
+logged 1 "cannot read the session" || fail "the daemon did not log the unreadable session"
 no_plaintext

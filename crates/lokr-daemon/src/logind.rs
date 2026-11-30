@@ -13,7 +13,8 @@
 //!   `PropertiesChanged`, `LockedHint` invalidated and a `Get` that reads true, or `Session.Lock`.
 //!   Save every live checkout, then `lock_all`; no deadline. `User` is read per signal, and the
 //!   subscription is a path namespace, so sessions created after startup count. Other uids'
-//!   sessions are ignored.
+//!   sessions are ignored. A session that cannot be read (no `User`, no `LockedHint`) counts as
+//!   ours, at error: a lock the daemon cannot attribute fails closed (D1).
 //! - Lost logind: a signal stream ends or errors, or `NameOwnerChanged` shows the name lost or
 //!   moved (a restarted logind on a live bus has dropped the inhibitor without ending the
 //!   stream). Save, freeze, and [`Watch::run`] returns the error, which shuts the daemon down
@@ -292,7 +293,15 @@ impl Watch {
                         log::error!("logind: the screen-lock save failed: {e}");
                     }
                 }
-                Err(e) => log::error!("logind: {what} on {path}: cannot read the session: {e:#}"),
+                Err(e) => {
+                    log::error!(
+                        "logind: {what} on {path}: cannot read the session: {e:#}; treating it as ours, saving checkouts, then dropping every key"
+                    );
+                    let done = tokio::task::spawn_blocking(move || screen_lock(&keys, &checkouts)).await;
+                    if let Err(e) = done {
+                        log::error!("logind: the screen-lock save failed: {e}");
+                    }
+                }
             }
         });
     }

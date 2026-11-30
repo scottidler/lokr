@@ -122,7 +122,7 @@ logind_ready() {
 }
 
 # `logind_signal SIG`: USR1 sleeps and wakes, USR2 locks this uid's session, HUP locks the other
-# uid's session (examples/fake-logind.rs).
+# uid's session, ALRM locks a session with no object (examples/fake-logind.rs).
 logind_signal() {
     [ -n "$LOGIND_PID" ] || fail "logind_signal: no fake logind is running"
     kill "-$1" "$LOGIND_PID"
