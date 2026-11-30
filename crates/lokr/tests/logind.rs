@@ -348,6 +348,58 @@ fn an_unlock_paused_across_prepare_for_sleep_is_refused_and_leaves_no_key() {
     assert!(daemon.terminate().success());
 }
 
+/// SIGTERM with a write-back held, once the shutdown save has reached it. The sleep watch and its
+/// inhibitor must still be up. Returns the daemon and the seam's resume marker.
+fn in_the_shutdown_save_window(env: &Env) -> (Daemon, PathBuf) {
+    make_box(env);
+    let (script, paused, resume) = pausing_seam(env, "write-back", "");
+    let daemon = env.start_daemon_with(&[(SEAM_HOOK_ENV, script.as_os_str())]);
+    assert!(env.logind().wait_sleep_delays_held(1, WAIT));
+    let dir = checkout(env);
+    fs::write(dir.join("a.txt"), b"edit before shutdown").expect("edit");
+    // Not `Daemon::terminate`: it waits for the exit, and the save is held.
+    nix::sys::signal::kill(daemon.pid(), nix::sys::signal::Signal::SIGTERM).expect("SIGTERM");
+    wait_until("the shutdown save's pause", || paused.exists());
+    (daemon, resume)
+}
+
+/// Audit deferral 1: the sleep watch and its inhibitor outlive the shutdown save, so a sleep that
+/// arrives while the save is held still freezes the store.
+#[test]
+fn a_sleep_during_the_shutdown_save_still_freezes() {
+    let env = Env::new();
+    let (mut daemon, resume) = in_the_shutdown_save_window(&env);
+    assert_eq!(
+        env.logind().sleep_delays_held(),
+        1,
+        "the inhibitor went before the shutdown save ended"
+    );
+    assert!(
+        env.logind().sleep_and_wake().expect("sleep and wake"),
+        "the inhibitor was still held at the delay max"
+    );
+    assert!(log(&env).contains("keystore: frozen"), "{}", log(&env));
+    fs::write(&resume, b"").expect("resume");
+    assert!(wait_daemon_exit(&mut daemon).success());
+}
+
+/// Audit deferral 1: a sleep still pending when the shutdown save ends has the store frozen
+/// before the inhibitor's fd can close with the runtime.
+#[test]
+fn shutdown_ending_with_a_sleep_pending_freezes_before_the_inhibitor_closes() {
+    let env = Env::new();
+    let (mut daemon, resume) = in_the_shutdown_save_window(&env);
+    env.logind().prepare_for_sleep(true).expect("PrepareForSleep(true)");
+    fs::write(&resume, b"").expect("resume");
+    wait_until("the inhibitor released", || env.logind().sleep_delays_held() == 0);
+    assert!(
+        log(&env).contains("keystore: frozen"),
+        "the inhibitor closed with no frozen store: {}",
+        log(&env)
+    );
+    assert!(wait_daemon_exit(&mut daemon).success());
+}
+
 /// A sleep that arrives while a screen-lock save is held freezes the store at its deadline and
 /// releases the inhibitor, whatever the screen-lock save is doing.
 #[test]

@@ -25,7 +25,7 @@ pub mod server;
 pub mod watch;
 pub mod wipe;
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use eyre::{Context, Result};
 use lokr_core::Config;
@@ -143,7 +143,6 @@ pub fn run(config: &Config) -> Result<()> {
             }
         };
         let served = server::serve(Arc::clone(&daemon), listener, shutdown).await;
-        logind.abort();
         scheduler.abort();
         idle.abort();
         let watchers = Arc::clone(daemon.watchers());
@@ -154,6 +153,11 @@ pub fn run(config: &Config) -> Result<()> {
         if let Err(e) = tokio::task::spawn_blocking(move || expiry::save_live(&keys, &checkouts, "shutdown")).await {
             log::error!("run: the shutdown save failed: {e}");
         }
+        // The sleep watch stays up through the save, so a sleep during it still freezes the store.
+        // `Watch::run` moved the inhibitor fd into a spawned sleep task that `abort()` only
+        // detaches: freeze first so no key is in the store when that fd can close.
+        daemon.keys().lock().unwrap_or_else(PoisonError::into_inner).freeze();
+        logind.abort();
         match served {
             Ok(None) => Ok(()),
             Ok(Some(lost)) => Err(lost),
