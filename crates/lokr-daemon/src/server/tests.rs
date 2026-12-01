@@ -1355,7 +1355,11 @@ async fn a_passwd_whose_key_idled_out_before_a_lock_all_caches_no_new_key() {
     let idled = lock_keys(&d.keys)
         .unwrap()
         .expire_idle(Duration::ZERO, &std::collections::BTreeSet::new());
-    assert_eq!(idled, std::slice::from_ref(&archive), "the key did not idle out");
+    if idled != std::slice::from_ref(&archive) {
+        // Free the parked passwd first: a panic with it parked hangs the runtime's shutdown.
+        staged.release().await;
+        panic!("the key did not idle out: {idled:?}");
+    }
     let lock_all = Request::Lock {
         archive: None,
         all: true,

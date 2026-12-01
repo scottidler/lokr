@@ -115,6 +115,21 @@ fn a_live_checkout_keeps_its_archive_key_past_the_timeout() {
 }
 
 #[test]
+fn a_watched_archive_keeps_its_key_past_the_timeout() {
+    let fx = Fixture::new();
+    let keys = fx.keys();
+    let checkouts = fx.checkouts();
+    let (watched, free) = (PathBuf::from("/inbox/inbox.7z"), PathBuf::from("/free.7z"));
+    keys.lock().unwrap().insert(watched.clone(), PW).unwrap();
+    keys.lock().unwrap().insert(free.clone(), PW).unwrap();
+    keys.lock().unwrap().keep_past_idle(watched.clone());
+
+    fx.clock.advance(2 * HOUR);
+    assert_eq!(expire_once(&keys, &checkouts, HOUR).unwrap(), vec![free]);
+    assert_eq!(unlocked(&keys), vec![watched], "the watch keeps its key");
+}
+
+#[test]
 fn a_clock_that_went_back_counts_no_idle_time() {
     let fx = Fixture::new();
     let earlier: Arc<dyn Clock> = Arc::new(ManualClock::new());

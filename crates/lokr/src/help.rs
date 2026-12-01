@@ -134,7 +134,7 @@ the key is cached and used when the first add creates it, and the output says so
 reads its password twice; with --password-stdin that is two lines that must match.
 
 The daemon drops the key after keys.idle-timeout (default 60m) without use, or at once on
-lokr lock. It drops every key when the machine sleeps and when your screen locks, after saving
+lokr lock. The key of an archive a running watch writes into is kept past the idle timeout. It drops every key when the machine sleeps and when your screen locks, after saving
 each checkout's edits; unlock again afterwards.";
 
 pub const UNLOCK_EXAMPLES: &str = "\
@@ -173,7 +173,8 @@ check it in before locking to keep its edits.
 
 Locking by hand is for when you leave a running session. The daemon also drops every key by
 itself when the machine sleeps and when your screen locks, after saving each checkout's edits,
-and after keys.idle-timeout (default 60m) without use.";
+and after keys.idle-timeout (default 60m) without use. The idle timeout never drops the key of an
+archive a running watch writes into.";
 
 pub const LOCK_EXAMPLES: &str = "\
 Examples:

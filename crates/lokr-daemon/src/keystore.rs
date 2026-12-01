@@ -20,7 +20,9 @@
 //!
 //! Each key also carries the time of its last use: the unlock that cached it, or a [`KeyStore::key`]
 //! read by an operation. [`KeyStore::expire_idle`] drops every key unused for the idle timeout,
-//! except the keys of archives a live checkout still needs for its write-back.
+//! except the keys of archives a live checkout still needs for its write-back, and the keys of
+//! archives a running watcher writes ([`KeyStore::keep_past_idle`]): the watch archives files with
+//! no one at the keyboard, and a dropped key would hold every batch until the next `lokr unlock`.
 //!
 //! [`KeyStore::freeze`] runs before the machine sleeps: it drops every key like `lock --all` and
 //! keeps the store frozen until [`KeyStore::thaw`] at wake. While frozen, an insert fails, a key
@@ -75,6 +77,8 @@ pub struct KeyStore {
     clock: Arc<dyn Clock>,
     /// Set by `freeze` before a sleep, cleared by `thaw` at wake.
     frozen: bool,
+    /// Archives of started watchers: their keys never idle out. Holds no key material.
+    watched: BTreeSet<PathBuf>,
 }
 
 impl Default for KeyStore {
@@ -91,6 +95,7 @@ impl fmt::Debug for KeyStore {
             .field("generation", &self.generation)
             .field("versions", &self.versions)
             .field("frozen", &self.frozen)
+            .field("watched", &self.watched)
             .field("keys", &format_args!("<redacted>"))
             .finish()
     }
@@ -106,6 +111,7 @@ impl KeyStore {
             page_lock,
             clock: Arc::new(SystemClock),
             frozen: false,
+            watched: BTreeSet::new(),
         }
     }
 
@@ -172,8 +178,15 @@ impl KeyStore {
         secret_to_key(&cached.secret).map(Some)
     }
 
+    /// Exempt `archive`'s key from [`KeyStore::expire_idle`] for the life of the daemon: its
+    /// watcher runs until shutdown. A lock, a sleep or a screen lock still drops the key.
+    pub fn keep_past_idle(&mut self, archive: PathBuf) {
+        log::debug!("keystore: {} is watched; its key never idles out", archive.display());
+        self.watched.insert(archive);
+    }
+
     /// Drop every key unused for `idle_timeout`, except those of the archives in `pinned` (the
-    /// archives of live checkouts). A clock that went backwards counts as no idle time. Returns
+    /// archives of live checkouts) and of watched archives. A clock that went backwards counts as no idle time. Returns
     /// the dropped identities, sorted. No lock mark is set: a sibling with the same password may
     /// open the archive again by probing.
     pub fn expire_idle(&mut self, idle_timeout: Duration, pinned: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
@@ -183,6 +196,7 @@ impl KeyStore {
             .iter()
             .filter(|(archive, cached)| {
                 !pinned.contains(*archive)
+                    && !self.watched.contains(*archive)
                     && now.duration_since(cached.last_used).unwrap_or(Duration::ZERO) >= idle_timeout
             })
             .map(|(archive, _)| archive.clone())

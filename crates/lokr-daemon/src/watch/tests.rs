@@ -538,6 +538,17 @@ fn start_keeps_the_others_when_one_path_is_missing() {
         status[1].archive.ends_with("inbox/box.7z") && matches!(status[1].state, WatchState::WaitingForKey { .. }),
         "{status:?}"
     );
+    let (watched, inactive) = (fx.dir().join("box.7z"), fx.root().join("nope/box.7z"));
+    let mut store = context.keys.lock().unwrap();
+    store.insert(watched.clone(), "watch-pw").unwrap();
+    store.insert(inactive.clone(), "watch-pw").unwrap();
+    assert_eq!(
+        store.expire_idle(Duration::ZERO, &BTreeSet::new()),
+        vec![inactive],
+        "only the running watcher's key outlives the idle timeout"
+    );
+    assert!(store.has_key(&watched));
+    drop(store);
     watchers.flush(&fx.dir().join("box.7z")).unwrap();
     watchers.shutdown();
     watchers.shutdown();

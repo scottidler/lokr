@@ -25,7 +25,7 @@ lokr lock --all
 - `lokr lock --all` drops every key. With none cached it prints `nothing to lock`.
 - A watcher of a locked archive goes to `waiting for key`, as after a daemon restart. `lokr status` shows it (`lokr:status`). It resumes after the next `lokr unlock <archive>`.
 - A checkout of a locked archive is deleted at expiry, edits included, unless the archive is unlocked again first. Check it in before locking (`lokr:checkout`) when the user has edits to keep.
-- The daemon also drops every key on its own when the machine sleeps, when the user's screen locks (after saving each checkout's edits), and after `keys.idle-timeout` (default 60m) without use. An archive can already be locked when the user did not ask; the next command then needs `lokr unlock`.
+- The daemon also drops every key on its own when the machine sleeps, when the user's screen locks (after saving each checkout's edits), and after `keys.idle-timeout` (default 60m) without use. The idle timeout never drops a running watch's archive key. An archive can already be locked when the user did not ask; the next command then needs `lokr unlock`.
 - Naming neither an archive nor `--all`, or both, is a usage error (exit 2).
 
 ## After locking

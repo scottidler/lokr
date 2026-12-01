@@ -50,6 +50,7 @@ use notify::{EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 
 pub use ready::{Pending, Snapshot};
 
+use crate::custody;
 use crate::destination::check_archive_destination;
 use crate::keystore::KeyStore;
 use crate::seams::{AddSeams, WatchSeams};
@@ -249,6 +250,7 @@ impl Watchers {
             });
             match started {
                 Ok((spec, started)) => {
+                    keep_past_idle(&context.keys, &spec.archive);
                     log::info!(
                         "watch {}: watching for {:?} into {}",
                         spec.dir.display(),
@@ -346,6 +348,15 @@ fn shown_path(config: &WatchConfig) -> PathBuf {
 fn configured_archive(config: &WatchConfig) -> Option<PathBuf> {
     let path = expand_home(&config.path).ok()?;
     archive_identity(&path.join(&config.archive)).ok()
+}
+
+/// A started watcher's key outlives the idle timeout. A poisoned key store is logged: the watcher
+/// still runs, and its key idles out as before.
+fn keep_past_idle(keys: &Mutex<KeyStore>, archive: &Path) {
+    match custody::lock_keys(keys) {
+        Ok(mut store) => store.keep_past_idle(archive.to_path_buf()),
+        Err(e) => log::error!("watch {}: {e:#}; its key can idle out", archive.display()),
+    }
 }
 
 fn start_one(

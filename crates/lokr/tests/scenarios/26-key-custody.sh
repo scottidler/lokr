@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tier: fast
-# 26 Key custody: a key is dropped by the idle timeout; machine sleep saves a checkout edit and
+# 26 Key custody: a key is dropped by the idle timeout, but a watch archive's key is not; machine sleep saves a checkout edit and
 # drops every key; the screen lock of this uid's session drops every key; the lock of another
 # uid's session does not. The fake logind (`logind_signal`) stands in for the machine.
 # shellcheck source=lib.sh
@@ -20,6 +20,10 @@ key_dropped() {
 # `logged N PATTERN`: the daemon log holds at least N lines containing PATTERN.
 logged() {
     [ "$(grep -c -F -- "$2" "$DAEMON_LOG" 2>/dev/null || true)" -ge "$1" ]
+}
+
+only_inbox_unlocked() {
+    [ "$(lk status --format json | jq -c '.unlocked')" = "[\"$HOME/inbox/inbox.7z\"]" ]
 }
 
 unlock_box() {
@@ -42,6 +46,28 @@ lk_add "$HOME/box.7z" "$HOME/docs" <<<"$(pw "$P" "$P")" >/dev/null
 eq "the add cached the key" 1 "$(unlocked_count)"
 wait_for "the idle timeout dropped the key" 20 key_dropped
 failed "ls after the idle drop, no password" lkn ls "$HOME/box.7z"
+
+step "a watch archive's key outlives the idle timeout, so the watch keeps archiving"
+mkdir -p "$HOME/inbox"
+cat >"$XDG_CONFIG_HOME/lokr/lokr.yml" <<YAML
+keys:
+  idle-timeout: 3s
+watch:
+  - path: ~/inbox
+    patterns: ["*.txt"]
+    archive: inbox.7z
+    debounce: 1s
+YAML
+restart_daemon
+lk --password-stdin unlock "$HOME/inbox/inbox.7z" <<<"$(pw "$Q" "$Q")" >/dev/null
+lk --password-stdin unlock "$HOME/box.7z" <<<"$(pw "$P")" >/dev/null
+eq "both keys are cached" 2 "$(unlocked_count)"
+wait_for "the idle timeout dropped the box key" 20 only_inbox_unlocked
+sleep 4
+only_inbox_unlocked || fail "the idle timeout dropped the watch archive's key"
+gen "$HOME/inbox/note.txt" note 300
+wait_for "the watch archived note.txt" 20 gone "$HOME/inbox/note.txt"
+lkn ls "$HOME/inbox/inbox.7z" | grep -q 'note.txt' || fail "inbox.7z lacks note.txt"
 
 step "a long idle-timeout, so only the signals can drop a key"
 cat >"$XDG_CONFIG_HOME/lokr/lokr.yml" <<YAML
