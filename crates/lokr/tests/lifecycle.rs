@@ -1,6 +1,6 @@
 //! Real data end to end: the seeded default corpus (boundary sizes up to 8 MiB, incompressible and
 //! compressible bytes, odd names, a 255-byte name, a 32-level path) through add, checkout,
-//! checkin, replace, merge and rm against a real `lokr-daemon`. After every step the archive, and
+//! checkin, replace, rm and merge against a real `lokr-daemon`. After every step the archive, and
 //! every checkout tree, is compared to an in-memory model, both ways, by kind and bytes; the
 //! archive is decoded with sevenz-rust2 directly. Every daemon is reaped on drop.
 
@@ -251,40 +251,7 @@ fn lifecycle_round_trip_is_byte_identical() {
     );
     corpus::assert_archive_eq(&second_archive, SECOND_PW, &second);
 
-    // 6. Merge the first archive into the second. The first one's 1 MiB and 8 MiB files and the
-    // checkout's 100,000-byte file are inserted; its 65537.bin is renamed beside the second's.
-    let first_bytes = fs::read(&first_archive).expect("first archive");
-    let (expected, added, renamed, deduped) = merged(&first, &second);
-    assert!(renamed >= 3 && added > 0 && deduped > 0, "{added} {renamed} {deduped}");
-    let short = conflict_name("corpus/sizes/65537.bin", &Sha256Digest::of(&flipped), SuffixForm::Short);
-    assert_eq!(expected.bytes(&short), Some(flipped.as_slice()));
-    assert!(expected.bytes("corpus/sizes/8mib-plus-3.bin").is_some());
-    let out = lokr_ok(
-        &env,
-        &["merge", "first.7z", "second.7z"],
-        &format!("{FIRST_PW}\n{SECOND_PW}\n"),
-    );
-    assert!(
-        out.starts_with(&format!(
-            "merged {} into {}: added {added}, renamed {renamed}, deduped {deduped}\n",
-            env.shown(&first_archive),
-            env.shown(&second_archive)
-        )),
-        "{out}"
-    );
-    second = expected;
-    corpus::assert_archive_eq(&second_archive, SECOND_PW, &second);
-    assert_eq!(
-        fs::read(&first_archive).expect("first archive"),
-        first_bytes,
-        "merge never writes SRC"
-    );
-    let staged: Vec<_> = fs::read_dir(env.root().join("run/lokr/merge"))
-        .expect("merge staging root")
-        .collect();
-    assert!(staged.is_empty(), "merge staging left behind: {staged:?}");
-
-    // 7. Check out both, compare, check in.
+    // 6. Check out both, compare, check in.
     for (archive, password, model) in [
         (&first_archive, FIRST_PW, &first),
         (&second_archive, SECOND_PW, &second),
@@ -296,7 +263,7 @@ fn lifecycle_round_trip_is_byte_identical() {
         corpus::assert_archive_eq(archive, password, model);
     }
 
-    // 8. Remove from both archives, a literal subtree and a `--glob` pattern each, and compare
+    // 7. Remove from both archives, a literal subtree and a `--glob` pattern each, and compare
     // again: the archives, then a fresh checkout of each. The expected model is computed here from
     // the rules (a selected path takes its subtree; a glob's `*` stays in one segment and skips
     // hidden names), not read back from lokr.
@@ -334,6 +301,43 @@ fn lifecycle_round_trip_is_byte_identical() {
     assert!(second.get("corpus/only-second/notes.txt").is_none());
     assert!(second.get("corpus/small/note-07.txt").is_none());
     assert!(second.get("corpus/small/note-10.txt").is_some(), "`?` is one character");
+
+    // 8. Merge the first archive into the second, last: the merge consumes the first. The first
+    // one's 1 MiB and 8 MiB files and the checkout's 100,000-byte file are inserted; its
+    // 65537.bin is renamed beside the second's. Step 7's rm took the other shared names with
+    // other bytes (note-07, the report pdfs, level2's note-05) out of one side, so 65537.bin is
+    // the rename left.
+    let (expected, added, renamed, deduped) = merged(&first, &second);
+    assert!(renamed >= 1 && added > 0 && deduped > 0, "{added} {renamed} {deduped}");
+    let short = conflict_name("corpus/sizes/65537.bin", &Sha256Digest::of(&flipped), SuffixForm::Short);
+    assert_eq!(expected.bytes(&short), Some(flipped.as_slice()));
+    assert!(expected.bytes("corpus/sizes/8mib-plus-3.bin").is_some());
+    let out = lokr_ok(
+        &env,
+        &["merge", "first.7z", "second.7z"],
+        &format!("{FIRST_PW}\n{SECOND_PW}\n"),
+    );
+    assert!(
+        out.starts_with(&format!(
+            "merged {} into {}: added {added}, renamed {renamed}, deduped {deduped}\n",
+            env.shown(&first_archive),
+            env.shown(&second_archive)
+        )),
+        "{out}"
+    );
+    second = expected;
+    corpus::assert_archive_eq(&second_archive, SECOND_PW, &second);
+    assert!(!first_archive.exists(), "merge deletes SRC");
+    let staged: Vec<_> = fs::read_dir(env.root().join("run/lokr/merge"))
+        .expect("merge staging root")
+        .collect();
+    assert!(staged.is_empty(), "merge staging left behind: {staged:?}");
+
+    let dir = checkout(&env, &second_archive, SECOND_PW);
+    corpus::assert_tree_eq(&dir, &second);
+    let out = checkin(&env, &dir, SECOND_PW);
+    assert!(out.contains(": 0 files written back"), "{out}");
+    corpus::assert_archive_eq(&second_archive, SECOND_PW, &second);
     drop(daemon);
 }
 

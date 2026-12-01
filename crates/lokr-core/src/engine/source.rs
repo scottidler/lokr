@@ -57,6 +57,9 @@ pub struct EntryInfo {
     pub crc32: Option<u32>,
     /// The block holding the entry's data; `None` for entries without data.
     pub block: Option<usize>,
+    /// A 7z anti-item (a delete marker in an update archive). lokr never writes one; `kind`
+    /// reads it as an empty file or a directory.
+    pub anti: bool,
 }
 
 /// An archive opened with a key: its parsed header, plus the file to read blocks from.
@@ -89,8 +92,14 @@ pub fn open(path: &Path, key: &ArchiveKey) -> Result<OpenArchive, EngineError> {
 /// [`open`] with a raw password; the empty password opens an archive that needs none (a merge
 /// source whose header and blocks are plaintext).
 pub(crate) fn open_with(path: &Path, password: Password) -> Result<OpenArchive, EngineError> {
+    let file = File::open(path).map_err(|e| EngineError::io("cannot open archive", path, e))?;
+    open_file_with(path, file, password)
+}
+
+/// [`open_with`] over a file the caller already opened from `path` (merge opens SRC without
+/// following a symlink).
+pub(crate) fn open_file_with(path: &Path, mut file: File, password: Password) -> Result<OpenArchive, EngineError> {
     log::debug!("open: {}", path.display());
-    let mut file = File::open(path).map_err(|e| EngineError::io("cannot open archive", path, e))?;
     let stamp = ArchiveStamp::of(
         &file
             .metadata()
@@ -278,6 +287,7 @@ pub(crate) fn header_inventory(archive: &Archive) -> Vec<EntryInfo> {
                 size: entry.size(),
                 crc32: (kind == EntryKind::File && entry.has_crc).then_some(entry.crc as u32),
                 block: if kind == EntryKind::File { block } else { None },
+                anti: entry.is_anti_item(),
             }
         })
         .collect()

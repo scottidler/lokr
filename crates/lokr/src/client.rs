@@ -298,6 +298,7 @@ mod tests {
                 added: 1,
                 deduped: 0,
                 renamed: Vec::new(),
+                kept: None,
             },
         }
     }

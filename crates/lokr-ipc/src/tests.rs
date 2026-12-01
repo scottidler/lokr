@@ -129,6 +129,19 @@ fn every_response_round_trips() {
                 name: "a.pdf".into(),
                 saved_as: "a.lokr-0123abcd.pdf".into(),
             }],
+            kept: None,
+        },
+    });
+    roundtrip_response(Response::Ok {
+        result: OpResult::Merged {
+            added: 0,
+            deduped: 2,
+            renamed: Vec::new(),
+            kept: Some(KeptSource {
+                path: "/d/old.7z".into(),
+                left_at: "/d/.old.7z.lokr-del-7".into(),
+                reason: "SRC's name was taken".into(),
+            }),
         },
     });
     roundtrip_response(Response::Ok {
@@ -208,7 +221,7 @@ fn lock_wire_shape_is_tagged() {
     .unwrap();
     assert_eq!(
         line,
-        "{\"version\":1,\"type\":\"lock\",\"archive\":\"/a.7z\",\"all\":false}\n"
+        "{\"version\":2,\"type\":\"lock\",\"archive\":\"/a.7z\",\"all\":false}\n"
     );
     let shown = format!(
         "{:?}",
@@ -223,7 +236,7 @@ fn lock_wire_shape_is_tagged() {
 #[test]
 fn wire_shape_is_tagged_and_versioned() {
     let line = encode_line(Request::Status).unwrap();
-    assert_eq!(line, "{\"version\":1,\"type\":\"status\"}\n");
+    assert_eq!(line, "{\"version\":2,\"type\":\"status\"}\n");
     let line = encode_line(Request::Checkin {
         id_or_archive: "q".into(),
         prune: true,
@@ -231,7 +244,7 @@ fn wire_shape_is_tagged_and_versioned() {
     .unwrap();
     assert_eq!(
         line,
-        "{\"version\":1,\"type\":\"checkin\",\"id_or_archive\":\"q\",\"prune\":true}\n"
+        "{\"version\":2,\"type\":\"checkin\",\"id_or_archive\":\"q\",\"prune\":true}\n"
     );
 }
 
@@ -252,9 +265,9 @@ fn watcher_state_is_flattened_and_tagged() {
 #[test]
 fn version_mismatch_names_both_versions() {
     let err = decode_line::<Request>("{\"version\":99,\"type\":\"status\"}").unwrap_err();
-    assert_eq!(err, WireError::VersionMismatch { ours: 1, theirs: 99 });
+    assert_eq!(err, WireError::VersionMismatch { ours: 2, theirs: 99 });
     let text = err.to_string();
-    assert!(text.contains('1') && text.contains("99"), "{text}");
+    assert!(text.contains('2') && text.contains("99"), "{text}");
 }
 
 #[test]
@@ -268,7 +281,7 @@ fn missing_version_is_malformed() {
 #[test]
 fn unknown_type_and_garbage_are_malformed() {
     assert!(matches!(
-        decode_line::<Request>("{\"version\":1,\"type\":\"explode\"}"),
+        decode_line::<Request>("{\"version\":2,\"type\":\"explode\"}"),
         Err(WireError::Malformed(_))
     ));
     assert!(matches!(
@@ -323,7 +336,7 @@ fn remove_wire_shape_is_tagged() {
     .unwrap();
     assert_eq!(
         line,
-        "{\"version\":1,\"type\":\"remove\",\"archive\":\"/a.7z\",\"names\":[\"x\"],\"glob\":false}\n"
+        "{\"version\":2,\"type\":\"remove\",\"archive\":\"/a.7z\",\"names\":[\"x\"],\"glob\":false}\n"
     );
 }
 
@@ -391,7 +404,7 @@ fn list_round_trips_and_its_wire_shape_is_tagged() {
             archive: "/a.7z".into()
         })
         .unwrap(),
-        "{\"version\":1,\"type\":\"list\",\"archive\":\"/a.7z\"}\n"
+        "{\"version\":2,\"type\":\"list\",\"archive\":\"/a.7z\"}\n"
     );
 }
 
@@ -409,7 +422,7 @@ fn get_round_trips_and_its_wire_shape_is_tagged() {
     );
     assert_eq!(
         encode_line(request).unwrap(),
-        "{\"version\":1,\"type\":\"get\",\"archive\":\"/a.7z\",\"names\":[\"trip/a.jpg\",\"notes.txt\"],\"dir\":\"/out\"}\n"
+        "{\"version\":2,\"type\":\"get\",\"archive\":\"/a.7z\",\"names\":[\"trip/a.jpg\",\"notes.txt\"],\"dir\":\"/out\"}\n"
     );
     roundtrip_response(Response::Ok {
         result: OpResult::Got {
@@ -443,7 +456,7 @@ fn move_round_trips_and_its_wire_shape_is_tagged() {
     );
     assert_eq!(
         encode_line(request).unwrap(),
-        "{\"version\":1,\"type\":\"move\",\"archive\":\"/a.7z\",\"from\":[\"trip/a.jpg\",\"notes\"],\"to\":\"2024/\"}\n"
+        "{\"version\":2,\"type\":\"move\",\"archive\":\"/a.7z\",\"from\":[\"trip/a.jpg\",\"notes\"],\"to\":\"2024/\"}\n"
     );
     let moved = Response::Ok {
         result: OpResult::Moved {
@@ -482,7 +495,7 @@ fn ready_and_passwd_round_trip() {
         archive: "/a.7z".into(),
     })
     .unwrap();
-    assert_eq!(line, "{\"version\":1,\"type\":\"ready\",\"archive\":\"/a.7z\"}\n");
+    assert_eq!(line, "{\"version\":2,\"type\":\"ready\",\"archive\":\"/a.7z\"}\n");
 }
 
 #[test]

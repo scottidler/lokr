@@ -599,11 +599,12 @@ async fn merge_asks_for_each_archive_once_then_merges() {
             result: OpResult::Merged {
                 added: 1,
                 deduped: 0,
-                renamed: Vec::new()
+                renamed: Vec::new(),
+                kept: None,
             }
         }
     );
-    assert!(src.exists(), "SRC is never deleted");
+    assert!(!src.exists(), "SRC is deleted once DST holds every entry");
     assert_eq!(std::fs::read_dir(real.join("run/merge")).unwrap().count(), 0);
     drop(dir);
 }

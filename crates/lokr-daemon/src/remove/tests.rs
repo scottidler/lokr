@@ -67,6 +67,7 @@ fn info(name: &str, kind: lokr_core::engine::EntryKind, size: u64) -> EntryInfo 
         size,
         crc32: None,
         block: None,
+        anti: false,
     }
 }
 

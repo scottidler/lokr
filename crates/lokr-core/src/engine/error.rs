@@ -82,6 +82,15 @@ pub enum EngineError {
     #[error("{} holds entry {name:?} more than once", shown(.archive))]
     DuplicateEntry { archive: PathBuf, name: String },
 
+    /// A merge input whose inventory dedupe cannot prove against: a 7z anti-item in SRC or DST,
+    /// or a name DST holds twice. Refused before anything is staged or written.
+    #[error("{} holds {}; merge refuses it", shown(.archive), .why.holding(.entry))]
+    Unmergeable {
+        archive: PathBuf,
+        entry: String,
+        why: Unmergeable,
+    },
+
     #[error(transparent)]
     Collision(#[from] CollisionError),
 
@@ -123,6 +132,24 @@ pub enum EngineError {
         #[source]
         cause: Box<EngineError>,
     },
+}
+
+/// Why [`EngineError::Unmergeable`] refused an archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unmergeable {
+    /// The entry is a 7z anti-item: a delete marker, which reads as an empty file or a directory.
+    DeleteMarker,
+    /// DST holds the entry's name more than once.
+    DuplicateName,
+}
+
+impl Unmergeable {
+    fn holding(self, entry: &str) -> String {
+        match self {
+            Self::DeleteMarker => format!("a delete marker ({entry:?})"),
+            Self::DuplicateName => format!("{entry:?} twice"),
+        }
+    }
 }
 
 impl EngineError {

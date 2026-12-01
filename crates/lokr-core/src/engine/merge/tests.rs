@@ -10,7 +10,8 @@ use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMet
 
 use super::*;
 use crate::collision::CollisionError;
-use crate::engine::{ClashRule, LockDir, add, open};
+use crate::engine::{ClashRule, LockDir, PathHook, add, open};
+use crate::names;
 
 const SRC_PW: &str = "merge-source-password";
 const DST_PW: &str = "merge-destination-password";
@@ -21,6 +22,10 @@ fn src_key() -> ArchiveKey {
 
 fn dst_key() -> ArchiveKey {
     ArchiveKey::new(DST_PW).unwrap()
+}
+
+fn no_guard() -> Result<(), EngineError> {
+    Ok(())
 }
 
 fn sha(bytes: &[u8]) -> Sha256Digest {
@@ -81,6 +86,10 @@ impl Fixture {
     }
 
     fn merge(&self) -> Result<MergeReport, EngineError> {
+        self.merge_with(&WriteHooks::none())
+    }
+
+    fn merge_with(&self, hooks: &WriteHooks) -> Result<MergeReport, EngineError> {
         merge(
             &self.src(),
             Some(&src_key()),
@@ -88,8 +97,21 @@ impl Fixture {
             &dst_key(),
             &self.staging(),
             &self.locks(),
-            &WriteHooks::none(),
+            hooks,
+            no_guard,
         )
+    }
+
+    /// The names in the archives' dir, the staging and lock dirs aside: a leftover delete name
+    /// shows here.
+    fn archive_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.root())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "staging" && name != "locks")
+            .collect();
+        names.sort();
+        names
     }
 
     fn staging_is_empty(&self) -> bool {
@@ -118,6 +140,17 @@ fn actions(report: &MergeReport) -> Vec<(String, MergeAction)> {
 
 /// A sevenz archive outside lokr's settings: `aes` is `(password, num_cycles_power)`.
 fn foreign(path: &Path, aes: Option<(&str, u8)>, encrypt_header: bool, files: &[(&str, &[u8])]) {
+    foreign_with_anti(path, aes, encrypt_header, files, &[]);
+}
+
+/// [`foreign`], plus a 7z anti-item (a delete marker) for each of `anti`.
+fn foreign_with_anti(
+    path: &Path,
+    aes: Option<(&str, u8)>,
+    encrypt_header: bool,
+    files: &[(&str, &[u8])],
+    anti: &[&str],
+) {
     let mut writer = ArchiveWriter::create(path).unwrap();
     let mut methods = Vec::new();
     if let Some((password, power)) = aes {
@@ -131,6 +164,11 @@ fn foreign(path: &Path, aes: Option<(&str, u8)>, encrypt_header: bool, files: &[
     let entries = files.iter().map(|(name, _)| ArchiveEntry::new_file(name)).collect();
     let readers = files.iter().map(|(_, bytes)| SourceReader::new(*bytes)).collect();
     writer.push_archive_entries(entries, readers).unwrap();
+    for name in anti {
+        let mut marker = ArchiveEntry::new_file(name);
+        marker.is_anti_item = true;
+        writer.push_archive_entry::<&[u8]>(marker, None).unwrap();
+    }
     writer.finish().unwrap();
 }
 
@@ -153,8 +191,6 @@ fn merge_adds_new_dedupes_identical_and_renames_conflicts() {
             NewEntry::Dir { name: "hollow".into() },
         ],
     );
-    let src_before = fs::read(fx.src()).unwrap();
-
     let report = fx.merge().unwrap();
 
     let renamed = conflict_name("b.txt", &sha(b"src bravo"), SuffixForm::Short);
@@ -196,7 +232,8 @@ fn merge_adds_new_dedupes_identical_and_renames_conflicts() {
             .iter()
             .any(|e| e.name == "hollow" && e.kind == EntryKind::Dir)
     );
-    assert_eq!(fs::read(fx.src()).unwrap(), src_before, "SRC is never written");
+    assert_eq!(report.src, SrcOutcome::Deleted);
+    assert!(!fx.src().exists(), "SRC is deleted once DST holds every entry");
     assert!(fx.staging_is_empty(), "the staging dir is removed");
 }
 
@@ -258,6 +295,17 @@ fn remerge_dedupes_everything_and_writes_nothing() {
     fx.merge().unwrap();
     let after_first = fs::read(fx.dst()).unwrap();
 
+    // The first merge consumed SRC: a fresh SRC holds only what DST now has, the renamed entry
+    // under its own name, so it dedupes at the keep-both name.
+    fx.make(
+        &fx.src(),
+        &src_key(),
+        vec![
+            file("a.txt", b"src a"),
+            file("b.txt", b"bravo"),
+            NewEntry::Dir { name: "d".into() },
+        ],
+    );
     let report = fx.merge().unwrap();
     assert!(report.publish.is_none());
     assert!(
@@ -317,6 +365,7 @@ fn src_needing_no_password_or_with_a_plaintext_header_merges() {
         &fx.staging(),
         &fx.locks(),
         &WriteHooks::none(),
+        no_guard,
     )
     .unwrap();
     assert_eq!(actions(&report), vec![("plain.txt".to_string(), MergeAction::Added)]);
@@ -331,6 +380,7 @@ fn src_needing_no_password_or_with_a_plaintext_header_merges() {
         &fx.staging(),
         &fx.locks(),
         &WriteHooks::none(),
+        no_guard,
     )
     .unwrap();
     assert_eq!(
@@ -355,6 +405,7 @@ fn wrong_src_key_is_typed_and_writes_nothing() {
         &fx.staging(),
         &fx.locks(),
         &WriteHooks::none(),
+        no_guard,
     )
     .unwrap_err();
     assert!(matches!(err, EngineError::WrongPassword { .. }), "{err}");
@@ -375,6 +426,7 @@ fn same_archive_is_refused_by_identity_and_by_inode() {
         &fx.staging(),
         &fx.locks(),
         &WriteHooks::none(),
+        no_guard,
     )
     .unwrap_err();
     assert!(matches!(err, EngineError::SameArchive { .. }), "{err}");
@@ -389,6 +441,7 @@ fn same_archive_is_refused_by_identity_and_by_inode() {
         &fx.staging(),
         &fx.locks(),
         &WriteHooks::none(),
+        no_guard,
     )
     .unwrap_err();
     assert!(matches!(err, EngineError::SameArchive { .. }), "{err}");
@@ -415,6 +468,7 @@ fn weak_or_plaintext_dst_is_refused_before_anything_is_staged() {
             &fx.staging(),
             &fx.locks(),
             &WriteHooks::none(),
+            no_guard,
         )
         .unwrap_err();
         assert!(matches!(err, EngineError::Policy { .. }), "{name}: {err}");
@@ -447,6 +501,7 @@ fn failed_write_removes_the_staging_dir_and_leaves_dst() {
         &fx.staging(),
         &fx.locks(),
         &hooks,
+        no_guard,
     )
     .unwrap_err();
     assert!(matches!(err, EngineError::NotPublished { .. }), "{err}");
@@ -536,8 +591,336 @@ fn src_entry_with_a_dotdot_name_is_refused_before_staging() {
         &fx.staging(),
         &fx.locks(),
         &WriteHooks::none(),
+        no_guard,
     )
     .unwrap_err();
     assert!(matches!(err, EngineError::EntryName(_)), "{err}");
+    assert!(fx.staging_is_empty());
+}
+
+/// What a merge must leave when it does not delete SRC: SRC byte-identical at its own path, and no
+/// delete name beside it.
+fn assert_src_in_place(fx: &Fixture, src_before: &[u8]) {
+    assert_eq!(fs::read(fx.src()).unwrap(), src_before, "SRC left as it was");
+    assert_eq!(
+        fx.archive_names(),
+        vec!["dst.7z", "src.7z"],
+        "no delete name left behind"
+    );
+}
+
+#[test]
+fn src_is_deleted_after_a_written_merge() {
+    let fx = Fixture::new();
+    fx.make(&fx.dst(), &dst_key(), vec![file("a.txt", b"alpha")]);
+    fx.make(&fx.src(), &src_key(), vec![file("b.txt", b"bravo")]);
+    let report = fx.merge().unwrap();
+    assert!(report.publish.as_ref().is_some_and(Publish::is_published));
+    assert_eq!(report.src, SrcOutcome::Deleted);
+    assert_eq!(fx.archive_names(), vec!["dst.7z"], "SRC and its delete name are gone");
+    assert_eq!(
+        contents(&fx.dst(), &dst_key()),
+        expected(&[("a.txt", b"alpha"), ("b.txt", b"bravo")])
+    );
+}
+
+#[test]
+fn src_is_deleted_after_a_noop_merge() {
+    let fx = Fixture::new();
+    fx.make(&fx.dst(), &dst_key(), vec![file("a.txt", b"alpha")]);
+    fx.make(&fx.src(), &src_key(), vec![file("a.txt", b"alpha")]);
+    let dst_before = fs::read(fx.dst()).unwrap();
+    let report = fx.merge().unwrap();
+    assert!(report.publish.is_none(), "nothing written");
+    assert_eq!(report.src, SrcOutcome::Deleted);
+    assert_eq!(fs::read(fx.dst()).unwrap(), dst_before, "DST byte-identical");
+    assert_eq!(fx.archive_names(), vec!["dst.7z"]);
+}
+
+#[test]
+fn src_is_kept_when_dst_durability_is_uncertain() {
+    // Written: the dir fsync after the rename fails. No-op: the fsync of the unchanged DST fails.
+    for (case, src_entry, hooks) in [
+        (
+            "written",
+            file("b.txt", b"bravo"),
+            WriteHooks {
+                after_rename: Some(Box::new(|_| Err(io::Error::other("injected dir fsync")))),
+                ..WriteHooks::default()
+            },
+        ),
+        (
+            "no-op",
+            file("a.txt", b"alpha"),
+            WriteHooks {
+                before_unchanged_sync: Some(Box::new(|_| Err(io::Error::other("injected fsync")))),
+                ..WriteHooks::default()
+            },
+        ),
+    ] {
+        let fx = Fixture::new();
+        fx.make(&fx.dst(), &dst_key(), vec![file("a.txt", b"alpha")]);
+        fx.make(&fx.src(), &src_key(), vec![src_entry]);
+        let src_before = fs::read(fx.src()).unwrap();
+        let report = fx.merge_with(&hooks).unwrap();
+        assert!(
+            matches!(report.publish, Some(Publish::PublishedUncertain { .. })),
+            "{case}: {:?}",
+            report.publish
+        );
+        assert_eq!(report.src, SrcOutcome::Untouched, "{case}");
+        assert_src_in_place(&fx, &src_before);
+    }
+}
+
+#[test]
+fn src_is_untouched_when_not_published() {
+    let fx = Fixture::new();
+    fx.make(&fx.dst(), &dst_key(), vec![file("a.txt", b"alpha")]);
+    fx.make(&fx.src(), &src_key(), vec![file("b.txt", b"bravo")]);
+    let (src_before, dst_before) = (fs::read(fx.src()).unwrap(), fs::read(fx.dst()).unwrap());
+    let hooks = WriteHooks {
+        before_rename: Some(Box::new(|_| Err(io::Error::other("injected")))),
+        ..WriteHooks::default()
+    };
+    let err = fx.merge_with(&hooks).unwrap_err();
+    assert!(matches!(err, EngineError::NotPublished { .. }), "{err}");
+    assert_eq!(fs::read(fx.dst()).unwrap(), dst_before);
+    assert_src_in_place(&fx, &src_before);
+}
+
+/// A guard's own error type, so the test proves the refusal comes back as is.
+#[derive(Debug)]
+enum GuardError {
+    Refused,
+    Engine(EngineError),
+}
+
+impl From<EngineError> for GuardError {
+    fn from(e: EngineError) -> Self {
+        Self::Engine(e)
+    }
+}
+
+#[test]
+fn src_is_untouched_on_guard_refusal() {
+    let fx = Fixture::new();
+    fx.make(&fx.dst(), &dst_key(), vec![file("a.txt", b"alpha")]);
+    fx.make(&fx.src(), &src_key(), vec![file("b.txt", b"bravo")]);
+    let (src_before, dst_before) = (fs::read(fx.src()).unwrap(), fs::read(fx.dst()).unwrap());
+    let locks = fx.locks();
+    let (src, dst) = (fx.src(), fx.dst());
+    let guard = || -> Result<(), GuardError> {
+        // The guard runs under both archive locks.
+        for archive in [&src, &dst] {
+            let file = File::options().write(true).open(locks.lock_path(archive)).unwrap();
+            assert!(
+                fd_lock::RwLock::new(file).try_write().is_err(),
+                "{} is not locked while the guard runs",
+                archive.display()
+            );
+        }
+        Err(GuardError::Refused)
+    };
+    let err = merge(
+        &fx.src(),
+        Some(&src_key()),
+        &fx.dst(),
+        &dst_key(),
+        &fx.staging(),
+        &fx.locks(),
+        &WriteHooks::none(),
+        guard,
+    )
+    .unwrap_err();
+    match err {
+        GuardError::Refused => {}
+        GuardError::Engine(e) => panic!("expected the guard's refusal, got {e}"),
+    }
+    assert_eq!(fs::read(fx.dst()).unwrap(), dst_before);
+    assert_src_in_place(&fx, &src_before);
+    assert!(fx.staging_is_empty(), "nothing staged");
+}
+
+#[test]
+fn noop_merge_with_changed_dst_keeps_src() {
+    let fx = Fixture::new();
+    fx.make(&fx.dst(), &dst_key(), vec![file("a.txt", b"alpha")]);
+    fx.make(&fx.src(), &src_key(), vec![file("a.txt", b"alpha")]);
+    let src_before = fs::read(fx.src()).unwrap();
+    // Another writer changes DST after it was opened: the no-op's stamp check must catch it.
+    let hooks = WriteHooks {
+        before_unchanged_sync: Some(Box::new(|dst| {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(dst)
+                .and_then(|mut f| io::Write::write_all(&mut f, b"!"))
+        })),
+        ..WriteHooks::default()
+    };
+    let err = fx.merge_with(&hooks).unwrap_err();
+    assert!(matches!(err, EngineError::ArchiveChanged { .. }), "{err}");
+    assert_src_in_place(&fx, &src_before);
+}
+
+#[test]
+fn src_changed_before_delete_is_kept() {
+    // An append changes size, mtime and ctime; a chmod changes ctime alone.
+    let append: PathHook = Box::new(|src| {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(src)
+            .and_then(|mut f| io::Write::write_all(&mut f, b"!"))
+    });
+    let chmod: PathHook = Box::new(|src| {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(src)?.permissions().mode();
+        fs::set_permissions(src, fs::Permissions::from_mode(mode ^ 0o040))
+    });
+    for (case, hook) in [("append", append), ("chmod", chmod)] {
+        let fx = Fixture::new();
+        fx.make(&fx.dst(), &dst_key(), vec![file("a.txt", b"alpha")]);
+        fx.make(&fx.src(), &src_key(), vec![file("b.txt", b"bravo")]);
+        let hooks = WriteHooks {
+            before_src_delete: Some(hook),
+            ..WriteHooks::default()
+        };
+        let report = fx.merge_with(&hooks).unwrap();
+        assert!(report.publish.as_ref().is_some_and(Publish::is_published), "{case}");
+        assert_eq!(
+            report.src,
+            SrcOutcome::Kept {
+                left_at: fx.src(),
+                reason: delete::SRC_CHANGED.to_string(),
+            },
+            "{case}"
+        );
+        assert_eq!(fx.archive_names(), vec!["dst.7z", "src.7z"], "{case}");
+        assert_eq!(
+            contents(&fx.dst(), &dst_key()),
+            expected(&[("a.txt", b"alpha"), ("b.txt", b"bravo")]),
+            "{case}: DST published"
+        );
+    }
+}
+
+#[test]
+fn restore_with_src_name_taken_reports_staged_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.7z");
+    let staged = names::delete_staging_path(&src);
+    let merged = dir.path().join("merged");
+    fs::write(&merged, b"the inode merged").unwrap();
+    let before = delete::SrcStamp::of(&fs::symlink_metadata(&merged).unwrap());
+
+    // The staged name holds another inode, and SRC's name was taken again: both stay.
+    fs::write(&staged, b"swapped in").unwrap();
+    fs::write(&src, b"a new SRC").unwrap();
+    assert_eq!(
+        delete::unlink_staged(&src, &staged, &before),
+        SrcOutcome::Kept {
+            left_at: staged.clone(),
+            reason: delete::SRC_NAME_TAKEN.to_string(),
+        }
+    );
+    assert_eq!(fs::read(&staged).unwrap(), b"swapped in");
+    assert_eq!(fs::read(&src).unwrap(), b"a new SRC");
+
+    // SRC's name free: the stranger goes back under it.
+    fs::remove_file(&src).unwrap();
+    assert_eq!(
+        delete::unlink_staged(&src, &staged, &before),
+        SrcOutcome::Kept {
+            left_at: src.clone(),
+            reason: delete::SRC_CHANGED.to_string(),
+        }
+    );
+    assert_eq!(fs::read(&src).unwrap(), b"swapped in");
+    assert!(!staged.exists());
+
+    // The staged name holds the inode merged: unlinked.
+    fs::rename(&merged, &staged).unwrap();
+    assert_eq!(delete::unlink_staged(&src, &staged, &before), SrcOutcome::Deleted);
+    assert!(!staged.exists());
+}
+
+#[test]
+fn anti_item_in_src_or_dst_is_refused() {
+    // SRC: a plaintext archive with a delete marker.
+    let fx = Fixture::new();
+    fx.make(&fx.dst(), &dst_key(), vec![file("a.txt", b"alpha")]);
+    foreign_with_anti(&fx.src(), None, false, &[("b.txt", b"bravo")], &["gone.txt"]);
+    let (src_before, dst_before) = (fs::read(fx.src()).unwrap(), fs::read(fx.dst()).unwrap());
+    let err = merge(
+        &fx.src(),
+        None,
+        &fx.dst(),
+        &dst_key(),
+        &fx.staging(),
+        &fx.locks(),
+        &WriteHooks::none(),
+        no_guard,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            EngineError::Unmergeable { archive, entry, why: Unmergeable::DeleteMarker }
+                if *archive == fx.src() && entry == "gone.txt"
+        ),
+        "{err}"
+    );
+    assert!(err.to_string().contains("holds a delete marker"), "{err}");
+    assert_eq!(fs::read(fx.dst()).unwrap(), dst_before);
+    assert_src_in_place(&fx, &src_before);
+    assert!(fx.staging_is_empty());
+
+    // DST: a policy-accepted archive whose delete marker would dedupe SRC's real empty file.
+    let fx = Fixture::new();
+    foreign_with_anti(
+        &fx.dst(),
+        Some((DST_PW, 19)),
+        true,
+        &[("a.txt", b"alpha")],
+        &["empty.dat"],
+    );
+    fx.make(&fx.src(), &src_key(), vec![file("empty.dat", b"")]);
+    let (src_before, dst_before) = (fs::read(fx.src()).unwrap(), fs::read(fx.dst()).unwrap());
+    let err = fx.merge().unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            EngineError::Unmergeable { archive, entry, why: Unmergeable::DeleteMarker }
+                if *archive == fx.dst() && entry == "empty.dat"
+        ),
+        "{err}"
+    );
+    assert_eq!(fs::read(fx.dst()).unwrap(), dst_before);
+    assert_src_in_place(&fx, &src_before);
+}
+
+#[test]
+fn duplicate_dst_name_is_refused() {
+    let fx = Fixture::new();
+    foreign(
+        &fx.dst(),
+        Some((DST_PW, 19)),
+        true,
+        &[("a.txt", b"first"), ("a.txt", b"second")],
+    );
+    fx.make(&fx.src(), &src_key(), vec![file("a.txt", b"first")]);
+    let (src_before, dst_before) = (fs::read(fx.src()).unwrap(), fs::read(fx.dst()).unwrap());
+    let err = fx.merge().unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            EngineError::Unmergeable { archive, entry, why: Unmergeable::DuplicateName }
+                if *archive == fx.dst() && entry == "a.txt"
+        ),
+        "{err}"
+    );
+    assert!(err.to_string().ends_with("twice; merge refuses it"), "{err}");
+    assert_eq!(fs::read(fx.dst()).unwrap(), dst_before);
+    assert_src_in_place(&fx, &src_before);
     assert!(fx.staging_is_empty());
 }

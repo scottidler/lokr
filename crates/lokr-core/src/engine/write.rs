@@ -832,6 +832,7 @@ mod tests {
             size: 1,
             crc32: None,
             block,
+            anti: false,
         };
         let inventory = [
             entry("drop1", Some(0)),

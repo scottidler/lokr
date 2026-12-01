@@ -22,7 +22,7 @@ use eyre::{Result, bail, eyre};
 use lokr_core::display::shown;
 use lokr_core::engine::{
     self, ArchiveKey, ClashRule, EngineError, ExtractHooks, LockDir, MergeAction, PathHook, PolicyViolation, Publish,
-    RekeyHooks, RekeyKeys, WriteHooks,
+    RekeyHooks, RekeyKeys, SrcOutcome, WriteHooks,
 };
 use lokr_ipc::{
     AddPath, AddedEntry, KeptSource, MAX_LINE_BYTES, MemoryLock, OpResult, Request, Response, SavedAs, StatusReport,
@@ -575,7 +575,9 @@ fn add(daemon: &Daemon, archive: &str, paths: &[AddPath], cwd: &str, replace: bo
 /// Everything that can fail without a key fails first: the same archive twice, a missing
 /// archive, a DST whose header is plaintext. Then SRC's key (none for a SRC that needs none), then
 /// DST's, so a merge across two passwords asks at most twice. Then the merge itself, with plaintext
-/// staged only under the runtime dir.
+/// staged only under the runtime dir: under both archive locks, a live checkout of SRC refuses it
+/// (a checkout registers under SRC's lock, so none can start between the check and the delete).
+/// SRC deleted is the plain reply; SRC kept is named in `kept`.
 fn merge(daemon: &Daemon, src: &str, dst: &str) -> Result<Response> {
     let src = custody::identity_of(src)?;
     let dst = custody::identity_of(dst)?;
@@ -618,10 +620,37 @@ fn merge(daemon: &Daemon, src: &str, dst: &str) -> Result<Response> {
         &staging,
         &daemon.locks()?,
         &WriteHooks::none(),
+        || -> Result<()> {
+            let live = daemon.checkouts.live_of(&src)?;
+            if !live.is_empty() {
+                bail!(
+                    "{} has a live checkout ({}); check it in first",
+                    shown(&src),
+                    live.join(", ")
+                );
+            }
+            Ok(())
+        },
     )?;
     if let Some(Publish::PublishedUncertain { error }) = &report.publish {
-        bail!("archive written, durability not confirmed: {error}");
+        bail!(
+            "archive written, durability not confirmed: {error}; {} kept",
+            shown(&src)
+        );
     }
+    let kept = match report.src {
+        SrcOutcome::Deleted => None,
+        SrcOutcome::Kept { left_at, reason } => Some(KeptSource {
+            path: src.display().to_string(),
+            left_at: left_at.display().to_string(),
+            reason,
+        }),
+        SrcOutcome::Untouched => bail!(
+            "merge left {} untouched without a durability error; {} kept",
+            shown(&dst),
+            shown(&src)
+        ),
+    };
     let (mut added, mut deduped) = (0, 0);
     let mut saved_as = Vec::new();
     for item in report.items {
@@ -645,6 +674,7 @@ fn merge(daemon: &Daemon, src: &str, dst: &str) -> Result<Response> {
             added,
             deduped,
             renamed: saved_as,
+            kept,
         },
     })
 }

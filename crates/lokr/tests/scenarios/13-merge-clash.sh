@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # tier: fast
 # 13 Merge with different passwords and a clash: old.7z (Q) merges into vault.7z (P) with both
-# passwords on stdin; a same-named entry with other bytes is kept as .lokr-<8hex>.
+# passwords on stdin; a same-named entry with other bytes is kept as .lokr-<8hex>, and old.7z is
+# deleted.
 # shellcheck source=lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 sandbox
@@ -29,7 +30,6 @@ vault-only.pdf file 4000"
 assert_ls "$HOME/old.7z" "shared.txt file 1600
 same.txt file 900
 old-only.pdf file 4400"
-old_sha=$(sha "$HOME/old.7z")
 
 step "restart, merge with SRC then DST password on stdin"
 restart_daemon
@@ -39,7 +39,7 @@ same.txt file 900
 vault-only.pdf file 4000
 old-only.pdf file 4400
 $kept file 1600"
-eq "merge never writes SRC" "$old_sha" "$(sha "$HOME/old.7z")"
+gone "$HOME/old.7z" || fail "merge left SRC $HOME/old.7z"
 
 step "every source file comes back from the vault"
 mkdir out

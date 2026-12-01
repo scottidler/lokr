@@ -484,8 +484,9 @@ fn cmd_checkin(
     }
 }
 
-/// SRC is never written to or deleted. Each SRC entry DST already holds is deduped; one whose name
-/// holds other content in DST is added under its keep-both name, and named here.
+/// Each SRC entry DST already holds is deduped; one whose name holds other content in DST is added
+/// under its keep-both name, and named here. Once DST durably holds every entry the daemon deletes
+/// SRC; a SRC it kept is named after the counts, and the exit is 1.
 fn cmd_merge(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource, src: &Path, dst: &Path) -> Result<()> {
     let src = identity(src)?;
     let dst = identity(dst)?;
@@ -498,6 +499,7 @@ fn cmd_merge(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource, 
             added,
             deduped,
             renamed,
+            kept,
         } => {
             println!(
                 "merged {} into {}: added {added}, renamed {}, deduped {deduped}",
@@ -505,15 +507,24 @@ fn cmd_merge(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource, 
                 shown(&dst),
                 renamed.len()
             );
-            for kept in renamed {
+            for saved in renamed {
                 println!(
                     "  {} holds other content in {}; the incoming entry is saved as {}",
-                    kept.name,
+                    saved.name,
                     shown(&dst),
-                    kept.saved_as
+                    saved.saved_as
                 );
             }
-            Ok(())
+            match kept {
+                None => Ok(()),
+                Some(k) if k.left_at == k.path => bail!("{} merged but not deleted: {}", shown(&k.path), k.reason),
+                Some(k) => bail!(
+                    "{} merged but not deleted (now at {}): {}",
+                    shown(&k.path),
+                    shown(&k.left_at),
+                    k.reason
+                ),
+            }
         }
         other => bail!("unexpected response to merge: {other:?}"),
     }

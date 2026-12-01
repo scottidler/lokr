@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Checkout ids are 8 lowercase hex digits: safe as a file name, never a path.
 pub const CHECKOUT_ID_LEN: usize = 8;
@@ -271,6 +271,8 @@ pub enum OpResult {
         deduped: u32,
         /// SRC entries whose name holds other content in DST, added under the keep-both name.
         renamed: Vec<SavedAs>,
+        /// SRC when DST holds every entry but SRC was not deleted; `None` when SRC was deleted.
+        kept: Option<KeptSource>,
     },
     Removed {
         /// Entries removed.
@@ -349,7 +351,7 @@ pub struct AddedEntry {
     pub kept_both_of: Option<String>,
 }
 
-/// A source `add` archived but did not delete.
+/// A source `add` archived but did not delete, or a SRC `merge` merged but did not delete.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeptSource {
     /// The source as added.

@@ -274,7 +274,6 @@ fn stress_merge_large_files() {
     add_in_setup(&mut s, &src, "src.7z", "big", SECOND_PW);
     s.stop();
 
-    let src_before = file_digest(&src_archive);
     let renamed = conflict_name(
         "big/conflict.bin",
         &Sha256Digest::of_reader(&mut incoming.reader()).expect("hash"),
@@ -312,9 +311,8 @@ fn stress_merge_large_files() {
         .map(|e| e.expect("entry").path())
         .collect();
     assert!(left.is_empty(), "staging left behind: {left:?}");
-    assert_eq!(file_digest(&src_archive), src_before, "merge never writes SRC");
+    assert!(!src_archive.exists(), "merge deletes SRC");
     corpus::assert_archive_eq(&dst_archive, PW, &dst);
-    corpus::assert_archive_eq(&src_archive, SECOND_PW, &src);
     s.finish();
 }
 
@@ -538,21 +536,27 @@ fn stress_many_files() {
     assert!(out.contains(": 0 files written back"), "{out}");
     s.stop();
 
+    // The merge consumes its SRC: merge a byte copy, so box.7z stays for the rm below.
+    let copy = s.env.work().join("box-copy.7z");
+    s.start_setup();
+    fs::copy(&archive, &copy).expect("copy box.7z");
+    s.stop();
     let out = s.measure(
         "3 merge 5,000 files into a second archive",
         Bound::Recorded,
-        &[(&archive, PW), (&second_archive, SECOND_PW)],
-        |env| lokr_ok(env, &["merge", "box.7z", "second.7z"], ""),
+        &[(&copy, PW), (&second_archive, SECOND_PW)],
+        |env| lokr_ok(env, &["merge", "box-copy.7z", "second.7z"], ""),
     );
     assert_eq!(
         out,
         format!(
             "merged {} into {}: added {}, renamed 0, deduped 0\n",
-            s.env.shown(&archive),
+            s.env.shown(&copy),
             s.env.shown(&second_archive),
             model.len()
         )
     );
+    assert!(!copy.exists(), "merge deletes SRC");
     for (name, entry) in model.entries() {
         match entry {
             ModelEntry::Dir => second.dir(name.clone()),

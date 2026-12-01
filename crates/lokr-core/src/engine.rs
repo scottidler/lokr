@@ -26,13 +26,13 @@ mod write_back;
 
 pub use add::{AddAction, AddReport, AddedItem, ClashRule, add, add_and_then};
 pub use crypto::{ArchiveKey, KDF_NUM_CYCLES_POWER, forget_derived_key};
-pub use error::{EngineError, PolicyViolation, SpecProblem};
+pub use error::{EngineError, PolicyViolation, SpecProblem, Unmergeable};
 pub use extract::{Extracted, extract};
 pub use get::{GetReport, Placement, get};
 pub use hooks::{ExtractHooks, FreeSpaceHook, NameHook, PathHook, RekeyHooks, WriteHooks};
 pub use inventory::{Crc32Display, InventoryMismatch};
 pub use lock::{LockDir, lock_order, with_archive_lock, with_two_archive_locks};
-pub use merge::{MergeAction, MergeItem, MergeReport, merge};
+pub use merge::{MergeAction, MergeItem, MergeReport, SrcOutcome, merge};
 pub use protection::{Protection, check_block_password, protection};
 pub use rekey::{RekeyKeys, RekeyReport, rekey};
 pub use remove::{RemoveReport, remove};

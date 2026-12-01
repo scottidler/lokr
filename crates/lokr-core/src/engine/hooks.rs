@@ -22,6 +22,10 @@ pub struct WriteHooks {
     /// Runs on the archive before the fsync of a write that found nothing to write (every input
     /// already held). An error is a failed fsync: `PublishedUncertain`.
     pub before_unchanged_sync: Option<PathHook>,
+    /// Runs on a merge's SRC after DST is published or confirmed unchanged, before SRC's stamp is
+    /// checked for the delete. It may change SRC to prove the check keeps it; an error keeps SRC
+    /// in place.
+    pub before_src_delete: Option<PathHook>,
     /// Maps a raw-copied entry's name to the name written for it. The production mapping is the
     /// identity; a test swaps names to prove the gate checks name-to-content binding.
     pub raw_entry_name: Option<NameHook>,
@@ -54,6 +58,7 @@ impl fmt::Debug for WriteHooks {
             .field("before_rename", &self.before_rename.is_some())
             .field("after_rename", &self.after_rename.is_some())
             .field("before_unchanged_sync", &self.before_unchanged_sync.is_some())
+            .field("before_src_delete", &self.before_src_delete.is_some())
             .field("raw_entry_name", &self.raw_entry_name.is_some())
             .finish()
     }

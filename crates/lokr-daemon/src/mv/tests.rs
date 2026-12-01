@@ -20,6 +20,7 @@ fn entries(list: &[&str]) -> Vec<EntryInfo> {
                 size: 0,
                 crc32: None,
                 block: None,
+                anti: false,
             }
         })
         .collect()

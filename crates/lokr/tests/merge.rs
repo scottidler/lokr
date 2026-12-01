@@ -165,7 +165,6 @@ fn merge_identical_entry_once() {
         SRC_PW,
         vec![file("same.txt", b"same bytes"), file("b.txt", b"only in src")],
     );
-    let src_before = fs::read(&src).expect("read src");
     let daemon = env.start_daemon();
 
     // One password: DST's key is found by probing with SRC's.
@@ -188,11 +187,7 @@ fn merge_identical_entry_once() {
     );
     let names = entry_names(&dst, SRC_PW);
     assert_eq!(names.iter().filter(|n| *n == "same.txt").count(), 1, "{names:?}");
-    assert_eq!(
-        fs::read(&src).expect("src kept"),
-        src_before,
-        "SRC is never written or deleted"
-    );
+    assert!(!src.exists(), "SRC is deleted once DST holds every entry");
     assert_staging_empty(&env);
     drop(daemon);
 }
@@ -238,6 +233,9 @@ fn merge_conflict_with_occupied_suffix() {
         vec![file("a.txt", b"dst a"), file(&short, b"occupant")],
     );
     make(&env, "src.7z", DST_PW, vec![file("a.txt", b"incoming")]);
+    // The first merge consumes src.7z: the blocked merge gets its own copy.
+    let blocked_src = make(&env, "blocked-src.7z", DST_PW, vec![file("a.txt", b"incoming")]);
+    let blocked_src_before = fs::read(&blocked_src).expect("read blocked src");
     // The full-hash name is taken too: an error before anything is written.
     let blocked = make(
         &env,
@@ -259,7 +257,7 @@ fn merge_conflict_with_occupied_suffix() {
         expected(&[("a.txt", b"dst a"), (&short, b"occupant"), (&full, b"incoming")])
     );
 
-    let out = merge(&env, "src.7z", "blocked.7z", "");
+    let out = merge(&env, "blocked-src.7z", "blocked.7z", &format!("{DST_PW}\n"));
     assert_eq!(out.status.code(), Some(1));
     let stderr = text(&out.stderr);
     assert!(
@@ -271,37 +269,45 @@ fn merge_conflict_with_occupied_suffix() {
         blocked_before,
         "DST not rewritten"
     );
+    assert_eq!(
+        fs::read(&blocked_src).expect("read blocked src"),
+        blocked_src_before,
+        "a failed merge keeps SRC"
+    );
     assert_staging_empty(&env);
     drop(daemon);
 }
 
+/// The second merge of the same entries finds DST already holding everything: DST is not
+/// rewritten, and that SRC is deleted too.
 #[test]
 fn merge_twice_is_idempotent() {
     let env = Env::new();
     let dst = make(&env, "dst.7z", DST_PW, vec![file("a.txt", b"dst a")]);
-    make(
-        &env,
-        "src.7z",
-        DST_PW,
+    let entries = || {
         vec![
             file("a.txt", b"src a"),
             file("b.txt", b"bravo"),
             file("empty.dat", b""),
             NewEntry::Dir { name: "hollow".into() },
-        ],
-    );
+        ]
+    };
+    let src = make(&env, "src.7z", DST_PW, entries());
     let daemon = env.start_daemon();
 
     let first = merge_ok(&env, "src.7z", "dst.7z", &format!("{DST_PW}\n"));
     assert!(first.contains("added 3, renamed 1, deduped 0"), "{first}");
+    assert!(!src.exists(), "the first merge consumed SRC");
     let after_first = fs::read(&dst).expect("read dst");
     let names_after_first = entry_names(&dst, DST_PW);
 
-    // The key is cached now: no password is read.
+    // A fresh SRC holding the same entries. The key is cached now: no password is read.
+    make(&env, "src.7z", DST_PW, entries());
     let second = merge_ok(&env, "src.7z", "dst.7z", "");
     assert!(second.contains("added 0, renamed 0, deduped 4"), "{second}");
-    assert_eq!(fs::read(&dst).expect("read dst"), after_first, "DST not rewritten");
+    assert_eq!(fs::read(&dst).expect("read dst"), after_first, "DST byte-identical");
     assert_eq!(entry_names(&dst, DST_PW), names_after_first);
+    assert!(!src.exists(), "a merge that writes nothing still deletes SRC");
     assert_staging_empty(&env);
     drop(daemon);
 }
