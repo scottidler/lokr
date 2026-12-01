@@ -924,3 +924,110 @@ fn duplicate_dst_name_is_refused() {
     assert_src_in_place(&fx, &src_before);
     assert!(fx.staging_is_empty());
 }
+
+#[test]
+fn invalid_dst_name_is_refused() {
+    // A policy-accepted DST holding a name `get` refuses: a no-op merge would dedupe SRC's entry
+    // against it and delete SRC, leaving the entry in an archive lokr cannot read out.
+    let fx = Fixture::new();
+    foreign(
+        &fx.dst(),
+        Some((DST_PW, 19)),
+        true,
+        &[("b.txt", b"bravo"), ("dir/./c.txt", b"charlie")],
+    );
+    fx.make(&fx.src(), &src_key(), vec![file("b.txt", b"bravo")]);
+    let (src_before, dst_before) = (fs::read(fx.src()).unwrap(), fs::read(fx.dst()).unwrap());
+    let err = fx.merge().unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            EngineError::Unmergeable { archive, entry, why: Unmergeable::InvalidName }
+                if *archive == fx.dst() && entry == "dir/./c.txt"
+        ),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .ends_with("an invalid entry name (\"dir/./c.txt\"); merge refuses it"),
+        "{err}"
+    );
+    assert_eq!(fs::read(fx.dst()).unwrap(), dst_before);
+    assert_src_in_place(&fx, &src_before);
+    assert!(fx.staging_is_empty());
+}
+
+#[test]
+fn lokr_internal_src_is_refused_before_any_lock() {
+    // DST's own temp name for this process is the one the write's temp-file setup would remove.
+    for name in [
+        names::temp_path(Path::new("dst.7z")),
+        names::delete_staging_path(Path::new("src.7z")),
+    ] {
+        let fx = Fixture::new();
+        fx.make(&fx.dst(), &dst_key(), vec![file("a.txt", b"alpha")]);
+        let src = fx.root().join(&name);
+        fx.make(&src, &src_key(), vec![file("b.txt", b"bravo")]);
+        let (src_before, dst_before) = (fs::read(&src).unwrap(), fs::read(fx.dst()).unwrap());
+        let locks_before = fs::read_dir(fx.locks().path()).unwrap().count();
+        let err = merge(
+            &src,
+            Some(&src_key()),
+            &fx.dst(),
+            &dst_key(),
+            &fx.staging(),
+            &fx.locks(),
+            &WriteHooks::none(),
+            no_guard,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, EngineError::LokrInternalSource { archive } if *archive == src),
+            "{}: {err}",
+            name.display()
+        );
+        assert!(err.to_string().ends_with("lokr owns it, so it is not merged"), "{err}");
+        assert_eq!(fs::read(&src).unwrap(), src_before, "{}", name.display());
+        assert_eq!(fs::read(fx.dst()).unwrap(), dst_before, "{}", name.display());
+        assert_eq!(
+            fs::read_dir(fx.locks().path()).unwrap().count(),
+            locks_before,
+            "{}: no lock file created, so no lock taken",
+            name.display()
+        );
+    }
+}
+
+#[test]
+fn src_kept_when_its_delete_name_is_taken() {
+    // A stranger at SRC's delete name: the no-replace rename in `stage_and_unlink` fails, so SRC
+    // stays at its own path and the stranger is untouched.
+    let fx = Fixture::new();
+    fx.make(&fx.dst(), &dst_key(), vec![file("a.txt", b"alpha")]);
+    fx.make(&fx.src(), &src_key(), vec![file("b.txt", b"bravo")]);
+    let src_before = fs::read(fx.src()).unwrap();
+    let staged = names::delete_staging_path(&fx.src());
+    let squat = staged.clone();
+    let hooks = WriteHooks {
+        before_src_delete: Some(Box::new(move |_| fs::write(&squat, b"a stranger"))),
+        ..WriteHooks::default()
+    };
+    let report = fx.merge_with(&hooks).unwrap();
+    assert!(report.publish.as_ref().is_some_and(Publish::is_published));
+    match &report.src {
+        SrcOutcome::Kept { left_at, reason } => {
+            assert_eq!(*left_at, fx.src());
+            assert!(
+                reason.starts_with(&format!("cannot rename SRC to {}:", staged.display())),
+                "{reason}"
+            );
+        }
+        other => panic!("SRC must be kept, got {other:?}"),
+    }
+    assert_eq!(fs::read(fx.src()).unwrap(), src_before, "SRC left as it was");
+    assert_eq!(fs::read(&staged).unwrap(), b"a stranger");
+    assert_eq!(
+        contents(&fx.dst(), &dst_key()),
+        expected(&[("a.txt", b"alpha"), ("b.txt", b"bravo")])
+    );
+}

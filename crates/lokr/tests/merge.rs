@@ -13,6 +13,7 @@ use common::{Env, text};
 use lokr_core::collision::{SuffixForm, conflict_name};
 use lokr_core::digest::Sha256Digest;
 use lokr_core::engine::{self, ArchiveKey, ClashRule, EngineError, EntrySource, NewEntry, WriteHooks};
+use lokr_core::names;
 use sevenz_rust2::encoder_options::AesEncoderOptions;
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, Password, SourceReader};
 
@@ -147,26 +148,20 @@ fn merge_refuses_a_symlink_dst() {
     drop(daemon);
 }
 
-/// SRC kept at its own path: the merge succeeded and DST holds the entries, but SRC's directory
-/// refuses the delete rename, so the CLI prints the merge lines and exits 1 naming the reason.
+/// SRC kept at its own path: the merge succeeded and DST holds the entries, but a file already
+/// sits at SRC's delete name for the daemon's pid, so the no-replace rename fails. That holds for
+/// any uid, root included (a read-only directory does not stop root). The CLI prints the merge
+/// lines and exits 1 naming the reason.
 #[test]
 fn merge_exits_one_when_src_cannot_be_deleted() {
     let env = Env::new();
-    let src_dir = env.work().join("inbox");
-    fs::create_dir(&src_dir).expect("inbox");
-    let src = src_dir.join("src.7z");
-    engine::add(
-        &src,
-        &key(SRC_PW),
-        vec![file("a.txt", b"alpha")],
-        ClashRule::Replace,
-        &env.locks(),
-        &WriteHooks::none(),
-    )
-    .expect("make src");
+    let src = make(&env, "src.7z", SRC_PW, vec![file("a.txt", b"alpha")]);
     let dst = make(&env, "dst.7z", DST_PW, vec![file("b.txt", b"bravo")]);
     let daemon = env.start_daemon();
-    fs::set_permissions(&src_dir, fs::Permissions::from_mode(0o555)).expect("lock dir");
+    let pid = u32::try_from(daemon.pid().as_raw()).expect("pid");
+    let squat = names::delete_staging_path_for_pid(&src, pid);
+    fs::write(&squat, b"a stranger").expect("squat the delete name");
+    let src_before = fs::read(&src).expect("src");
 
     let out = merge(
         &env,
@@ -174,7 +169,6 @@ fn merge_exits_one_when_src_cannot_be_deleted() {
         &dst.display().to_string(),
         &format!("{SRC_PW}\n{DST_PW}\n"),
     );
-    fs::set_permissions(&src_dir, fs::Permissions::from_mode(0o755)).expect("unlock dir");
     assert_eq!(out.status.code(), Some(1), "stdout: {}", text(&out.stdout));
     assert!(
         text(&out.stdout).contains("added 1, renamed 0, deduped 0"),
@@ -183,11 +177,46 @@ fn merge_exits_one_when_src_cannot_be_deleted() {
     );
     let err = text(&out.stderr);
     assert!(
-        err.contains("/inbox/src.7z merged but not deleted: cannot rename SRC"),
+        err.contains("/src.7z merged but not deleted: cannot rename SRC to "),
         "{err}"
     );
-    assert!(src.exists(), "SRC must stay where it was");
+    assert_eq!(fs::read(&src).expect("src"), src_before, "SRC must stay where it was");
+    assert_eq!(fs::read(&squat).expect("squat"), b"a stranger");
     assert_eq!(archived(&dst, DST_PW).len(), 2);
+    drop(daemon);
+}
+
+/// A directory as SRC or as DST is not a regular file: refused before any password, nothing
+/// written.
+#[test]
+fn merge_refuses_a_directory_src() {
+    let env = Env::new();
+    let dst = make(&env, "dst.7z", DST_PW, vec![file("b.txt", b"bravo")]);
+    let src = env.work().join("src.7z");
+    fs::create_dir(&src).expect("dir src");
+    let dst_before = fs::read(&dst).expect("dst");
+    let daemon = env.start_daemon();
+
+    let err = refused(&env, &src, &dst);
+    assert!(err.contains("(SRC) is not a regular file"), "{err}");
+    assert!(src.is_dir());
+    assert_eq!(fs::read(&dst).expect("dst"), dst_before);
+    drop(daemon);
+}
+
+#[test]
+fn merge_refuses_a_directory_dst() {
+    let env = Env::new();
+    let src = make(&env, "src.7z", SRC_PW, vec![file("a.txt", b"alpha")]);
+    let dst = env.work().join("dst.7z");
+    fs::create_dir(&dst).expect("dir dst");
+    let src_before = fs::read(&src).expect("src");
+    let daemon = env.start_daemon();
+
+    let err = refused(&env, &src, &dst);
+    assert!(err.contains("(DST) is not a regular file"), "{err}");
+    assert!(dst.is_dir());
+    assert_eq!(fs::read(&src).expect("src"), src_before);
     drop(daemon);
 }
 

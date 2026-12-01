@@ -33,7 +33,7 @@
 ### Goals
 
 - G1: when a merge returns success, SRC's path held no file at the moment lokr unlinked it, and lokr unlinked the inode it merged. A watch batch queued behind the merge may recreate SRC afterwards; that is a new archive. (Scott, 2026-11-30)
-- G2: SRC is unlinked only when DST is durable and every SRC entry is provably in it. On every other outcome SRC is left in place, or kept and named. Boundary: the proof holds against every lokr writer (each publishes by rename under the archive lock) and against any outside write that changes the inode's ctime before lokr's final check; an outside in-place write in the instant between that check and the rename is out of scope. (Required by G1.)
+- G2: SRC is unlinked only when DST is durable and every SRC entry is provably in it. On every other outcome SRC is left in place, or kept and named. Boundary: the proof holds against every lokr writer (each publishes by rename under the archive lock) and against any outside write that changes the inode's ctime before lokr's final check; out of scope are outside same-user writers racing lokr while it holds its locks: an in-place write in the instant between that check and the rename, a swap at the staged name between its `lstat` and its unlink (two path lookups), DST swapped to a symlink after the daemon's `lstat` preflight, and a DST change the DST stamp misses because it carries no ctime. (Required by G1.)
 - G3: no deadlock between concurrent merges in opposite directions, or between a merge and any other lock holder. (Required by G1: deletion forces SRC's lock.)
 
 ### Non-Goals
@@ -57,18 +57,20 @@ Merge takes both archive locks in a fixed order, refuses inventories it cannot p
 
 **Lock hierarchy** (written into `engine/lock.rs`'s module doc):
 
-1. A daemon checkout op lock (std `Mutex`), when the caller holds one (`checkout.rs:313-315`, settle and discard at `:668`, `:860`).
+1. A daemon checkout op lock (std `Mutex`), when the caller holds one: checkout reuse and settle take it before the archive lock (`checkout.rs:313-315`, `:668`); discard takes it with no archive lock (`:860`).
 2. Archive locks, at most two, acquired in ascending lock-path order (hex sha256 of identity) by `with_two_archive_locks` only.
 3. The checkout state mutex, taken briefly (`live_of`, `checkout.rs:620`).
 
 A path may skip a level but never take one out of order. The merge guard calls `live_of` (level 3) and must never take an op lock (level 1).
+
+One exception, non-blocking: checkout's `reuse_unheld_or_create` runs under the archive lock and may `try_lock` an op lock; on `WouldBlock` it releases the archive lock and the round runs again, taking the op lock first. A blocking op lock under an archive lock is never allowed. (Audit round 2: unchanged since v0.1.0, it cannot deadlock, and the hierarchy text now says so.)
 
 **Engine (`engine::merge`)**, new steps marked **new**:
 
 1. Resolve both identities; equal identities are `SameArchive` (unchanged).
 2. **new:** `with_two_archive_locks(locks, &src, &dst, ..)`.
 3. Open DST (`open_accepted`); **new:** open SRC through `regular_file::open` (no-follow, nonblocking, regular file only) and capture `src_before = lstat(src)` with `(dev, ino, size, mtime_ns, ctime_ns)`, refusing if its `(dev, ino)` differs from the opened fd's. Refuse equal `file_id` (unchanged).
-4. **new:** inventory refusals, before staging: any anti-item in SRC or DST, or a duplicate name in DST (SRC duplicates are already refused, `merge.rs:105-115`), is `EngineError::Unmergeable { archive, entry, why }`.
+4. **new:** inventory refusals, before staging: any anti-item in SRC or DST, a duplicate name in DST (SRC duplicates are already refused, `merge.rs:105-115`), or a DST name `validate_entry_name` rejects (audit round 2: `get` and `extract` refuse such an archive whole), is `EngineError::Unmergeable { archive, entry, why }`.
 5. **new:** run the caller's `guard()` (daemon: a live checkout of SRC refuses). Checkouts register under the archive lock (`checkout.rs:315-319`), so this cannot race a new checkout.
 6. Stage SRC, hash DST candidates, place entries (unchanged).
 7. If nothing to add: **new:** `confirm_unchanged(dst, Some(&dst_open), hooks)`. `Some(PublishedUncertain)` keeps SRC; `ArchiveChanged` is an error.
@@ -85,10 +87,13 @@ A path may skip a level but never take one out of order. The merge guard calls `
 **Daemon (`server.rs:merge`)**, before any password:
 
 - **new:** `lstat` SRC: a symlink or non-regular file is refused (add's rule).
-- **new:** `is_lokr_internal(src)` refused (add's rule; closes the temp-name loss).
+- **new:** `is_lokr_internal(src)` refused (add's rule; closes the temp-name loss). The engine refuses it too, before any lock (audit round 2, defense in depth for a direct engine caller).
 - **new:** `check_archive_destination(&src)`: SRC under lokr's runtime dir (an archive inside a checkout) is refused, as for DST.
 - **new:** `lstat` DST: a symlink is refused. `identity` canonicalizes only the parent (`identity.rs:17-24`), so the no-op durability fsync would sync the link's dir, not the archive's.
-- **new:** the guard closure refuses `checkouts.live_of(&src)` with rm's words: `<src> has a live checkout (<id>); check it in first`.
+
+After both keys are resolved, inside `engine::merge` under both archive locks:
+
+- **new:** the guard closure refuses `checkouts.live_of(&src)` with rm's words: `<src> has a live checkout (<id>); check it in first`. It runs after the engine's inventory refusals (step 4).
 - `PublishedUncertain` stays an error, now ending `; <src> kept`.
 
 ### Data Model
@@ -183,6 +188,7 @@ Every phase ends with `otto ci` green (it runs the scenarios, `.otto.yml` `ci: b
 - 2026-11-30, merge holds SRC's lock for the whole decode and write. Accepted: watch batches into SRC wait, then land in SRC (recreated if needed).
 - 2026-11-30, phases re-cut so each one passes `otto ci` on its own (panel round 1): the deletion and every migration it forces land together in Phase 2.
 - 2026-11-30, a permanent EPERM on SRC's directory makes every merge exit 1 with SRC kept (panel round 1 question). Fail-closed and consistent with `add`; no change.
+- 2026-11-30, a DST named like another archive's temp file (`.<x>.lokr-tmp-<pid>`) can be removed by a later write to `x`. Pre-existing (it predates this branch) and contrived; out of scope. Implementation audit round 2 defer.
 
 ## Alternatives Considered
 

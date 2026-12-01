@@ -24,15 +24,22 @@ lokr merge inbox.7z box.7z
 - SRC and DST may have different passwords. Each one the daemon lacks needs `lokr unlock <archive>` from the user (see `lokr:status`). Never supply a password.
 - SRC is deleted once DST durably holds every entry. Tell the user before merging, since it is not undoable; no separate delete step is needed.
 - A hard-linked SRC loses only the name given. SRC's cached key stays in the daemon, so a later `lokr:add` or watch batch at that path reuses SRC's password with no create prompt.
-- If SRC could not be deleted, the output ends with `<SRC> merged but not deleted: <reason>` and the exit is 1. DST is already correct; report where SRC is and why.
+- If SRC could not be deleted, the output ends with `<SRC> merged but not deleted: <reason>`, or `<SRC> merged but not deleted (now at <left_at>): <reason>` when SRC was left under another name, and the exit is 1. DST is already correct; report where SRC is and why.
 
 ## Refusals (exit 1, nothing written)
 
-- DST missing (`no archive at`): merge never creates DST. Create it with `lokr:add` first if the user wants that.
+Before any password is asked for:
+
+- DST missing (`no archive at`): merge never creates DST. Create it with `lokr:add` first if the user wants that. A missing SRC is refused the same way.
 - SRC and DST are the same archive.
-- DST is not an archive lokr accepts (plaintext header or weak KDF).
-- An incoming entry that would sit under a DST file of the same name.
+- DST has a plaintext header.
 - SRC is a symlink or not a regular file, or DST is.
-- SRC is a lokr temp or delete staging file, or sits under `$XDG_RUNTIME_DIR/lokr/`.
+- SRC is a lokr temp or delete staging file.
+- SRC or DST sits under `$XDG_RUNTIME_DIR/lokr/`.
+
+After the passwords, under both archive locks:
+
 - SRC has a live checkout (`check it in first`): run `lokr:checkout`'s checkin, then merge.
-- SRC or DST holds a delete marker (anti-item), or DST holds one name twice (`merge refuses it`).
+- SRC or DST holds a delete marker (anti-item), or DST holds one name twice or an invalid entry name (`merge refuses it`).
+- DST is not an archive lokr accepts (weak KDF).
+- An incoming entry that would sit under a DST file of the same name.

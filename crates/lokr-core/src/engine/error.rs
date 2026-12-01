@@ -47,6 +47,11 @@ pub enum EngineError {
     #[error("cannot merge {} into itself", shown(.archive))]
     SameArchive { archive: PathBuf },
 
+    /// A merge SRC named like a lokr temp archive or delete staging file. The write's temp-file
+    /// setup could remove it before anything is published, so it is refused before any lock.
+    #[error("{} is a lokr temp file or a delete staging file; lokr owns it, so it is not merged", shown(.archive))]
+    LokrInternalSource { archive: PathBuf },
+
     /// The archive at the path is not the one this write opened (another inode, or a different
     /// size or mtime), or a new archive's path was taken meanwhile. Checked under the archive
     /// lock just before the rename, and before an unchanged add or write-back returns: nothing is
@@ -83,7 +88,8 @@ pub enum EngineError {
     DuplicateEntry { archive: PathBuf, name: String },
 
     /// A merge input whose inventory dedupe cannot prove against: a 7z anti-item in SRC or DST,
-    /// or a name DST holds twice. Refused before anything is staged or written.
+    /// a name DST holds twice, or a DST name `get` would refuse. Refused before anything is staged
+    /// or written.
     #[error("{} holds {}; merge refuses it", shown(.archive), .why.holding(.entry))]
     Unmergeable {
         archive: PathBuf,
@@ -141,6 +147,8 @@ pub enum Unmergeable {
     DeleteMarker,
     /// DST holds the entry's name more than once.
     DuplicateName,
+    /// A DST entry name `validate_entry_name` rejects, so `get` and `extract` refuse DST.
+    InvalidName,
 }
 
 impl Unmergeable {
@@ -148,6 +156,7 @@ impl Unmergeable {
         match self {
             Self::DeleteMarker => format!("a delete marker ({entry:?})"),
             Self::DuplicateName => format!("{entry:?} twice"),
+            Self::InvalidName => format!("an invalid entry name ({entry:?})"),
         }
     }
 }

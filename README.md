@@ -178,11 +178,11 @@ lokr merge inbox.7z box.7z
 
 - DST must exist and must be an archive lokr accepts. A missing DST is an error, not a new archive.
 - SRC may be any readable 7z. SRC is deleted after a verified merge: lokr re-reads DST, checks it holds every SRC entry, then unlinks SRC. A merge that adds nothing (every entry already in DST) deletes SRC too.
-- If SRC cannot be deleted, or changed during the merge, it is kept: the merge line prints, then `<SRC> merged but not deleted: <reason>` (with `(now at <path>)` when it was left under another name) and the exit is 1. DST already holds the entries.
-- Refused before any password, with nothing written: a symlink or non-regular SRC or DST, a lokr temp or delete staging file as SRC, SRC under `$XDG_RUNTIME_DIR/lokr/`, SRC with a live checkout (`check it in first`), an archive holding a delete marker (anti-item), and a DST holding one name twice.
+- If SRC cannot be deleted, or changed during the merge, it is kept: the merge line prints, then `<SRC> merged but not deleted: <reason>`, or `<SRC> merged but not deleted (now at <left_at>): <reason>` when it was left under another name, and the exit is 1. DST already holds the entries.
+- Refused before any password, with nothing written: a symlink or non-regular SRC or DST, a lokr temp or delete staging file as SRC, SRC or DST under `$XDG_RUNTIME_DIR/lokr/`, SRC and DST being the same archive, a missing SRC or DST (`no archive at`), and a DST with a plaintext header.
+- Refused after the passwords, under both archive locks, with nothing written: SRC with a live checkout (`check it in first`), an archive holding a delete marker (anti-item), a DST holding one name twice or an entry name lokr cannot read out, and a DST lokr does not accept (weak KDF).
 - A hard-linked SRC loses the one name you gave; the other links and their data stay.
 - SRC's cached key stays in the daemon until it idles out, so a later `lokr add` or watch batch at SRC's path reuses SRC's password with no create prompt. The watch inbox flow relies on this.
-- SRC and DST being the same archive is an error.
 - With two different passwords you are prompted at most twice, once per archive.
 - Decrypted SRC entries are staged under `$XDG_RUNTIME_DIR/lokr/merge/` (tmpfs) and removed when the merge ends.
 

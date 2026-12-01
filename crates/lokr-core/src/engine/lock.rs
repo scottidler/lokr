@@ -9,7 +9,7 @@
 //! Every lock a lokr path takes belongs to one level, and levels are taken top to bottom:
 //!
 //! 1. A daemon checkout op lock (a std `Mutex` per checkout), when the caller holds one: checkout
-//!    registration, settle and discard take it before the archive lock.
+//!    reuse and settle take it before the archive lock; discard takes it with no archive lock.
 //! 2. Archive locks, at most two. One is taken by [`with_archive_lock`]; two only by
 //!    [`with_two_archive_locks`], which takes them in ascending lock-path order ([`lock_order`]:
 //!    the hex sha256 of each identity), so two callers locking the same pair in opposite argument
@@ -17,8 +17,13 @@
 //! 3. The daemon checkout state mutex, taken briefly (`Checkouts::live_of`).
 //!
 //! A path may skip a level but never take one out of order: code holding an archive lock may take
-//! the state mutex, never an op lock, and never a further archive lock outside
+//! the state mutex, never a blocking op lock, and never a further archive lock outside
 //! [`with_two_archive_locks`].
+//!
+//! The one exception: checkout's `reuse_unheld_or_create` runs under the archive lock and may
+//! `try_lock` a checkout's op lock. It never waits: on `WouldBlock` it releases the archive lock
+//! and the checkout round runs again, taking the op lock first. A blocking op lock under an
+//! archive lock is never allowed.
 
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;

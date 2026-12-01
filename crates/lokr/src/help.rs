@@ -69,9 +69,14 @@ one entry. Same name and different content keeps both, the incoming one renamed
 <stem>.lokr-<8 hex><.ext>. DST must already exist; SRC and DST may differ in password, and the
 daemon tries its cached keys before it asks.
 
-If SRC cannot be deleted it is kept, the merge line still prints, and the exit is 1. Refused with
-nothing written: a symlink or non-regular SRC or DST, a lokr-internal SRC, SRC under the runtime
-dir, SRC with a live checkout, an archive holding a delete marker, a DST holding one name twice.
+If SRC cannot be deleted it is kept, the merge line still prints, the error reads
+<SRC> merged but not deleted: <reason> (or <SRC> merged but not deleted (now at <left_at>): <reason>
+when it was left under another name), and the exit is 1.
+
+Refused before any password, nothing written: a symlink or non-regular SRC or DST, a lokr-internal
+SRC, SRC or DST under the runtime dir, the same archive twice, a missing archive, a plaintext DST
+header. Refused after the passwords, under both locks, nothing written: SRC with a live checkout,
+an archive holding a delete marker, a DST holding one name twice or an invalid entry name.
 A hard-linked SRC loses only the name given. SRC's cached key stays, so a later add or watch batch
 at that path reuses SRC's password.";
 

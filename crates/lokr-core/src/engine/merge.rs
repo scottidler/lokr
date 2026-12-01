@@ -6,9 +6,12 @@
 //! - DST must be accepted by the archive policy; SRC may be any readable 7z (its entries are
 //!   re-encoded, so none of its coders survive). SRC is opened without following a symlink, and
 //!   its `lstat` stamp, ctime included, is taken against the opened file.
+//! - Refused before any lock: a SRC named like a lokr temp or delete staging file
+//!   ([`names::is_lokr_internal`]), which the write's temp-file setup could remove.
 //! - Refused before anything is staged: a duplicate or invalid SRC name, a 7z anti-item (delete
-//!   marker) in either archive, a name DST holds twice. Then the caller's guard runs, still under
-//!   both locks (the daemon refuses a live checkout of SRC there).
+//!   marker) in either archive, a name DST holds twice or an invalid DST name (`get` refuses
+//!   either). Then the caller's guard runs, still under both locks (the daemon refuses a live
+//!   checkout of SRC there).
 //! - SRC is decoded once with SRC's key (or no key, for an archive that needs none). Each entry
 //!   is hashed while it is written to a private staging dir under `staging_root`, which the
 //!   caller places on tmpfs. The staging dir is removed when the merge ends, failed or not.
@@ -41,7 +44,7 @@ use crate::collision::{Placement, Slot, SuffixForm, conflict_name, place_keep_bo
 use crate::digest::Sha256Digest;
 use crate::entry::validate_entry_name;
 use crate::identity::archive_identity;
-use crate::regular_file;
+use crate::{names, regular_file};
 
 mod delete;
 
@@ -115,6 +118,12 @@ pub fn merge<E>(
 where
     E: From<EngineError>,
 {
+    if names::is_lokr_internal(src) {
+        return Err(EngineError::LokrInternalSource {
+            archive: src.to_path_buf(),
+        }
+        .into());
+    }
     let src = archive_identity(src).map_err(|e| EngineError::io("cannot resolve archive", src, e))?;
     let dst = archive_identity(dst).map_err(|e| EngineError::io("cannot resolve archive", dst, e))?;
     log::debug!("merge: {} into {}", src.display(), dst.display());
@@ -327,7 +336,8 @@ fn open_src(src: &Path, src_key: Option<&ArchiveKey>) -> Result<(OpenArchive, Sr
 
 /// Refuse what dedupe cannot prove against: an anti-item reads as an empty file or a directory, so
 /// a DST delete marker would dedupe a real SRC entry and a SRC one would merge as a real entry; a
-/// name DST holds twice collapses to one slot here while `get` refuses the archive.
+/// name DST holds twice collapses to one slot here while `get` refuses the archive; a DST name
+/// `validate_entry_name` rejects lets a SRC entry dedupe into an archive `get` refuses whole.
 fn refuse_unmergeable(
     src: &Path,
     src_entries: &[EntryInfo],
@@ -345,8 +355,13 @@ fn refuse_unmergeable(
         }
     }
     let mut seen = BTreeSet::new();
-    if let Some(entry) = dst_entries.iter().find(|entry| !seen.insert(entry.name.as_str())) {
-        return Err(refuse(dst, entry, Unmergeable::DuplicateName));
+    for entry in dst_entries {
+        if validate_entry_name(&entry.name).is_err() {
+            return Err(refuse(dst, entry, Unmergeable::InvalidName));
+        }
+        if !seen.insert(entry.name.as_str()) {
+            return Err(refuse(dst, entry, Unmergeable::DuplicateName));
+        }
     }
     Ok(())
 }
