@@ -189,10 +189,8 @@ impl PasswordSource for TtyPasswords {
         if password.is_empty() {
             bail!("an archive password must not be empty");
         }
-        let confirm = Zeroizing::new(
-            rpassword::prompt_password(format!("Confirm new password for {archive}: "))
-                .map_err(|e| new_password_read_error(archive, e))?,
-        );
+        let confirm =
+            Zeroizing::new(rpassword::prompt_password("Confirm: ").map_err(|e| new_password_read_error(archive, e))?);
         if *confirm != *password {
             bail!("passwords do not match");
         }
