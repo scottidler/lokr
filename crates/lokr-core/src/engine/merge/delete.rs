@@ -131,3 +131,6 @@ fn kept(left_at: &Path, reason: String) -> SrcOutcome {
         reason,
     }
 }
+
+#[cfg(test)]
+mod tests;

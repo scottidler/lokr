@@ -516,10 +516,19 @@ impl Checkouts {
             Err(e) => return Err(e).with_context(|| format!("cannot stat {}", self.root.display())),
         }
         let mut recovered = 0;
+        // Sorted, so a checkout dir `<id>` comes before its manifest `<id>.json`: the dir is kept
+        // while its manifest exists, and an unreadable manifest then removes both. In `read_dir`
+        // order the manifest could go first, and the dir's turn would find it already removed.
+        let mut paths = Vec::new();
         for entry in fs::read_dir(&self.root).with_context(|| format!("cannot list {}", self.root.display()))? {
-            let path = entry
-                .with_context(|| format!("cannot list {}", self.root.display()))?
-                .path();
+            paths.push(
+                entry
+                    .with_context(|| format!("cannot list {}", self.root.display()))?
+                    .path(),
+            );
+        }
+        paths.sort();
+        for path in paths {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 log::warn!("recover: ignoring {}", path.display());
                 continue;

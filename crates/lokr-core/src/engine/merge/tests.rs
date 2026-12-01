@@ -1031,3 +1031,13 @@ fn src_kept_when_its_delete_name_is_taken() {
         expected(&[("a.txt", b"alpha"), ("b.txt", b"bravo")])
     );
 }
+
+#[test]
+fn write_hooks_debug_names_the_src_delete_hook() {
+    assert!(format!("{:?}", WriteHooks::none()).contains("before_src_delete: false"));
+    let hooks = WriteHooks {
+        before_src_delete: Some(Box::new(|_| Ok(()))),
+        ..WriteHooks::default()
+    };
+    assert!(format!("{hooks:?}").contains("before_src_delete: true"), "{hooks:?}");
+}

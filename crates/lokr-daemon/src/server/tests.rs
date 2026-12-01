@@ -1379,3 +1379,31 @@ async fn a_passwd_whose_key_idled_out_before_a_lock_all_caches_no_new_key() {
     );
     drop(dir);
 }
+
+/// The operand check refuses a symlink and a non-regular file, passes a missing path on to the
+/// `no archive at` check, and names any other stat error.
+#[test]
+fn unmergeable_operand_is_refused_by_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("a.7z");
+    std::fs::write(&archive, b"7z").unwrap();
+    refuse_unmergeable_operand(&archive, "SRC").unwrap();
+    refuse_unmergeable_operand(&dir.path().join("missing.7z"), "SRC").unwrap();
+
+    let link = dir.path().join("link.7z");
+    std::os::unix::fs::symlink(&archive, &link).unwrap();
+    let err = format!("{:#}", refuse_unmergeable_operand(&link, "SRC").unwrap_err());
+    assert!(
+        err.contains("(SRC) is a symlink; lokr merges only regular archive files"),
+        "{err}"
+    );
+
+    let err = format!("{:#}", refuse_unmergeable_operand(dir.path(), "DST").unwrap_err());
+    assert!(err.contains("(DST) is not a regular file"), "{err}");
+
+    let err = format!(
+        "{:#}",
+        refuse_unmergeable_operand(&archive.join("x.7z"), "DST").unwrap_err()
+    );
+    assert!(err.starts_with("cannot stat "), "{err}");
+}

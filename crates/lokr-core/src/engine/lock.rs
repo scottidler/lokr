@@ -67,7 +67,12 @@ pub fn with_archive_lock<T>(
 /// The lock files of `a` and `b` (archive identities) in the order [`with_two_archive_locks`]
 /// takes them: ascending lock path. Symmetric: `lock_order(l, a, b) == lock_order(l, b, a)`.
 pub fn lock_order(locks: &LockDir, a: &Path, b: &Path) -> [PathBuf; 2] {
-    let mut order = [locks.lock_path(a), locks.lock_path(b)];
+    ordered(locks, a, b).map(|(lock, _)| lock)
+}
+
+/// Each archive with its lock file, in [`lock_order`].
+fn ordered<'a>(locks: &LockDir, a: &'a Path, b: &'a Path) -> [(PathBuf, &'a Path); 2] {
+    let mut order = [(locks.lock_path(a), a), (locks.lock_path(b), b)];
     order.sort();
     order
 }
@@ -81,13 +86,12 @@ pub fn with_two_archive_locks<T>(
     b: &Path,
     body: impl FnOnce() -> Result<T, EngineError>,
 ) -> Result<T, EngineError> {
-    let [first, second] = lock_order(locks, a, b);
+    let [(first, first_archive), (second, second_archive)] = ordered(locks, a, b);
     if first == second {
         return Err(EngineError::SameArchive {
             archive: b.to_path_buf(),
         });
     }
-    let (first_archive, second_archive) = if first == locks.lock_path(a) { (a, b) } else { (b, a) };
     with_lock_file(&first, first_archive, || with_lock_file(&second, second_archive, body))
 }
 
@@ -274,12 +278,22 @@ mod tests {
         let locks_dir = tempfile::tempdir().unwrap();
         let locks = LockDir::new(locks_dir.path());
         let archive = dir.path().join("x.7z");
-        let mut ran = false;
-        let err = with_two_archive_locks(&locks, &archive, &archive, || {
-            ran = true;
-            Ok(())
-        })
-        .unwrap_err();
+        // On a thread with a deadline: locking one file twice would block forever, and a hang
+        // must fail this test, not stall the suite.
+        let (tx, rx) = mpsc::channel();
+        let (thread_locks, thread_archive) = (locks.clone(), archive.clone());
+        std::thread::spawn(move || {
+            let mut ran = false;
+            let result = with_two_archive_locks(&thread_locks, &thread_archive, &thread_archive, || {
+                ran = true;
+                Ok(())
+            });
+            tx.send((ran, result)).unwrap();
+        });
+        let (ran, result) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a pair naming one archive is refused, not locked twice");
+        let err = result.unwrap_err();
         assert!(!ran, "the body must not run");
         assert!(
             matches!(&err, EngineError::SameArchive { archive: a } if *a == archive),
