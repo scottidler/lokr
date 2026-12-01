@@ -18,12 +18,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use eyre::{Result, bail, eyre};
+use eyre::{Result, WrapErr, bail, eyre};
 use lokr_core::display::shown;
 use lokr_core::engine::{
     self, ArchiveKey, ClashRule, EngineError, ExtractHooks, LockDir, MergeAction, PathHook, PolicyViolation, Publish,
     RekeyHooks, RekeyKeys, SrcOutcome, WriteHooks,
 };
+use lokr_core::names::is_lokr_internal;
 use lokr_ipc::{
     AddPath, AddedEntry, KeptSource, MAX_LINE_BYTES, MemoryLock, OpResult, Request, Response, SavedAs, StatusReport,
     decode_line, encode_line,
@@ -585,6 +586,15 @@ fn merge(daemon: &Daemon, src: &str, dst: &str) -> Result<Response> {
         bail!("cannot merge {} into itself", shown(&dst));
     }
     check_archive_destination(&dst, &daemon.runtime_dir)?;
+    check_archive_destination(&src, &daemon.runtime_dir)?;
+    refuse_unmergeable_operand(&src, "SRC")?;
+    refuse_unmergeable_operand(&dst, "DST")?;
+    if is_lokr_internal(&src) {
+        bail!(
+            "{} is a lokr temp file or a delete staging file; lokr owns it, so it is not merged",
+            shown(&src)
+        );
+    }
     for archive in [&src, &dst] {
         if !archive.is_file() {
             bail!("no archive at {}", shown(archive));
@@ -677,6 +687,27 @@ fn merge(daemon: &Daemon, src: &str, dst: &str) -> Result<Response> {
             kept,
         },
     })
+}
+
+/// A merge operand that is a symlink (SRC would be unlinked as the link, DST's durability fsync
+/// would sync the link's directory) or anything else that is not a regular file is refused. A missing path is left
+/// to the `no archive at` check.
+fn refuse_unmergeable_operand(path: &Path, role: &str) -> Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).wrap_err_with(|| format!("cannot stat {}", shown(path))),
+    };
+    if metadata.file_type().is_symlink() {
+        bail!(
+            "{} ({role}) is a symlink; lokr merges only regular archive files",
+            shown(path)
+        );
+    }
+    if !metadata.file_type().is_file() {
+        bail!("{} ({role}) is not a regular file", shown(path));
+    }
+    Ok(())
 }
 
 /// Everything that can fail without a key fails first: a bad destination, a refused operand, a

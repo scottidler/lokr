@@ -49,6 +49,148 @@ fn make(env: &Env, name: &str, password: &str, entries: Vec<NewEntry>) -> PathBu
     path
 }
 
+/// Run `lokr merge` with no passwords on stdin: a refusal must come before any password is read.
+fn refused(env: &Env, src: &Path, dst: &Path) -> String {
+    let out = merge(env, &src.display().to_string(), &dst.display().to_string(), "");
+    assert_eq!(out.status.code(), Some(1), "stdout: {}", text(&out.stdout));
+    text(&out.stderr)
+}
+
+/// A symlink SRC is refused up front, not by the engine's generic open error; the link, its
+/// target and DST are untouched.
+#[test]
+fn merge_refuses_a_symlink_src() {
+    let env = Env::new();
+    let target = make(&env, "target.7z", SRC_PW, vec![file("a.txt", b"alpha")]);
+    let dst = make(&env, "dst.7z", DST_PW, vec![file("b.txt", b"bravo")]);
+    let link = env.work().join("link.7z");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+    let (target_before, dst_before) = (fs::read(&target).expect("target"), fs::read(&dst).expect("dst"));
+    let daemon = env.start_daemon();
+
+    let err = refused(&env, &link, &dst);
+    assert!(
+        err.contains("is a symlink; lokr merges only regular archive files"),
+        "{err}"
+    );
+    assert!(fs::symlink_metadata(&link).expect("link").file_type().is_symlink());
+    assert_eq!(fs::read(&target).expect("target"), target_before);
+    assert_eq!(fs::read(&dst).expect("dst"), dst_before);
+    drop(daemon);
+}
+
+/// SRC named like a lokr temp or delete staging file is refused: the engine's temp-file creation
+/// would otherwise remove it.
+#[test]
+fn merge_refuses_a_lokr_internal_src() {
+    let env = Env::new();
+    let dst = make(&env, "dst.7z", DST_PW, vec![file("b.txt", b"bravo")]);
+    let dst_before = fs::read(&dst).expect("dst");
+    let daemon = env.start_daemon();
+    for name in [".dst.7z.lokr-tmp-1234", ".src.7z.lokr-del-1234"] {
+        let src = make(&env, name, SRC_PW, vec![file("a.txt", b"alpha")]);
+        let src_before = fs::read(&src).expect("src");
+        let err = refused(&env, &src, &dst);
+        assert!(
+            err.contains("is a lokr temp file or a delete staging file"),
+            "{name}: {err}"
+        );
+        assert_eq!(fs::read(&src).expect("src"), src_before, "{name}");
+        assert_eq!(fs::read(&dst).expect("dst"), dst_before, "{name}");
+    }
+    drop(daemon);
+}
+
+/// An archive under lokr's runtime dir as SRC is refused, as it is as DST.
+#[test]
+fn merge_refuses_a_src_under_the_runtime_dir() {
+    let env = Env::new();
+    let dst = make(&env, "dst.7z", DST_PW, vec![file("b.txt", b"bravo")]);
+    let daemon = env.start_daemon();
+    let src = env.root().join("run/lokr/src.7z");
+    engine::add(
+        &src,
+        &key(SRC_PW),
+        vec![file("a.txt", b"alpha")],
+        ClashRule::Replace,
+        &env.locks(),
+        &WriteHooks::none(),
+    )
+    .expect("make src");
+    let (src_before, dst_before) = (fs::read(&src).expect("src"), fs::read(&dst).expect("dst"));
+
+    let err = refused(&env, &src, &dst);
+    assert!(err.contains("is under lokr's runtime dir"), "{err}");
+    assert_eq!(fs::read(&src).expect("src"), src_before);
+    assert_eq!(fs::read(&dst).expect("dst"), dst_before);
+    drop(daemon);
+}
+
+/// A symlink DST is refused: the no-op durability fsync would sync the link's directory.
+#[test]
+fn merge_refuses_a_symlink_dst() {
+    let env = Env::new();
+    let src = make(&env, "src.7z", SRC_PW, vec![file("a.txt", b"alpha")]);
+    let target = make(&env, "target.7z", DST_PW, vec![file("b.txt", b"bravo")]);
+    let link = env.work().join("link.7z");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+    let (src_before, target_before) = (fs::read(&src).expect("src"), fs::read(&target).expect("target"));
+    let daemon = env.start_daemon();
+
+    let err = refused(&env, &src, &link);
+    assert!(
+        err.contains("is a symlink; lokr merges only regular archive files"),
+        "{err}"
+    );
+    assert_eq!(fs::read(&src).expect("src"), src_before);
+    assert_eq!(fs::read(&target).expect("target"), target_before);
+    drop(daemon);
+}
+
+/// SRC kept at its own path: the merge succeeded and DST holds the entries, but SRC's directory
+/// refuses the delete rename, so the CLI prints the merge lines and exits 1 naming the reason.
+#[test]
+fn merge_exits_one_when_src_cannot_be_deleted() {
+    let env = Env::new();
+    let src_dir = env.work().join("inbox");
+    fs::create_dir(&src_dir).expect("inbox");
+    let src = src_dir.join("src.7z");
+    engine::add(
+        &src,
+        &key(SRC_PW),
+        vec![file("a.txt", b"alpha")],
+        ClashRule::Replace,
+        &env.locks(),
+        &WriteHooks::none(),
+    )
+    .expect("make src");
+    let dst = make(&env, "dst.7z", DST_PW, vec![file("b.txt", b"bravo")]);
+    let daemon = env.start_daemon();
+    fs::set_permissions(&src_dir, fs::Permissions::from_mode(0o555)).expect("lock dir");
+
+    let out = merge(
+        &env,
+        &src.display().to_string(),
+        &dst.display().to_string(),
+        &format!("{SRC_PW}\n{DST_PW}\n"),
+    );
+    fs::set_permissions(&src_dir, fs::Permissions::from_mode(0o755)).expect("unlock dir");
+    assert_eq!(out.status.code(), Some(1), "stdout: {}", text(&out.stdout));
+    assert!(
+        text(&out.stdout).contains("added 1, renamed 0, deduped 0"),
+        "{}",
+        text(&out.stdout)
+    );
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("/inbox/src.7z merged but not deleted: cannot rename SRC"),
+        "{err}"
+    );
+    assert!(src.exists(), "SRC must stay where it was");
+    assert_eq!(archived(&dst, DST_PW).len(), 2);
+    drop(daemon);
+}
+
 /// Audit round 3 finding 5: a merge DST under `$XDG_RUNTIME_DIR/lokr/` is refused before any
 /// password is asked for or any byte written.
 #[test]

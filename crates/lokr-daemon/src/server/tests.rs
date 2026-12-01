@@ -609,6 +609,55 @@ async fn merge_asks_for_each_archive_once_then_merges() {
     drop(dir);
 }
 
+/// A live checkout of SRC refuses the merge with rm's words, before any write: SRC and DST are
+/// byte-identical afterwards and SRC's checkout is still live.
+#[tokio::test]
+async fn merge_refuses_a_checked_out_src() {
+    let (dir, real) = scratch();
+    let (src, dst) = (real.join("src.7z"), real.join("dst.7z"));
+    make_archive(&src, &["a.txt"]);
+    make_archive(&dst, &["b.txt"]);
+    let (src_before, dst_before) = (std::fs::read(&src).unwrap(), std::fs::read(&dst).unwrap());
+    let d = daemon_in(&real);
+    exchange(&d, unlock_request(&src)).await;
+    exchange(&d, unlock_request(&dst)).await;
+    let Response::Ok {
+        result: OpResult::CheckedOut { id, .. },
+    } = exchange(
+        &d,
+        Request::Checkout {
+            archive: src.display().to_string(),
+            duration: Some("5m".into()),
+        },
+    )
+    .await
+    else {
+        panic!("expected a checkout");
+    };
+
+    let message = error_message(
+        exchange(
+            &d,
+            Request::Merge {
+                src: src.display().to_string(),
+                dst: dst.display().to_string(),
+            },
+        )
+        .await,
+    );
+    assert_eq!(
+        message,
+        format!("{} has a live checkout ({id}); check it in first", src.display())
+    );
+    assert_eq!(std::fs::read(&src).unwrap(), src_before, "SRC changed");
+    assert_eq!(std::fs::read(&dst).unwrap(), dst_before, "DST changed");
+    assert!(
+        d.checkouts.live_of(&src).unwrap().contains(&id),
+        "the checkout was lost"
+    );
+    drop(dir);
+}
+
 #[tokio::test]
 async fn merge_into_itself_or_a_missing_archive_fails_before_a_password() {
     let (dir, real) = scratch();

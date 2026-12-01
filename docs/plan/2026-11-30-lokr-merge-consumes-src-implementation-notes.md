@@ -67,3 +67,31 @@ Design doc: `docs/plan/2026-11-30-lokr-merge-consumes-src.md`
 
 ### Open questions
 - None.
+
+## Phase 3: Up-front refusals and kept output
+
+### Design decisions
+- `crates/lokr-daemon/src/server.rs:merge` refuses, in this order and all before any key or password: DST under the runtime dir (unchanged), SRC under the runtime dir (`check_archive_destination(&src, ..)`), a symlink or non-regular SRC and DST (`refuse_unmergeable_operand`, an `lstat`), a lokr-internal SRC (`is_lokr_internal`), then the existing `no archive at` and plaintext-DST checks. A path that does not exist is left to `no archive at`, so the missing-archive test keeps its message.
+- `refuse_unmergeable_operand(path, role)` is one helper for SRC and DST, and its message names the role: `<path> (SRC) is a symlink; lokr merges only regular archive files`, `<path> (DST) is not a regular file`. The symlink check runs on the identity (parent canonicalized, file name kept), so the link itself is what is stat'd.
+- The lokr-internal refusal reuses add's words: `... is a lokr temp file or a delete staging file; lokr owns it, so it is not merged`.
+- Kept output is covered at two seams. `merge_kept_src_is_an_error_naming_where_it_is` (`lokr.rs` tests) drives `cmd_merge` through a canned `Transport` for both kept shapes (at the original path, and at a staged path) and the deleted shape. `merge_exits_one_when_src_cannot_be_deleted` (`crates/lokr/tests/merge.rs`) is the real end to end for kept at the original path: SRC's directory is `0555`, the delete rename fails with `Permission denied`, the CLI prints the merge line, exits 1 and SRC stays. A kept-at-staged-path e2e needs a failed unlink after a successful rename, which has no seam that does not add production code; the unit test pins that line.
+- `merge_refuses_a_checked_out_src` (`server/tests.rs`) checks out SRC through the daemon, merges, and asserts rm's exact line, SRC and DST byte-identical, and the checkout still live.
+- Scenario 13 gains a step at the end: a fresh `fresh.7z` is checked out, the merge is refused (`Error:` shape, `~/fresh.7z has a live checkout (<id>); check it in first`), SRC's and the vault's sha256 are unchanged, then `checkin` and the merge go through and `fresh.7z` is gone.
+- Break-on-purpose, each with the refusal removed, tests run, then restored:
+  - SRC `refuse_unmergeable_operand` removed: `merge_refuses_a_symlink_src` fails.
+  - DST `refuse_unmergeable_operand` removed: `merge_refuses_a_symlink_dst` fails.
+  - `is_lokr_internal` check disabled: `merge_refuses_a_lokr_internal_src` fails.
+  - SRC `check_archive_destination` removed: `merge_refuses_a_src_under_the_runtime_dir` fails.
+  - live-checkout guard disabled (`if false && ..`): `merge_refuses_a_checked_out_src` fails, and scenario 13 fails `merge of a checked-out SRC: want exit 1, got 0`.
+  - `Some(_) => Ok(())` in `cmd_merge`'s kept arm: `merge_kept_src_is_an_error_naming_where_it_is` and `merge_exits_one_when_src_cannot_be_deleted` fail.
+
+### Deviations
+- The kept e2e tests run as an unprivileged user and rely on a `0555` directory refusing the rename. A root test runner would not be refused and the test would fail; CI here runs as a normal user (uid 1000).
+- The symlink-SRC test asserts the daemon's refusal, not the engine's generic open error from Phase 2, which the daemon check now pre-empts.
+
+### Tradeoffs
+- One helper for SRC and DST symlink/non-regular checks vs two inline checks: same rule on both operands, and the role in the message says which one.
+- A canned-transport unit test for kept-at-staged-path vs a second test-only daemon seam in production code: the design says pick the cheapest honest seam, and the output shape is the CLI's own.
+
+### Open questions
+- None.

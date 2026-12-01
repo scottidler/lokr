@@ -949,6 +949,63 @@ mod tests {
         );
     }
 
+    /// Answers every request with one canned reply.
+    struct Canned(Option<Response>);
+
+    impl Transport for Canned {
+        fn send(&mut self, _: &Request) -> Result<Response> {
+            Ok(self.0.take().expect("one request"))
+        }
+    }
+
+    fn merge_reply(kept: Option<lokr_ipc::KeptSource>) -> Canned {
+        Canned(Some(Response::Ok {
+            result: OpResult::Merged {
+                added: 1,
+                deduped: 0,
+                renamed: Vec::new(),
+                kept,
+            },
+        }))
+    }
+
+    fn merge_error(kept: Option<lokr_ipc::KeptSource>) -> Option<String> {
+        let mut passwords = StdinPasswords::new(&b""[..]);
+        cmd_merge(
+            &mut merge_reply(kept),
+            &mut passwords,
+            Path::new("/tmp/src.7z"),
+            Path::new("/tmp/dst.7z"),
+        )
+        .err()
+        .map(|e| format!("{e:#}"))
+    }
+
+    /// A deleted SRC is a plain success (main exits 0); a kept one is an error (main exits 1) whose
+    /// line names SRC and the reason, plus where it is now when that is not its own path.
+    #[test]
+    fn merge_kept_src_is_an_error_naming_where_it_is() {
+        assert_eq!(merge_error(None), None);
+        let at_path = lokr_ipc::KeptSource {
+            path: "/tmp/src.7z".into(),
+            left_at: "/tmp/src.7z".into(),
+            reason: "SRC changed during the merge".into(),
+        };
+        assert_eq!(
+            merge_error(Some(at_path)).as_deref(),
+            Some("/tmp/src.7z merged but not deleted: SRC changed during the merge")
+        );
+        let staged = lokr_ipc::KeptSource {
+            path: "/tmp/src.7z".into(),
+            left_at: "/tmp/.src.7z.lokr-del-7".into(),
+            reason: "SRC's name was taken".into(),
+        };
+        assert_eq!(
+            merge_error(Some(staged)).as_deref(),
+            Some("/tmp/src.7z merged but not deleted (now at /tmp/.src.7z.lokr-del-7): SRC's name was taken")
+        );
+    }
+
     #[test]
     fn mv_takes_one_or_more_sources_and_a_target() {
         let Command::Mv { from, to, .. } = Cli::try_parse_from(["lokr", "mv", "b.7z", "a", "b", "dir/"])
