@@ -3,6 +3,22 @@
 //! lokr-core never reads `XDG_RUNTIME_DIR`. Nothing is created beside the archive. A lock file is
 //! never deleted: unlinking it lets a second writer lock a fresh inode while the first still holds
 //! the old one.
+//!
+//! # Lock hierarchy
+//!
+//! Every lock a lokr path takes belongs to one level, and levels are taken top to bottom:
+//!
+//! 1. A daemon checkout op lock (a std `Mutex` per checkout), when the caller holds one: checkout
+//!    registration, settle and discard take it before the archive lock.
+//! 2. Archive locks, at most two. One is taken by [`with_archive_lock`]; two only by
+//!    [`with_two_archive_locks`], which takes them in ascending lock-path order ([`lock_order`]:
+//!    the hex sha256 of each identity), so two callers locking the same pair in opposite argument
+//!    order never deadlock.
+//! 3. The daemon checkout state mutex, taken briefly (`Checkouts::live_of`).
+//!
+//! A path may skip a level but never take one out of order: code holding an archive lock may take
+//! the state mutex, never an op lock, and never a further archive lock outside
+//! [`with_two_archive_locks`].
 
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
@@ -40,18 +56,52 @@ pub fn with_archive_lock<T>(
     archive: &Path,
     body: impl FnOnce() -> Result<T, EngineError>,
 ) -> Result<T, EngineError> {
-    let path = locks.lock_path(archive);
+    with_lock_file(&locks.lock_path(archive), archive, body)
+}
+
+/// The lock files of `a` and `b` (archive identities) in the order [`with_two_archive_locks`]
+/// takes them: ascending lock path. Symmetric: `lock_order(l, a, b) == lock_order(l, b, a)`.
+pub fn lock_order(locks: &LockDir, a: &Path, b: &Path) -> [PathBuf; 2] {
+    let mut order = [locks.lock_path(a), locks.lock_path(b)];
+    order.sort();
+    order
+}
+
+/// Run `body` while holding the exclusive locks of both `a` and `b` (archive identities), taken
+/// in [`lock_order`] and released in reverse. Two archives sharing one lock file are
+/// `SameArchive` (reported as `b`) and `body` never runs. Blocks until both locks are free.
+pub fn with_two_archive_locks<T>(
+    locks: &LockDir,
+    a: &Path,
+    b: &Path,
+    body: impl FnOnce() -> Result<T, EngineError>,
+) -> Result<T, EngineError> {
+    let [first, second] = lock_order(locks, a, b);
+    if first == second {
+        return Err(EngineError::SameArchive {
+            archive: b.to_path_buf(),
+        });
+    }
+    let (first_archive, second_archive) = if first == locks.lock_path(a) { (a, b) } else { (b, a) };
+    with_lock_file(&first, first_archive, || with_lock_file(&second, second_archive, body))
+}
+
+fn with_lock_file<T>(
+    path: &Path,
+    archive: &Path,
+    body: impl FnOnce() -> Result<T, EngineError>,
+) -> Result<T, EngineError> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(&path)
-        .map_err(|e| EngineError::io("cannot open lock file", &path, e))?;
+        .open(path)
+        .map_err(|e| EngineError::io("cannot open lock file", path, e))?;
     let mut lock = fd_lock::RwLock::new(file);
     log::debug!("lock: waiting for {} ({})", archive.display(), path.display());
-    let guard = lock.write().map_err(|e| EngineError::io("cannot lock", &path, e))?;
+    let guard = lock.write().map_err(|e| EngineError::io("cannot lock", path, e))?;
     log::debug!("lock: holding {}", archive.display());
     let out = body();
     drop(guard);
@@ -134,6 +184,106 @@ mod tests {
         assert!(
             !dir.path().join("no-such-dir").exists(),
             "the engine never creates the lock dir"
+        );
+    }
+
+    #[test]
+    fn lock_order_is_symmetric() {
+        let locks = LockDir::new("/run/user/1000/lokr/locks");
+        let pairs = [
+            ("/home/u/a.7z", "/home/u/b.7z"),
+            ("/home/u/box.7z", "/home/u/inbox/archive.7z"),
+            ("/z.7z", "/a.7z"),
+            ("/srv/vault.7z", "/srv/old.7z"),
+            ("/tmp/x", "/tmp/y"),
+        ];
+        let mut saw_swap = false;
+        for (a, b) in pairs {
+            let (a, b) = (Path::new(a), Path::new(b));
+            let forward = lock_order(&locks, a, b);
+            assert_eq!(forward, lock_order(&locks, b, a), "{a:?} {b:?}");
+            assert!(forward[0] < forward[1], "ascending: {forward:?}");
+            saw_swap |= forward[0] != locks.lock_path(a);
+        }
+        assert!(
+            saw_swap,
+            "the pairs must include one whose argument order is not lock order"
+        );
+    }
+
+    #[test]
+    fn opposite_order_lockers_do_not_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks_dir = tempfile::tempdir().unwrap();
+        let locks = LockDir::new(locks_dir.path());
+        let a = dir.path().join("a.7z");
+        let b = dir.path().join("b.7z");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (done_tx, done_rx) = mpsc::channel();
+        for (first, second) in [(a.clone(), b.clone()), (b, a)] {
+            let (locks, barrier, done_tx) = (locks.clone(), barrier.clone(), done_tx.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..200 {
+                    with_two_archive_locks(&locks, &first, &second, || {
+                        std::thread::yield_now();
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                done_tx.send(()).unwrap();
+            });
+        }
+        for _ in 0..2 {
+            done_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("both lockers finish: opposite argument order must not deadlock");
+        }
+    }
+
+    #[test]
+    fn two_locks_hold_both_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks_dir = tempfile::tempdir().unwrap();
+        let locks = LockDir::new(locks_dir.path());
+        let a = dir.path().join("a.7z");
+        let b = dir.path().join("b.7z");
+        let held = with_two_archive_locks(&locks, &a, &b, || {
+            Ok([&a, &b].map(|archive| {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(locks.lock_path(archive))
+                    .unwrap();
+                fd_lock::RwLock::new(file).try_write().is_ok()
+            }))
+        })
+        .unwrap();
+        assert_eq!(held, [false, false], "both locks are held while the body runs");
+        with_two_archive_locks(&locks, &b, &a, || Ok(())).unwrap();
+    }
+
+    #[test]
+    fn two_locks_refuse_one_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks_dir = tempfile::tempdir().unwrap();
+        let locks = LockDir::new(locks_dir.path());
+        let archive = dir.path().join("x.7z");
+        let mut ran = false;
+        let err = with_two_archive_locks(&locks, &archive, &archive, || {
+            ran = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!ran, "the body must not run");
+        assert!(
+            matches!(&err, EngineError::SameArchive { archive: a } if *a == archive),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read_dir(locks_dir.path()).unwrap().count(),
+            0,
+            "no lock file is opened for a refused pair"
         );
     }
 

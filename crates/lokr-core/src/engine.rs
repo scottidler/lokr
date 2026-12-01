@@ -31,7 +31,7 @@ pub use extract::{Extracted, extract};
 pub use get::{GetReport, Placement, get};
 pub use hooks::{ExtractHooks, FreeSpaceHook, NameHook, PathHook, RekeyHooks, WriteHooks};
 pub use inventory::{Crc32Display, InventoryMismatch};
-pub use lock::{LockDir, with_archive_lock};
+pub use lock::{LockDir, lock_order, with_archive_lock, with_two_archive_locks};
 pub use merge::{MergeAction, MergeItem, MergeReport, merge};
 pub use protection::{Protection, check_block_password, protection};
 pub use rekey::{RekeyKeys, RekeyReport, rekey};
