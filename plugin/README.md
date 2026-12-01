@@ -8,7 +8,7 @@ Skills:
 - `lokr:ls` - list what an archive holds, reading only its header
 - `lokr:get` - write chosen entries out of an archive, laid out the way `cp -r` does; never overwrites
 - `lokr:checkout` - decrypt an archive to tmpfs to read or edit it, then check it back in (`--prune` also removes what you deleted)
-- `lokr:merge` - dedupe-merge one archive into another
+- `lokr:merge` - dedupe-merge one or more archives into the first one named (DST first)
 - `lokr:mv` - rename or move entries inside an archive without extracting
 - `lokr:passwd` - change an archive's password (the user types it; the agent hands off)
 - `lokr:lock` - drop the daemon's cached key for one archive or all of them

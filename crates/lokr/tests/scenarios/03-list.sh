@@ -36,7 +36,7 @@ wait_for "the watcher archived scan.txt" 30 gone "$HOME/inbox/scan.txt"
 assert_ls "$HOME/inbox/inbox.7z" "scan.txt file 5100"
 
 step "merge"
-lkn merge "$HOME/inbox/inbox.7z" "$HOME/box.7z" >/dev/null
+lkn merge "$HOME/box.7z" "$HOME/inbox/inbox.7z" >/dev/null
 assert_ls "$HOME/box.7z" "$(ls_tree "$W/expect/notes" notes)
 scan.txt file 5100"
 gone "$HOME/inbox/inbox.7z" || fail "merge left the inbox $HOME/inbox/inbox.7z"

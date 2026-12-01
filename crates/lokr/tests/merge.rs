@@ -1,4 +1,4 @@
-//! Phase 6 end to end: `lokr merge SRC DST` against a real `lokr-daemon`. SRC is decoded with its
+//! Phase 6 end to end: `lokr merge DST SRC` against a real `lokr-daemon`. SRC is decoded with its
 //! own key and staged only under `$XDG_RUNTIME_DIR/lokr/merge/`; DST's blocks are copied raw and
 //! the new entries are one block under DST's key. Every daemon is reaped on drop.
 
@@ -241,7 +241,7 @@ fn merge_refuses_a_dst_under_the_runtime_dir() {
 
     let src_arg = src.display().to_string();
     let dst_arg = dst.display().to_string();
-    let out = env.lokr(&["--password-stdin", "merge", &src_arg, &dst_arg], "");
+    let out = env.lokr(&["--password-stdin", "merge", &dst_arg, &src_arg], "");
     assert_eq!(out.status.code(), Some(1), "stdout: {}", text(&out.stdout));
     let err = text(&out.stderr);
     assert!(err.contains("is under lokr's runtime dir"), "{err}");
@@ -290,7 +290,7 @@ fn expected(pairs: &[(&str, &[u8])]) -> BTreeMap<String, Sha256Digest> {
 }
 
 fn merge(env: &Env, src: &str, dst: &str, stdin: &str) -> std::process::Output {
-    env.lokr(&["--password-stdin", "merge", src, dst], stdin)
+    env.lokr(&["--password-stdin", "merge", dst, src], stdin)
 }
 
 fn merge_ok(env: &Env, src: &str, dst: &str, stdin: &str) -> String {

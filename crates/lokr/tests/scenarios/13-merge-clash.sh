@@ -2,7 +2,8 @@
 # tier: fast
 # 13 Merge with different passwords and a clash: old.7z (Q) merges into vault.7z (P) with both
 # passwords on stdin; a same-named entry with other bytes is kept as .lokr-<8hex>, and old.7z is
-# deleted. A SRC with a live checkout is refused until it is checked in.
+# deleted. A SRC with a live checkout is refused until it is checked in. One merge takes DST
+# first and several SRCs, and stops at the first SRC that fails.
 # shellcheck source=lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 sandbox
@@ -33,7 +34,7 @@ old-only.pdf file 4400"
 
 step "restart, merge with SRC then DST password on stdin"
 restart_daemon
-lk --password-stdin merge "$HOME/old.7z" "$HOME/vault.7z" <<<"$(pw "$Q" "$P")" >/dev/null
+lk --password-stdin merge "$HOME/vault.7z" "$HOME/old.7z" <<<"$(pw "$Q" "$P")" >/dev/null
 assert_ls "$HOME/vault.7z" "shared.txt file 1500
 same.txt file 900
 vault-only.pdf file 4000
@@ -56,15 +57,43 @@ lk_add "$HOME/fresh.7z" "$HOME/fresh/fresh-only.txt" <<<"$(pw "$Q" "$Q")" >/dev/
 ok "checkout" lkn checkout "$HOME/fresh.7z"
 fresh_sha=$(sha "$HOME/fresh.7z")
 vault_sha=$(sha "$HOME/vault.7z")
-failed "merge of a checked-out SRC" lkn merge "$HOME/fresh.7z" "$HOME/vault.7z"
+failed "merge of a checked-out SRC" lkn merge "$HOME/vault.7z" "$HOME/fresh.7z"
 # shellcheck disable=SC2088 # the CLI shows the home dir as a literal ~
 has "the refusal is rm's line" "~/fresh.7z has a live checkout (" "$ERR"
 has "the refusal says what to do" "); check it in first" "$ERR"
 eq "SRC is unchanged" "$fresh_sha" "$(sha "$HOME/fresh.7z")"
 eq "the vault is unchanged" "$vault_sha" "$(sha "$HOME/vault.7z")"
 ok "checkin" lkn checkin "$HOME/fresh.7z"
-ok "merge after the checkin" lkn merge "$HOME/fresh.7z" "$HOME/vault.7z"
+ok "merge after the checkin" lkn merge "$HOME/vault.7z" "$HOME/fresh.7z"
 gone "$HOME/fresh.7z" || fail "merge left SRC $HOME/fresh.7z"
 lkn ls "$HOME/vault.7z" | grep -q 'fresh-only.txt' || fail "the vault lacks fresh-only.txt"
+
+step "one merge takes DST first, then several SRCs, and deletes each"
+gen "$HOME/multi/a-only.txt" a-only 300
+gen "$HOME/multi/b-only.txt" b-only 400
+lk_add "$HOME/a.7z" "$HOME/multi/a-only.txt" <<<"$(pw "$Q" "$Q")" >/dev/null
+lk_add "$HOME/b.7z" "$HOME/multi/b-only.txt" <<<"$(pw "$Q" "$Q")" >/dev/null
+ok "merge two SRCs" lkn merge "$HOME/vault.7z" "$HOME/a.7z" "$HOME/b.7z"
+eq "one merge line per SRC, in order" \
+    "merged ~/a.7z into ~/vault.7z: added 1, renamed 0, deduped 0
+merged ~/b.7z into ~/vault.7z: added 1, renamed 0, deduped 0
+" "$OUT"
+gone "$HOME/a.7z" || fail "merge left SRC $HOME/a.7z"
+gone "$HOME/b.7z" || fail "merge left SRC $HOME/b.7z"
+lkn ls "$HOME/vault.7z" | grep -q 'a-only.txt' || fail "the vault lacks a-only.txt"
+lkn ls "$HOME/vault.7z" | grep -q 'b-only.txt' || fail "the vault lacks b-only.txt"
+
+step "a failed SRC stops the merge: earlier SRCs are consumed, later ones untouched"
+gen "$HOME/multi/c-only.txt" c-only 500
+gen "$HOME/multi/d-only.txt" d-only 600
+lk_add "$HOME/c.7z" "$HOME/multi/c-only.txt" <<<"$(pw "$Q" "$Q")" >/dev/null
+lk_add "$HOME/d.7z" "$HOME/multi/d-only.txt" <<<"$(pw "$Q" "$Q")" >/dev/null
+d_sha=$(sha "$HOME/d.7z")
+failed "merge with a missing SRC" lkn merge "$HOME/vault.7z" "$HOME/c.7z" "$HOME/missing.7z" "$HOME/d.7z"
+# shellcheck disable=SC2088 # the CLI shows the home dir as a literal ~
+has "the error names where it stopped and what was not merged" \
+    "stopped at ~/missing.7z; not merged: ~/d.7z: no archive at ~/missing.7z" "$ERR"
+gone "$HOME/c.7z" || fail "merge left SRC $HOME/c.7z"
+eq "the SRC after the failure is untouched" "$d_sha" "$(sha "$HOME/d.7z")"
 
 no_plaintext

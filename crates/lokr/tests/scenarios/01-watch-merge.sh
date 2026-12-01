@@ -52,7 +52,7 @@ done
 assert_ls "$HOME/dl/archive.7z" "$statements"
 
 step "merge with no password: the vault shares the watch archive's"
-lkn merge "$HOME/dl/archive.7z" "$HOME/vault.7z" >/dev/null
+lkn merge "$HOME/vault.7z" "$HOME/dl/archive.7z" >/dev/null
 assert_ls "$HOME/vault.7z" "${statements}contract.pdf file 31337"
 gone "$HOME/dl/archive.7z" || fail "merge left the watch archive $HOME/dl/archive.7z"
 
@@ -71,7 +71,7 @@ assert_ls "$HOME/dl/archive.7z" "statement-6.pdf file 26666"
 
 step "restart, merge with one stdin line"
 restart_daemon
-lk --password-stdin merge "$HOME/dl/archive.7z" "$HOME/vault.7z" <<<"$(pw "$P")" >/dev/null
+lk --password-stdin merge "$HOME/vault.7z" "$HOME/dl/archive.7z" <<<"$(pw "$P")" >/dev/null
 assert_ls "$HOME/vault.7z" "${statements}contract.pdf file 31337
 statement-6.pdf file 26666"
 gone "$HOME/dl/archive.7z" || fail "merge left the recreated watch archive $HOME/dl/archive.7z"

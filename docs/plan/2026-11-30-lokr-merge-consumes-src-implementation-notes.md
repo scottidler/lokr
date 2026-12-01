@@ -132,3 +132,24 @@ Design doc: `docs/plan/2026-11-30-lokr-merge-consumes-src.md`
 - Validating DST names in `refuse_unmergeable` vs only where a placement looks: `get` refuses the whole archive on one bad name, so a merge into it must refuse too, whatever SRC holds.
 ### Open questions
 - None.
+
+## Post-audit change: DST first, several SRCs
+
+Scott's ruling (2026-11-30): the command is `lokr merge <DST> <SRC>...`. The first archive remains; each one after it is merged in and deleted. This supersedes the `lokr merge <SRC> <DST>` order this doc and the base design use.
+
+### Design decisions
+- Several SRCs are one daemon merge each, run in order by the CLI (`crates/lokr/src/bin/lokr.rs`, `cmd_merge` looping `merge_one`). The engine, the daemon and the wire are unchanged, so `PROTOCOL_VERSION` stays 2. Each step keeps the two-lock, verify and delete guarantees this doc built.
+- The first SRC that fails stops the run. The SRCs before it are merged and deleted; the ones after it are never sent. The error is the daemon's, wrapped as `stopped at <SRC>; not merged: <SRC>, ...: <reason>` when SRCs remain; a failing last SRC keeps the daemon's error unchanged.
+- A SRC given twice is refused by the CLI before any request is sent.
+- Duplicate names across SRCs need no rule of their own: when SRC2 merges, SRC1's entries are already in DST, so a clash takes the usual keep-both name.
+
+### Deviations
+- Argument order reversed from this doc's `lokr merge SRC DST`, by Scott's ruling above.
+
+### Tradeoffs
+- Sequential merges vs one atomic N-way write: DST is rewritten once per SRC, and a bad later SRC is found only after earlier ones are consumed. Chosen by Scott ("targeted fix") over an engine and wire change.
+
+### Open questions
+None.
+
+Tests: `merge_sends_one_merge_per_src_in_order`, `merge_stops_at_the_first_failed_src_naming_the_rest`, `merge_failing_last_src_keeps_the_daemon_error`, `merge_refuses_a_src_given_twice_before_sending` (all four fail with the stop and duplicate checks disabled); scenario 13 steps "one merge takes DST first, then several SRCs, and deletes each" and "a failed SRC stops the merge". Every e2e test, scenario, README and skill example now passes DST first.

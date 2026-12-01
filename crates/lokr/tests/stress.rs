@@ -291,7 +291,7 @@ fn stress_merge_large_files() {
         "merge SRC (video + 2 photos) into DST (2 photos)",
         Bound::Streaming,
         &[(&src_archive, SECOND_PW), (&dst_archive, PW)],
-        |env| lokr_ok(env, &["merge", "src.7z", "dst.7z"], ""),
+        |env| lokr_ok(env, &["merge", "dst.7z", "src.7z"], ""),
     );
     assert_eq!(
         out,
@@ -545,7 +545,7 @@ fn stress_many_files() {
         "3 merge 5,000 files into a second archive",
         Bound::Recorded,
         &[(&copy, PW), (&second_archive, SECOND_PW)],
-        |env| lokr_ok(env, &["merge", "box-copy.7z", "second.7z"], ""),
+        |env| lokr_ok(env, &["merge", "second.7z", "box-copy.7z"], ""),
     );
     assert_eq!(
         out,

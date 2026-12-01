@@ -57,7 +57,7 @@ fn built_subcommands_are_no_longer_stubs() {
         &["add", "a.7z", "f"][..],
         &["checkout", "a.7z", "--for", "5m"][..],
         &["checkin", "0123abcd"][..],
-        &["merge", "s.7z", "d.7z"][..],
+        &["merge", "d.7z", "s.7z"][..],
         &["rm", "a.7z", "f"][..],
         &["rm", "--glob", "a.7z", "*.pdf"][..],
         &["get", "a.7z", "f"][..],

@@ -6,7 +6,7 @@ An encrypted 7z locker. A CLI plus a user daemon over AES-256 7z archives.
 - `ls` lists what an archive holds; `get` writes chosen entries out of it.
 - `mv` renames and moves entries inside an archive; `passwd` changes its password; `lock` drops its cached key.
 - `checkout` decrypts an archive to tmpfs for a set time. The daemon deletes the plaintext at expiry.
-- `merge` dedupes one archive into another.
+- `merge` dedupes one or more archives into the first one named, deleting each one merged in.
 - `rm` removes entries from an archive.
 - The daemon watches folders and archives new files.
 - You type the password once. The daemon holds it, ssh-agent style, and later steps reuse it.
@@ -34,7 +34,7 @@ lokr ls [--format yaml|json] <ARCHIVE>
 lokr get [-o|--output <DIR>] <ARCHIVE> <NAME>...
 lokr checkout <ARCHIVE> [--for <DURATION>]
 lokr checkin [--prune] <ID|ARCHIVE>
-lokr merge <SRC> <DST>
+lokr merge <DST> <SRC>...
 lokr rm [--glob] <ARCHIVE> <NAME|PATTERN>...
 lokr mv <ARCHIVE> <FROM>... <TO>
 lokr unlock <ARCHIVE>
@@ -168,13 +168,18 @@ lokr checkin --prune box.7z
 
 ### lokr merge
 
-Decrypts SRC with its own password, merges it into DST under DST's key, and deletes SRC once DST durably holds every entry. The dedupe key is path plus SHA-256 of contents. Same name and same content is one entry. Same name and different content keeps both, the incoming entry renamed `<stem>.lokr-<first 8 hex><.ext>`; if that name is also taken by other content, the full 64-hex hash is used. Merging again after SRC is gone fails with `no archive at`.
+Merges each SRC into DST, in the order given, and deletes each SRC once DST durably holds every entry of it. DST comes first: it is the archive that remains, under its own key. Each SRC is decrypted with its own password. The dedupe key is path plus SHA-256 of contents. Same name and same content is one entry. Same name and different content keeps both, the incoming entry renamed `<stem>.lokr-<first 8 hex><.ext>`; if that name is also taken by other content, the full 64-hex hash is used. Merging again after SRC is gone fails with `no archive at`.
 
 ```bash example
 lokr add inbox.7z todo.txt
 lokr add box.7z notes.txt
-lokr merge inbox.7z box.7z
+lokr merge box.7z inbox.7z
+lokr add a.7z report.pdf
+lokr add b.7z docs
+lokr merge box.7z a.7z b.7z
 ```
+
+- Several SRCs are one merge each, run in order; the output is one merge line per SRC. The first SRC that fails stops the run: the SRCs before it are merged and deleted, the ones after it are untouched, and the error reads `stopped at <SRC>; not merged: <SRC>, ...: <reason>`, exit 1. A SRC given twice is refused before anything is written.
 
 - DST must exist and must be an archive lokr accepts. A missing DST is an error, not a new archive.
 - SRC may be any readable 7z. SRC is deleted after a verified merge: lokr re-reads DST, checks it holds every SRC entry, then unlinks SRC. A merge that adds nothing (every entry already in DST) deletes SRC too.
@@ -183,7 +188,7 @@ lokr merge inbox.7z box.7z
 - Refused after the passwords, under both archive locks, with nothing written: SRC with a live checkout (`check it in first`), an archive holding a delete marker (anti-item), a DST holding one name twice or an entry name lokr cannot read out, and a DST lokr does not accept (weak KDF).
 - A hard-linked SRC loses the one name you gave; the other links and their data stay.
 - SRC's cached key stays in the daemon until it idles out, so a later `lokr add` or watch batch at SRC's path reuses SRC's password with no create prompt. The watch inbox flow relies on this.
-- With two different passwords you are prompted at most twice, once per archive.
+- You are prompted at most once per archive: each merge asks for SRC's password first, then DST's, and a cached key is never asked for again. `--password-stdin` reads those lines in the same order.
 - Decrypted SRC entries are staged under `$XDG_RUNTIME_DIR/lokr/merge/` (tmpfs) and removed when the merge ends.
 
 ### lokr rm

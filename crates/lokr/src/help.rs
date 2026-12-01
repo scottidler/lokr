@@ -62,7 +62,13 @@ Examples:
   lokr checkin --prune box.7z             also remove what you deleted from the checkout";
 
 pub const MERGE_LONG: &str = "\
-Merge SRC into DST, deduplicating. SRC is read with its own password. SRC is deleted once DST durably holds every entry.
+Merge each SRC into DST, in order, deduplicating. DST comes first and is the archive that remains.
+Each SRC is read with its own password and deleted once DST durably holds every entry of it.
+
+With several SRCs, each is one merge, run in the order given. The first SRC that fails stops the
+run: the SRCs before it are merged and deleted, the ones after it are untouched, and the error
+reads stopped at <SRC>; not merged: <SRC>...: <reason>. A SRC given twice is refused before
+anything is written.
 
 The dedupe key is the entry path plus the SHA-256 of its contents. Same name and same content is
 one entry. Same name and different content keeps both, the incoming one renamed
@@ -82,8 +88,9 @@ at that path reuses SRC's password.";
 
 pub const MERGE_EXAMPLES: &str = "\
 Examples:
-  lokr merge inbox.7z box.7z              fold the watch archive into box.7z, then delete it
-  lokr unlock inbox.7z && lokr merge inbox.7z box.7z
+  lokr merge box.7z inbox.7z              fold the watch archive into box.7z, then delete it
+  lokr merge box.7z a.7z b.7z             fold a.7z, then b.7z, into box.7z, deleting each
+  lokr unlock inbox.7z && lokr merge box.7z inbox.7z
                                           give the daemon inbox.7z's key first";
 
 pub const RM_LONG: &str = "\

@@ -190,7 +190,7 @@ fn add_leaves_only_the_archive_in_its_dir() {
 
     lokr_ok(&["add", "src.7z", "c.txt"], &new_archive());
     lokr_ok(
-        &["merge", "src.7z", "vault/box.7z"],
+        &["merge", "vault/box.7z", "src.7z"],
         &format!("{PASSWORD}\n{PASSWORD}\n"),
     );
     only_the_archive("merge");

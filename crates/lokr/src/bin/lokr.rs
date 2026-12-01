@@ -76,9 +76,13 @@ enum Command {
         #[arg(long)]
         prune: bool,
     },
-    /// Dedupe-merge SRC into DST
+    /// Dedupe-merge each SRC into DST, in order, deleting each SRC once DST holds it
     #[command(long_about = help::MERGE_LONG, after_long_help = help::MERGE_EXAMPLES)]
-    Merge { src: PathBuf, dst: PathBuf },
+    Merge {
+        dst: PathBuf,
+        #[arg(required = true, value_name = "SRC")]
+        srcs: Vec<PathBuf>,
+    },
     /// Remove entries from an archive; a directory takes its subtree
     #[command(long_about = help::RM_LONG, after_long_help = help::RM_EXAMPLES)]
     Rm {
@@ -262,10 +266,10 @@ fn run() -> Result<()> {
             let mut passwords = password_source(cli.password_stdin)?;
             cmd_checkin(&mut transport, passwords.as_mut(), id_or_archive, *prune)
         }
-        Command::Merge { src, dst } => {
+        Command::Merge { dst, srcs } => {
             let mut transport = transport()?;
             let mut passwords = password_source(cli.password_stdin)?;
-            cmd_merge(&mut transport, passwords.as_mut(), src, dst)
+            cmd_merge(&mut transport, passwords.as_mut(), dst, srcs)
         }
         Command::Rm { archive, names, glob } => {
             let mut transport = transport()?;
@@ -484,15 +488,42 @@ fn cmd_checkin(
     }
 }
 
+/// Merge each SRC into DST in order, one daemon merge per SRC, and stop at the first that fails.
+/// The SRCs before it are merged and deleted, the ones after it untouched, and the error names
+/// them. A SRC given twice is refused before anything is sent.
+fn cmd_merge(
+    transport: &mut dyn Transport,
+    passwords: &mut dyn PasswordSource,
+    dst: &Path,
+    srcs: &[PathBuf],
+) -> Result<()> {
+    let dst = identity(dst)?;
+    let srcs = srcs.iter().map(|s| identity(s)).collect::<Result<Vec<_>>>()?;
+    for (i, src) in srcs.iter().enumerate() {
+        if srcs[..i].contains(src) {
+            bail!("{} is given twice; name each SRC once", shown(src));
+        }
+    }
+    for (i, src) in srcs.iter().enumerate() {
+        if let Err(e) = merge_one(transport, passwords, src, &dst) {
+            let rest = &srcs[i + 1..];
+            if rest.is_empty() {
+                return Err(e);
+            }
+            let rest: Vec<String> = rest.iter().map(shown).collect();
+            return Err(e.wrap_err(format!("stopped at {}; not merged: {}", shown(src), rest.join(", "))));
+        }
+    }
+    Ok(())
+}
+
 /// Each SRC entry DST already holds is deduped; one whose name holds other content in DST is added
 /// under its keep-both name, and named here. Once DST durably holds every entry the daemon deletes
-/// SRC; a SRC it kept is named after the counts, and the exit is 1.
-fn cmd_merge(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource, src: &Path, dst: &Path) -> Result<()> {
-    let src = identity(src)?;
-    let dst = identity(dst)?;
+/// SRC; a SRC it kept is named after the counts, and is an error.
+fn merge_one(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource, src: &Path, dst: &Path) -> Result<()> {
     let request = Request::Merge {
-        src: utf8(&src)?,
-        dst: utf8(&dst)?,
+        src: utf8(src)?,
+        dst: utf8(dst)?,
     };
     match client::request_with_password(transport, passwords, &request)? {
         OpResult::Merged {
@@ -503,15 +534,15 @@ fn cmd_merge(transport: &mut dyn Transport, passwords: &mut dyn PasswordSource, 
         } => {
             println!(
                 "merged {} into {}: added {added}, renamed {}, deduped {deduped}",
-                shown(&src),
-                shown(&dst),
+                shown(src),
+                shown(dst),
                 renamed.len()
             );
             for saved in renamed {
                 println!(
                     "  {} holds other content in {}; the incoming entry is saved as {}",
                     saved.name,
-                    shown(&dst),
+                    shown(dst),
                     saved.saved_as
                 );
             }
@@ -974,8 +1005,8 @@ mod tests {
         cmd_merge(
             &mut merge_reply(kept),
             &mut passwords,
-            Path::new("/tmp/src.7z"),
             Path::new("/tmp/dst.7z"),
+            &[PathBuf::from("/tmp/src.7z")],
         )
         .err()
         .map(|e| format!("{e:#}"))
@@ -1004,6 +1035,90 @@ mod tests {
             merge_error(Some(staged)).as_deref(),
             Some("/tmp/src.7z merged but not deleted (now at /tmp/.src.7z.lokr-del-7): SRC's name was taken")
         );
+    }
+
+    /// Answers each request with the next reply, and records which SRC each merge named.
+    struct Script {
+        replies: Vec<Response>,
+        sent: Vec<String>,
+    }
+
+    impl Transport for Script {
+        fn send(&mut self, request: &Request) -> Result<Response> {
+            if let Request::Merge { src, dst } = request {
+                assert_eq!(dst, "/tmp/dst.7z", "every merge names DST");
+                self.sent.push(src.clone());
+            }
+            Ok(self.replies.remove(0))
+        }
+    }
+
+    fn merged() -> Response {
+        Response::Ok {
+            result: OpResult::Merged {
+                added: 1,
+                deduped: 0,
+                renamed: Vec::new(),
+                kept: None,
+            },
+        }
+    }
+
+    fn merge_srcs(replies: Vec<Response>, srcs: &[&str]) -> (Vec<String>, Option<String>) {
+        let mut script = Script {
+            replies,
+            sent: Vec::new(),
+        };
+        let mut passwords = StdinPasswords::new(&b""[..]);
+        let srcs: Vec<PathBuf> = srcs.iter().map(PathBuf::from).collect();
+        let err = cmd_merge(&mut script, &mut passwords, Path::new("/tmp/dst.7z"), &srcs)
+            .err()
+            .map(|e| format!("{e:#}"));
+        (script.sent, err)
+    }
+
+    #[test]
+    fn merge_sends_one_merge_per_src_in_order() {
+        let (sent, err) = merge_srcs(
+            vec![merged(), merged(), merged()],
+            &["/tmp/a.7z", "/tmp/b.7z", "/tmp/c.7z"],
+        );
+        assert_eq!(err, None);
+        assert_eq!(sent, ["/tmp/a.7z", "/tmp/b.7z", "/tmp/c.7z"]);
+    }
+
+    /// A failed SRC stops the run: the later SRCs are never sent, and the error names them.
+    #[test]
+    fn merge_stops_at_the_first_failed_src_naming_the_rest() {
+        let refused = Response::Error {
+            message: "no archive at /tmp/b.7z".into(),
+        };
+        let (sent, err) = merge_srcs(
+            vec![merged(), refused],
+            &["/tmp/a.7z", "/tmp/b.7z", "/tmp/c.7z", "/tmp/d.7z"],
+        );
+        assert_eq!(sent, ["/tmp/a.7z", "/tmp/b.7z"]);
+        assert_eq!(
+            err.as_deref(),
+            Some("stopped at /tmp/b.7z; not merged: /tmp/c.7z, /tmp/d.7z: no archive at /tmp/b.7z")
+        );
+    }
+
+    /// The last SRC failing has nothing left to name: its error goes out as the daemon wrote it.
+    #[test]
+    fn merge_failing_last_src_keeps_the_daemon_error() {
+        let refused = Response::Error {
+            message: "no archive at /tmp/b.7z".into(),
+        };
+        let (_, err) = merge_srcs(vec![merged(), refused], &["/tmp/a.7z", "/tmp/b.7z"]);
+        assert_eq!(err.as_deref(), Some("no archive at /tmp/b.7z"));
+    }
+
+    #[test]
+    fn merge_refuses_a_src_given_twice_before_sending() {
+        let (sent, err) = merge_srcs(Vec::new(), &["/tmp/a.7z", "/tmp/b.7z", "/tmp/a.7z"]);
+        assert!(sent.is_empty(), "{sent:?}");
+        assert_eq!(err.as_deref(), Some("/tmp/a.7z is given twice; name each SRC once"));
     }
 
     #[test]

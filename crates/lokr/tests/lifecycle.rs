@@ -314,7 +314,7 @@ fn lifecycle_round_trip_is_byte_identical() {
     assert!(expected.bytes("corpus/sizes/8mib-plus-3.bin").is_some());
     let out = lokr_ok(
         &env,
-        &["merge", "first.7z", "second.7z"],
+        &["merge", "second.7z", "first.7z"],
         &format!("{FIRST_PW}\n{SECOND_PW}\n"),
     );
     assert!(
