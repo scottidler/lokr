@@ -95,3 +95,20 @@ Design doc: `docs/plan/2026-11-30-lokr-merge-consumes-src.md`
 
 ### Open questions
 - None.
+
+## Phase 4: Published docs
+
+### Design decisions
+- `README.md` `### lokr merge`, `crates/lokr/src/help.rs` `MERGE_LONG`/`MERGE_EXAMPLES` and `plugin/skills/merge/SKILL.md` (frontmatter included) now say SRC is deleted after a verified merge, and state the kept-SRC exit 1 (`<SRC> merged but not deleted: <reason>`, with `(now at <path>)`), the refusals, the hard-link rule and the cached-key rule. The wording follows `server.rs:merge` and `lokr.rs:cmd_merge`.
+- The README runtime-dir bullet in the add section now names a merge SRC as well as DST, since `merge` refuses SRC under the runtime dir.
+- The skill tells the agent to warn the user before merging because the delete is not undoable, and not to offer a separate delete step.
+- The old "re-merge is a no-op" sentences are replaced: a re-merge now fails with `no archive at` because SRC is gone; a merge that adds nothing still deletes SRC.
+
+### Deviations
+- None.
+
+### Tradeoffs
+- The refusal list is one README bullet and one help paragraph vs one line per refusal: the help text stays short; the skill lists each one because the agent branches on them.
+
+### Open questions
+- None.

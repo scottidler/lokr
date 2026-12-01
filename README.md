@@ -74,7 +74,7 @@ lokr add --replace box.7z notes.txt
   | `/` | refused: it has no name |
 
 - A new archive reads its password twice (the password and a confirmation). `--password-stdin` reads those as two lines: `printf '%s\n' "$PW" "$PW" | lokr --password-stdin add box.7z notes.txt`. A mismatch is refused with `passwords do not match`, a missing second line with `no confirmation line`, and nothing is written.
-- Refusals, all before anything is written: two sources in one add with the same entry name (`a/notes.txt b/notes.txt`, naming both; so is one file given twice, directly and through its directory), a symlink, a FIFO, socket or device, the archive itself, lokr temp files, anything under `$XDG_RUNTIME_DIR/lokr/`. The archive itself may not live under `$XDG_RUNTIME_DIR/lokr/` either (the daemon clears its staging there); the same holds for a merge DST and a watch archive.
+- Refusals, all before anything is written: two sources in one add with the same entry name (`a/notes.txt b/notes.txt`, naming both; so is one file given twice, directly and through its directory), a symlink, a FIFO, socket or device, the archive itself, lokr temp files, anything under `$XDG_RUNTIME_DIR/lokr/`. The archive itself may not live under `$XDG_RUNTIME_DIR/lokr/` either (the daemon clears its staging there); the same holds for a merge SRC or DST and a watch archive.
 - Same name and same content adds no entry (`unchanged`); the source is still deleted.
 - Same name and different content keeps both. The incoming file is stored as `<stem>.lokr-<first 8 hex of sha256><.ext>`, or the full 64-hex hash if that name is taken too. A name that would pass 255 bytes has its stem cut to fit.
 - `--replace` replaces the entry instead: the file on disk wins regardless of mtime. A directory added onto an archived file of the same name is refused unless `--replace` is given.
@@ -168,7 +168,7 @@ lokr checkin --prune box.7z
 
 ### lokr merge
 
-Decrypts SRC with its own password and merges it into DST under DST's key. The dedupe key is path plus SHA-256 of contents. Same name and same content is one entry. Same name and different content keeps both, the incoming entry renamed `<stem>.lokr-<first 8 hex><.ext>`; if that name is also taken by other content, the full 64-hex hash is used. A re-merge is a no-op (`added 0, renamed 0, deduped N`).
+Decrypts SRC with its own password, merges it into DST under DST's key, and deletes SRC once DST durably holds every entry. The dedupe key is path plus SHA-256 of contents. Same name and same content is one entry. Same name and different content keeps both, the incoming entry renamed `<stem>.lokr-<first 8 hex><.ext>`; if that name is also taken by other content, the full 64-hex hash is used. Merging again after SRC is gone fails with `no archive at`.
 
 ```bash example
 lokr add inbox.7z todo.txt
@@ -177,7 +177,11 @@ lokr merge inbox.7z box.7z
 ```
 
 - DST must exist and must be an archive lokr accepts. A missing DST is an error, not a new archive.
-- SRC may be any readable 7z. It is never written or deleted.
+- SRC may be any readable 7z. SRC is deleted after a verified merge: lokr re-reads DST, checks it holds every SRC entry, then unlinks SRC. A merge that adds nothing (every entry already in DST) deletes SRC too.
+- If SRC cannot be deleted, or changed during the merge, it is kept: the merge line prints, then `<SRC> merged but not deleted: <reason>` (with `(now at <path>)` when it was left under another name) and the exit is 1. DST already holds the entries.
+- Refused before any password, with nothing written: a symlink or non-regular SRC or DST, a lokr temp or delete staging file as SRC, SRC under `$XDG_RUNTIME_DIR/lokr/`, SRC with a live checkout (`check it in first`), an archive holding a delete marker (anti-item), and a DST holding one name twice.
+- A hard-linked SRC loses the one name you gave; the other links and their data stay.
+- SRC's cached key stays in the daemon until it idles out, so a later `lokr add` or watch batch at SRC's path reuses SRC's password with no create prompt. The watch inbox flow relies on this.
 - SRC and DST being the same archive is an error.
 - With two different passwords you are prompted at most twice, once per archive.
 - Decrypted SRC entries are staged under `$XDG_RUNTIME_DIR/lokr/merge/` (tmpfs) and removed when the merge ends.

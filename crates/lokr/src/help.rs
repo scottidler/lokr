@@ -62,16 +62,22 @@ Examples:
   lokr checkin --prune box.7z             also remove what you deleted from the checkout";
 
 pub const MERGE_LONG: &str = "\
-Merge SRC into DST, deduplicating. SRC is read with its own password and never changed.
+Merge SRC into DST, deduplicating. SRC is read with its own password. SRC is deleted once DST durably holds every entry.
 
 The dedupe key is the entry path plus the SHA-256 of its contents. Same name and same content is
 one entry. Same name and different content keeps both, the incoming one renamed
-<stem>.lokr-<8 hex><.ext>. A re-merge is a no-op. DST must already exist; SRC and DST may differ
-in password, and the daemon tries its cached keys before it asks.";
+<stem>.lokr-<8 hex><.ext>. DST must already exist; SRC and DST may differ in password, and the
+daemon tries its cached keys before it asks.
+
+If SRC cannot be deleted it is kept, the merge line still prints, and the exit is 1. Refused with
+nothing written: a symlink or non-regular SRC or DST, a lokr-internal SRC, SRC under the runtime
+dir, SRC with a live checkout, an archive holding a delete marker, a DST holding one name twice.
+A hard-linked SRC loses only the name given. SRC's cached key stays, so a later add or watch batch
+at that path reuses SRC's password.";
 
 pub const MERGE_EXAMPLES: &str = "\
 Examples:
-  lokr merge inbox.7z box.7z              fold the watch archive into box.7z
+  lokr merge inbox.7z box.7z              fold the watch archive into box.7z, then delete it
   lokr unlock inbox.7z && lokr merge inbox.7z box.7z
                                           give the daemon inbox.7z's key first";
 
