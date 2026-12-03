@@ -160,9 +160,30 @@ fn new_password_read_error(archive: &str, error: io::Error) -> eyre::Report {
     eyre::Report::new(error).wrap_err("cannot read the new password")
 }
 
+/// Show a prompt and read one line with echo off.
+pub type Prompt = Box<dyn FnMut(&str) -> io::Result<String>>;
+
 /// The tty prompt. A new archive is prompted twice and the two must match.
-#[derive(Debug, Default)]
-pub struct TtyPasswords;
+pub struct TtyPasswords {
+    prompt: Prompt,
+}
+
+impl Default for TtyPasswords {
+    fn default() -> Self {
+        Self::with_prompt(Box::new(|prompt| rpassword::prompt_password(prompt)))
+    }
+}
+
+impl TtyPasswords {
+    /// Read through `prompt` instead of the terminal.
+    pub fn with_prompt(prompt: Prompt) -> Self {
+        Self { prompt }
+    }
+
+    fn ask(&mut self, prompt: &str) -> io::Result<Zeroizing<String>> {
+        (self.prompt)(prompt).map(Zeroizing::new)
+    }
+}
 
 impl PasswordSource for TtyPasswords {
     fn password(&mut self, archive: &str, create: bool) -> Result<Zeroizing<String>> {
@@ -173,12 +194,12 @@ impl PasswordSource for TtyPasswords {
         } else {
             format!("Password for {archive}: ")
         };
-        let password = Zeroizing::new(rpassword::prompt_password(prompt).map_err(|e| read_error(archive, e))?);
+        let password = self.ask(&prompt).map_err(|e| read_error(archive, e))?;
         if password.is_empty() {
             bail!("an archive password must not be empty");
         }
         if create {
-            let confirm = Zeroizing::new(rpassword::prompt_password("Confirm: ").map_err(|e| read_error(archive, e))?);
+            let confirm = self.ask("Confirm: ").map_err(|e| read_error(archive, e))?;
             if *confirm != *password {
                 bail!("passwords do not match");
             }
@@ -187,14 +208,13 @@ impl PasswordSource for TtyPasswords {
     }
 
     fn new_password(&mut self, archive: &str) -> Result<Zeroizing<String>> {
-        let password = Zeroizing::new(
-            rpassword::prompt_password("New password: ").map_err(|e| new_password_read_error(archive, e))?,
-        );
+        let password = self
+            .ask("New password: ")
+            .map_err(|e| new_password_read_error(archive, e))?;
         if password.is_empty() {
             bail!("an archive password must not be empty");
         }
-        let confirm =
-            Zeroizing::new(rpassword::prompt_password("Confirm: ").map_err(|e| new_password_read_error(archive, e))?);
+        let confirm = self.ask("Confirm: ").map_err(|e| new_password_read_error(archive, e))?;
         if *confirm != *password {
             bail!("passwords do not match");
         }
@@ -220,6 +240,67 @@ mod tests {
     fn another_read_failure_keeps_its_cause() {
         let err = read_error("/a.7z", io::Error::from_raw_os_error(libc::EIO));
         assert!(format!("{err:#}").starts_with("cannot read the password: "), "{err:#}");
+    }
+
+    /// A tty that answers `answers` in order and records each prompt it was shown.
+    fn scripted(answers: &[&str]) -> (TtyPasswords, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
+        let shown = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut answers: std::collections::VecDeque<String> = answers.iter().map(|a| a.to_string()).collect();
+        let log = std::rc::Rc::clone(&shown);
+        let tty = TtyPasswords::with_prompt(Box::new(move |prompt| {
+            log.borrow_mut().push(prompt.to_string());
+            answers.pop_front().ok_or_else(|| io::Error::other("no more answers"))
+        }));
+        (tty, shown)
+    }
+
+    #[test]
+    fn a_new_archive_asks_password_then_confirm() {
+        let (mut tty, shown) = scripted(&["pw", "pw"]);
+        assert_eq!(tty.password("~/t.7z", true).unwrap().as_str(), "pw");
+        assert_eq!(*shown.borrow(), ["Password: ", "Confirm: "]);
+    }
+
+    #[test]
+    fn an_existing_archive_is_named_and_asked_once() {
+        let (mut tty, shown) = scripted(&["pw"]);
+        assert_eq!(tty.password("~/t.7z", false).unwrap().as_str(), "pw");
+        assert_eq!(*shown.borrow(), ["Password for ~/t.7z: "]);
+    }
+
+    #[test]
+    fn a_new_password_asks_new_password_then_confirm() {
+        let (mut tty, shown) = scripted(&["new", "new"]);
+        assert_eq!(tty.new_password("~/t.7z").unwrap().as_str(), "new");
+        assert_eq!(*shown.borrow(), ["New password: ", "Confirm: "]);
+    }
+
+    #[test]
+    fn a_tty_confirm_that_differs_is_refused() {
+        let (mut tty, _) = scripted(&["pw", "other"]);
+        assert_eq!(
+            tty.password("~/t.7z", true).unwrap_err().to_string(),
+            "passwords do not match"
+        );
+        let (mut tty, _) = scripted(&["new", "other"]);
+        assert_eq!(
+            tty.new_password("~/t.7z").unwrap_err().to_string(),
+            "passwords do not match"
+        );
+    }
+
+    #[test]
+    fn an_empty_tty_password_is_refused() {
+        let (mut tty, _) = scripted(&[""]);
+        assert_eq!(
+            tty.password("~/t.7z", false).unwrap_err().to_string(),
+            "an archive password must not be empty"
+        );
+        let (mut tty, _) = scripted(&[""]);
+        assert_eq!(
+            tty.new_password("~/t.7z").unwrap_err().to_string(),
+            "an archive password must not be empty"
+        );
     }
 
     #[test]

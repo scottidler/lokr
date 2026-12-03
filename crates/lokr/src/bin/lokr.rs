@@ -292,7 +292,7 @@ fn password_source(password_stdin: bool) -> Result<Box<dyn PasswordSource>> {
     if password_stdin {
         Ok(Box::new(StdinPasswords::from_stdin()?))
     } else {
-        Ok(Box::new(TtyPasswords))
+        Ok(Box::new(TtyPasswords::default()))
     }
 }
 
