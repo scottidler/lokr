@@ -166,9 +166,14 @@ pub struct TtyPasswords;
 
 impl PasswordSource for TtyPasswords {
     fn password(&mut self, archive: &str, create: bool) -> Result<Zeroizing<String>> {
-        let password = Zeroizing::new(
-            rpassword::prompt_password(format!("Password for {archive}: ")).map_err(|e| read_error(archive, e))?,
-        );
+        // A new archive is the command's one operand: no name needed. An existing one keeps its
+        // name, since merge asks for several in a row.
+        let prompt = if create {
+            "Password: ".to_string()
+        } else {
+            format!("Password for {archive}: ")
+        };
+        let password = Zeroizing::new(rpassword::prompt_password(prompt).map_err(|e| read_error(archive, e))?);
         if password.is_empty() {
             bail!("an archive password must not be empty");
         }
@@ -183,8 +188,7 @@ impl PasswordSource for TtyPasswords {
 
     fn new_password(&mut self, archive: &str) -> Result<Zeroizing<String>> {
         let password = Zeroizing::new(
-            rpassword::prompt_password(format!("New password for {archive}: "))
-                .map_err(|e| new_password_read_error(archive, e))?,
+            rpassword::prompt_password("New password: ").map_err(|e| new_password_read_error(archive, e))?,
         );
         if password.is_empty() {
             bail!("an archive password must not be empty");
