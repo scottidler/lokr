@@ -9,7 +9,7 @@ tasks:
   lint:
     help: "Run whitespace and convention linting"
     bash: |
-      whitespace -r
+      whitespace -r --check
       echo ""
       echo "=== shellcheck the scenario scripts ==="
       shellcheck crates/lokr/tests/scenarios/*.sh
